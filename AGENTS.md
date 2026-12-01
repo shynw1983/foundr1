@@ -194,6 +194,14 @@ Readiness and external dependencies vary by module and environment. Do not infer
 
 Prefer clean schemas and APIs. Do not introduce speculative legacy compatibility. Before removing existing fields or paths, check actual readers, writers, stored data, deployed clients, and queued work as relevant. Update affected consumers and prepare any data-preserving migration within scope. Retain only compatibility needed for an identified consumer or rollout, with a removal condition; unused drafts do not need permanent support.
 
+## Releases and App Versions
+
+### Production release control
+
+- Keep **Auto-assign Custom Production Domains** disabled in the Foundr1 Vercel production environment. Before staging and before promotion, confirm the live project setting is \`autoAssignCustomDomains: false\` and both production domains point to the expected, last verified release. A Git push is an archival and collaboration action.
+- Build a reviewed candidate from the verified live source baseline. Stage it with automatic domain assignment disabled (\`vercel --prod --skip-domain\` or its API equivalent). Check affected behavior and artifacts and follow the [Store relay pilot release checks](docs/store-operation-rules.md#store-relay-pilot-release-checks). Promote that exact deployment after validation. Verify both production domains and the affected live surfaces.
+- Reconcile Git with the verified deployed source before using Git as the source of a production candidate. A docs-only commit inherits all application files from its parent. An authorized Git push does not authorize a production release.
+
 ## Git
 
 The main branch is used for the current working product.
