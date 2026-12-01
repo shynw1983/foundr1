@@ -20,6 +20,13 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 - **复现与验证**　在仓库根目录运行 `node output/website/maamaa-self-order-demo/source/build.cjs` 可重新生成离线页面。手机与 Mac 连接同一 Wi-Fi 时，可运行 `node output/website/maamaa-self-order-demo/source/serve.cjs`，使用终端打印的地址或样品目录里的 `phone-qr.png`。上一轮已在浏览器手机、横屏 Pad 和桌面尺寸验证快速加减、参考重量、甩水、优惠刷新保留及重新配碗，也验证了离线文件和 Canvas 回退。
 - **待验证与下一步**　先在实际店内 Pad 和一部顾客手机上连点三颗花枝丸、减一颗、加牛肉和宽粉，再称重、甩水。重点看连续点选时是否挡住菜单，以及固定 Pad 上向上提篮是否顺手。新店售价、备料克数及正式优惠规则仍待门店确定。
 
+### 2026-12-01 · Foundr1 生产发布防回退
+
+- **故障与决定**　旧 Git \`main\` 的文档提交 d22991d 曾触发 Vercel 正式域名切换，覆盖直接发布的较新应用版本。Foundr1 正式发布统一使用校验后的暂存构建显式切换。
+- **平台与代码**　Vercel Foundr1 项目的 \`autoAssignCustomDomains\` 已设为 \`false\`。仓库 \`vercel.json\` 的 \`git.deploymentEnabled.main\` 也设为 \`false\`，其余分支的预览资格沿用 Vercel 默认行为。正式发布流程见 [AGENTS.md](AGENTS.md#production-release-control)。
+- **验证**　仅更新发布说明的 \`main\` 提交 4b62359 产生了构建 \`dpl_9E4oPbJg52ZPfPncKxxVJr1CvkMA\`；构建达到 READY 后，\`www.foundr1.jp\` 与 \`foundr1.jp\` 仍指向已验证的生产部署 \`dpl_6WaV4jUiyFc6PszUtZu9HbQveDU7\`（Store 0.2.45）。文档测试构建使用旧源码，仅用于验证域名防护。
+- **下次发布**　从已验证的生产基线准备候选，核对项目开关、两个正式域名及中继试点。Git 源码与正式版本的历史差异还需单独对齐，完成前从已核验的正式部署源准备发布。此次防护涉及项目设置、Git 配置和发布规则。
+
 ## 后续记录格式
 
 每个在办事项沿用上面五项，写明日期和主题。复现步骤要能从指定工作树直接运行。涉及发布时，分别写清代码提交、部署环境、数据库迁移或设备安装中已经核实的环节。任务完成后压缩成结果和证据入口，保留其他事项的接续点。
