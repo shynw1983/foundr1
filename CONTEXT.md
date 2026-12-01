@@ -23,9 +23,9 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 ### 2026-12-01 · Foundr1 生产发布防回退
 
 - **故障与决定**　旧 Git `main` 的文档提交 d22991d 曾触发 Vercel 正式域名切换，覆盖直接发布的较新应用版本。Foundr1 正式发布统一使用校验后的暂存构建显式切换。
-- **平台与代码**　Vercel Foundr1 项目的 `autoAssignCustomDomains` 已设为 `false`。仓库 `vercel.json` 的 `git.deploymentEnabled.main` 也设为 `false`，其余分支的预览资格沿用 Vercel 默认行为。正式发布流程见 [AGENTS.md](AGENTS.md#production-release-control)。
+- **平台与代码**　Vercel Foundr1 项目的自动域名指派保持关闭。GitHub main 已恢复推送触发 Production 候选构建，正式域名须在验证候选并获准后显式切换。完整流程见 [AGENTS.md](AGENTS.md#production-release-control)。
 - **验证**　仅更新发布说明的 `main` 提交 4b62359 产生了构建 `dpl_9E4oPbJg52ZPfPncKxxVJr1CvkMA`；构建达到 READY 后，`www.foundr1.jp` 与 `foundr1.jp` 仍指向已验证的生产部署 `dpl_6WaV4jUiyFc6PszUtZu9HbQveDU7`（Store 0.2.45）。文档测试构建使用旧源码，仅用于验证域名防护。
-- **源码对齐**　以正式部署 dpl_6WaV4jUiyFc6PszUtZu9HbQveDU7 的 2,191 项源码清单为基准，已校验并同步运行时、安装包和构建输入。一个文件只清理了末尾空行。Git 现有交接及项目说明继续保留，vercel.json 使用当前正式重定向、cron 和 webpack 构建命令，并暂时保留 main 自动构建关闭。下一步使用精确 Git 提交验证暂存构建，再恢复推送触发；正式域名自动指派保持关闭。
+- **源码对齐**　GitHub main 已对齐到正式部署 dpl_6WaV4jUiyFc6PszUtZu9HbQveDU7（Store 0.2.45）。Git 源码提交 f4c397d 的暂存候选 dpl_9scWoiZQhhoLoG9vqcWipkfRHEkH 已通过构建、正式环境配置、接入鉴权和下载 APK 摘要验证。保留 Git 现有交接和项目说明。发布配置沿用正式站 webpack、重定向和 cron。
 
 ## 后续记录格式
 

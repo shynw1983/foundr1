@@ -198,10 +198,10 @@ Prefer clean schemas and APIs. Do not introduce speculative legacy compatibility
 
 ### Production release control
 
-- Keep **Auto-assign Custom Production Domains** disabled in the Foundr1 Vercel production environment. Before staging and before promotion, confirm the live project setting is \`autoAssignCustomDomains: false\` and both production domains point to the expected, last verified release. A Git push is an archival and collaboration action.
-- Build a reviewed candidate from the verified live source baseline. Stage it with automatic domain assignment disabled (\`vercel --prod --skip-domain\` or its API equivalent). Check affected behavior and artifacts and apply the Store relay pilot release checks recorded in the verified production source. Promote that exact deployment after validation. Verify both production domains and the affected live surfaces.
-- Keep \`git.deploymentEnabled.main: false\` in [vercel.json](vercel.json). Leave feature branch previews available. After promotion, re-read the project setting and confirm automatic domain assignment is still off.
-- Reconcile Git with the verified deployed source before using Git as the source of a production candidate. A docs-only commit inherits all application files from its parent. An authorized Git push does not authorize a production release.
+- Keep **Auto-assign Custom Production Domains** disabled in the Foundr1 Vercel production environment. Confirm the live setting is `autoAssignCustomDomains: false` and both production domains point to the expected verified deployment before promotion. Recheck them after promotion.
+- Use GitHub `main` as the source for ordinary releases. Push the reviewed source and release artifacts to GitHub first. The Vercel Git integration builds that commit as a staged Production candidate. Keep `git.deploymentEnabled.main: true` in [vercel.json](vercel.json). If a Git build needs a manual retry, stage the exact approved Git SHA with automatic domain assignment disabled.
+- Confirm the candidate matches the approved Git SHA, uses Production settings, and has passed the affected behavior and artifact checks. Apply the Store relay pilot checks where required. Promote that exact build in a separate authorized action and verify the affected live surfaces on both production domains.
+- If Git and the verified live version diverge, reconcile the source and published artifacts before using Git as the production release baseline. Treat a docs-only push as a build of the complete Git commit. Git push approval does not include approval to switch production domains.
 
 ## Git
 
