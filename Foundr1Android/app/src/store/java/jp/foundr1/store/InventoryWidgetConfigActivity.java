@@ -26,6 +26,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class InventoryWidgetConfigActivity extends Activity {
+    private static final String SESSION_CHANGED = "登录已变化，请重新打开设置。/ ログインが変わりました。設定を開き直してください。";
+
     private static final class Choice {
         final String id;
         final String name;
@@ -61,7 +63,7 @@ public class InventoryWidgetConfigActivity extends Activity {
     private String savedStoreId = "";
     private String savedBrandId = "";
     private int brandLoadSequence = 0;
-    private boolean brandsLoaded = false;
+    private String brandChoicesStoreId = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,7 +100,7 @@ public class InventoryWidgetConfigActivity extends Activity {
         root.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54)));
 
         TextView help = new TextView(this);
-        help.setText("请选择这个桌面入口控制的语言、门店和品牌。\nこのウィジェットが操作する言語・店舗・ブランドを選択してください。");
+        help.setText("App 切店时，小组件仍使用固定门店。\nアプリで店舗を切り替えても、固定した店舗を使います。");
         help.setTextColor(Color.DKGRAY);
         help.setTextSize(14);
         help.setLineSpacing(0, 1.15f);
@@ -116,7 +118,7 @@ public class InventoryWidgetConfigActivity extends Activity {
             InventoryWidgetProvider.language(this, widgetId)
         ) ? 1 : 0);
 
-        storeSpinner = addField(root, "2  店舗 / 门店");
+        storeSpinner = addField(root, "2  固定店舗 / 固定门店");
         brandSpinner = addField(root, "3  ブランド / 品牌");
         storeSpinner.setEnabled(false);
         brandSpinner.setEnabled(false);
@@ -190,7 +192,13 @@ public class InventoryWidgetConfigActivity extends Activity {
             Choice store = selected(storeSpinner, stores);
             updateScopeSummary();
             if (store != null && !store.id.isEmpty()) { loadBrands(store.id); loadDevices(store.id); }
-            else { clearBrands(); deviceSequence++; resetDevices(); }
+            else {
+                clearBrands(); deviceSequence++; resetDevices();
+                if (stores.size() > 1) {
+                    loading.setVisibility(View.GONE);
+                    status.setText("请选择固定门店。/ 固定する店舗を選択してください。");
+                }
+            }
         }));
         brandSpinner.setOnItemSelectedListener(simpleSelection(this::updateScopeSummary));
         leftShortcut.setOnItemSelectedListener(simpleSelection(this::updateScopeSummary));
@@ -209,7 +217,7 @@ public class InventoryWidgetConfigActivity extends Activity {
 
     void loadDevices(String storeId) {
         int sequence = ++deviceSequence;
-        String session = InventoryApiClient.sessionKey();
+        String session = configurationSession;
         String[] selectedKeys = new String[deviceSpinners.length];
         for (int i = 0; i < deviceSpinners.length; i++) {
             Choice current = selected(deviceSpinners[i], devices);
@@ -228,9 +236,13 @@ public class InventoryWidgetConfigActivity extends Activity {
             }
             JSONObject result = body, sceneResult = sceneBody; Exception failure = error, sceneFailure = sceneError;
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed() || sequence != deviceSequence) return;
+                if (isFinishing() || isDestroyed() || sequence != deviceSequence || !isSelectedStore(storeId)) return;
                 devicesLoading = false;
-                if (!session.equals(InventoryApiClient.sessionKey())) { deviceStatus.setText("登录已变化，请重新打开设置。/ ログインが変わりました。設定を開き直してください。"); updateScopeSummary(); return; }
+                if (!hasConfigurationSession()) {
+                    deviceStatus.setText(SESSION_CHANGED);
+                    updateScopeSummary();
+                    return;
+                }
                 if (failure == null) {
                     JSONArray rows = result.optJSONArray("devices");
                     for (int i = 0; rows != null && i < rows.length(); i++) {
@@ -294,32 +306,38 @@ public class InventoryWidgetConfigActivity extends Activity {
         return spinner;
     }
 
-    void loadStores() {
+    private void loadStores() {
         loading.setVisibility(View.VISIBLE);
         status.setText("门店读取中… / 店舗を読み込み中…");
         new Thread(() -> {
             try {
-                JSONObject body = InventoryApiClient.loadConfiguration(savedStoreId);
-                runOnUiThread(() -> showStores(body));
+                JSONArray rows = readStoreList(configurationSession);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (hasConfigurationSession()) showStores(rows);
+                    else showReadFailure(SESSION_CHANGED);
+                });
             } catch (Exception error) {
-                runOnUiThread(() -> showError(error));
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) showError(error);
+                });
             }
         }, "foundr1-widget-config-stores").start();
     }
 
-    private void showStores(JSONObject body) {
+    JSONArray readStoreList(String session) throws Exception { return InventoryApiClient.loadWidgetStores(session); }
+    JSONArray readBrandList(String storeId, String session) throws Exception {
+        return InventoryApiClient.loadConfiguration(storeId, session).getJSONArray("brands");
+    }
+
+    private void showStores(JSONArray rows) {
         stores.clear();
         stores.add(new Choice("", "请选择门店 / 店舗を選択"));
-        JSONObject access = body.optJSONObject("access");
-        JSONArray rows = access == null ? null : access.optJSONArray("stores");
-        if (rows != null) {
-            for (int index = 0; index < rows.length(); index += 1) {
-                JSONObject row = rows.optJSONObject(index);
-                if (row == null) continue;
-                String id = row.optString("id");
-                String name = row.optString("name");
-                if (!id.isEmpty() && !name.isEmpty()) stores.add(new Choice(id, name));
-            }
+        for (int index = 0; index < rows.length(); index += 1) {
+            JSONObject row = rows.optJSONObject(index);
+            if (row == null) continue;
+            Choice store = new Choice(row.optString("id"), row.optString("name"));
+            if (!store.id.isEmpty() && !store.name.isEmpty()) stores.add(store);
         }
         storeSpinner.setAdapter(adapter(stores));
         storeSpinner.setEnabled(stores.size() > 1);
@@ -329,58 +347,61 @@ public class InventoryWidgetConfigActivity extends Activity {
         if (stores.size() <= 1) {
             status.setText("没有可操作门店。请先在 Foundr1 Store 登录有门店权限的账号。\n操作可能な店舗がありません。店舗権限のあるアカウントでログインしてください。");
         } else {
-            status.setText("请选择门店。/ 店舗を選択してください。");
+            status.setText("请选择固定门店。/ 固定する店舗を選択してください。");
         }
         updateScopeSummary();
     }
 
     private void loadBrands(String storeId) {
-        int sequence = ++brandLoadSequence;
-        brandsLoaded = false;
-        updateScopeSummary();
+        clearBrands();
+        int sequence = brandLoadSequence;
         loading.setVisibility(View.VISIBLE);
-        brandSpinner.setEnabled(false);
         status.setText("品牌读取中… / ブランドを読み込み中…");
         new Thread(() -> {
             try {
-                JSONObject body = InventoryApiClient.loadConfiguration(storeId);
+                JSONArray rows = readBrandList(storeId, configurationSession);
                 runOnUiThread(() -> {
-                    if (sequence == brandLoadSequence) showBrands(body);
+                    if (!isCurrentBrandRead(sequence, storeId)) return;
+                    if (hasConfigurationSession()) showBrands(storeId, rows);
+                    else showReadFailure(SESSION_CHANGED);
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
-                    if (sequence == brandLoadSequence) showError(error);
+                    if (isCurrentBrandRead(sequence, storeId)) showError(error);
                 });
             }
         }, "foundr1-widget-config-brands").start();
     }
 
-    private void showBrands(JSONObject body) {
-        brandsLoaded = true;
+    private boolean isCurrentBrandRead(int sequence, String storeId) {
+        return !isFinishing() && !isDestroyed() && sequence == brandLoadSequence && isSelectedStore(storeId);
+    }
+
+    private boolean isSelectedStore(String storeId) {
+        Choice selectedStore = selected(storeSpinner, stores);
+        return selectedStore != null && storeId.equals(selectedStore.id);
+    }
+
+    private void showBrands(String storeId, JSONArray rows) {
+        brandChoicesStoreId = storeId;
         brands.clear();
         brands.add(new Choice("", "全ブランド / 全部品牌"));
-        JSONArray rows = body.optJSONArray("brands");
-        if (rows != null) {
-            for (int index = 0; index < rows.length(); index += 1) {
-                JSONObject row = rows.optJSONObject(index);
-                if (row == null) continue;
-                String id = row.optString("id");
-                String name = row.optString("name");
-                if (!id.isEmpty() && !name.isEmpty()) brands.add(new Choice(id, name));
-            }
+        for (int index = 0; index < rows.length(); index += 1) {
+            JSONObject row = rows.optJSONObject(index);
+            if (row == null) continue;
+            Choice brand = new Choice(row.optString("id"), row.optString("name"));
+            if (!brand.id.isEmpty() && !brand.name.isEmpty()) brands.add(brand);
         }
         brandSpinner.setAdapter(adapter(brands));
         brandSpinner.setEnabled(true);
-        int selection = indexOf(brands, savedBrandId);
-        brandSpinner.setSelection(selection >= 0 ? selection : 0);
-        savedBrandId = "";
+        brandSpinner.setSelection(storeId.equals(savedStoreId) ? Math.max(0, indexOf(brands, savedBrandId)) : 0);
         loading.setVisibility(View.GONE);
         status.setText("控制范围确认后保存。/ 操作範囲を確認して保存してください。");
         updateScopeSummary();
     }
 
     private void clearBrands() {
-        brandsLoaded = false;
+        brandChoicesStoreId = "";
         brandLoadSequence += 1;
         brands.clear();
         brands.add(new Choice("", "全ブランド / 全部品牌"));
@@ -390,12 +411,25 @@ public class InventoryWidgetConfigActivity extends Activity {
     }
 
     private void showError(Exception error) {
-        loading.setVisibility(View.GONE);
-        storeSpinner.setEnabled(!stores.isEmpty());
-        status.setText(error.getMessage() == null
+        showReadFailure(error.getMessage() == null
             ? "读取失败，请先打开 Foundr1 Store 登录。\n読み込みに失敗しました。Foundr1 Storeでログインしてください。"
             : error.getMessage());
+    }
+
+    private void showReadFailure(String message) {
+        loading.setVisibility(View.GONE);
+        storeSpinner.setEnabled(stores.size() > 1);
+        status.setText(message);
         updateScopeSummary();
+    }
+
+    private boolean hasConfigurationSession() {
+        return !configurationSession.isEmpty() && configurationSession.equals(InventoryApiClient.sessionKey());
+    }
+
+    private boolean scopeLoaded(Choice store) {
+        return store != null && !store.id.isEmpty() && store.id.equals(brandChoicesStoreId)
+            && store.id.equals(choicesStoreId) && !devicesLoading;
     }
 
     private void updateScopeSummary() {
@@ -410,10 +444,9 @@ public class InventoryWidgetConfigActivity extends Activity {
             && leftShortcut.getSelectedItemPosition() == rightShortcut.getSelectedItemPosition();
         boolean duplicateDevice = duplicateDevices();
         if (duplicate && status != null) status.setText(chinese ? "请选择两个不同的快捷项。" : "異なるショートカットを選択してください。");
-        else if (brandsLoaded && status != null) status.setText(chinese ? "点击小组件门店名，可随时调整。" : "ウィジェットの店舗名からいつでも変更できます。");
+        else if (scopeLoaded(store) && status != null && hasConfigurationSession()) status.setText(chinese ? "点击小组件门店名，可随时调整。" : "ウィジェットの店舗名からいつでも変更できます。");
         if (duplicateDevice && status != null) status.setText(chinese ? "请选择不同的设备或场景。" : "異なる機器・シーンを選択してください。");
-        boolean ready = brandsLoaded && !devicesLoading && store != null && !store.id.isEmpty() && !duplicate && !duplicateDevice
-            && configurationSession != null && !configurationSession.isEmpty() && configurationSession.equals(InventoryApiClient.sessionKey());
+        boolean ready = scopeLoaded(store) && !duplicate && !duplicateDevice && hasConfigurationSession();
         if (saveButton != null) {
             saveButton.setEnabled(ready);
             saveButton.setAlpha(ready ? 1f : 0.45f);
@@ -430,13 +463,14 @@ public class InventoryWidgetConfigActivity extends Activity {
     }
 
     private void save() {
-        if (configurationSession == null || configurationSession.isEmpty() || !configurationSession.equals(InventoryApiClient.sessionKey())) {
-            status.setText("登录已变化，请重新打开设置。/ ログインが変わりました。設定を開き直してください。"); return;
+        if (!hasConfigurationSession()) {
+            showReadFailure(SESSION_CHANGED);
+            return;
         }
         Choice language = (Choice) languageSpinner.getSelectedItem();
         Choice store = selected(storeSpinner, stores);
         Choice brand = selected(brandSpinner, brands);
-        if (!brandsLoaded || devicesLoading || store == null || store.id.isEmpty()) return;
+        if (!scopeLoaded(store)) return;
         Choice left = selected(leftShortcut, shortcuts), right = selected(rightShortcut, shortcuts);
         if (left == null || right == null || left.id.equals(right.id)) return;
         if (duplicateDevices()) return;

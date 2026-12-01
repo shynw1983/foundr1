@@ -1,5 +1,6 @@
 export type GbpDate = { year: number; month: number; day: number };
 export type GbpPeriod = { startDate: GbpDate; endDate?: GbpDate; openTime?: { hours?: number; minutes?: number; seconds?: number; nanos?: number }; closeTime?: { hours?: number; minutes?: number; seconds?: number; nanos?: number }; closed?: boolean };
+export type GbpRegularPeriod = { openDay: string; closeDay: string; openTime?: GbpPeriod['openTime']; closeTime?: GbpPeriod['closeTime'] };
 export type PublishedShift = { workDate: string; scheduledStart: string | null; scheduledEnd: string | null };
 export type HoursRules = { preparationMinutes: number; cleanupMinutes: number };
 export class HoursConflict extends Error {}
@@ -81,7 +82,7 @@ export function canonicalPeriods(periods: GbpPeriod[]) {
     const start = (period.openTime?.hours ?? 0) * 60 + (period.openTime?.minutes ?? 0);
     let end = (period.closeTime?.hours ?? 0) * 60 + (period.closeTime?.minutes ?? 0);
     if (dateKey(period.endDate ?? period.startDate) > date) end += 1440;
-    return `${date}:${start}-${end}:${period.openTime?.seconds ?? 0}:${period.closeTime?.seconds ?? 0}`;
+    return `${date}:${start}-${end}:${period.openTime?.seconds ?? 0}:${period.closeTime?.seconds ?? 0}:${period.openTime?.nanos ?? 0}:${period.closeTime?.nanos ?? 0}`;
   }).sort());
 }
 export function periodsByDate(periods: GbpPeriod[]) {
@@ -89,15 +90,70 @@ export function periodsByDate(periods: GbpPeriod[]) {
   for (const period of periods) (grouped[dateKey(period.startDate)] ??= []).push(period);
   return grouped;
 }
+
+const weekdays = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+
+// Only elide a special entry when the entire local calendar day can safely inherit regular hours.
+export function matchesRegularHours(date: string, desired: GbpPeriod[], regular: GbpRegularPeriod[]) {
+  if (!regular.length) return false;
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  const weekday = new Date(midnight).getUTCDay();
+  const minuteOfDay = (value: GbpPeriod['openTime']) => (value?.hours ?? 0) * 60 + (value?.minutes ?? 0);
+  const hasSubMinute = (value: GbpPeriod['openTime']) => !!(value?.seconds || value?.nanos);
+  const normal: string[] = [];
+  for (const period of regular) {
+    const startDay = weekdays.indexOf(period.openDay);
+    const endDay = weekdays.indexOf(period.closeDay);
+    if (startDay < 0 || endDay < 0) return false;
+    const start = minuteOfDay(period.openTime);
+    const end = ((endDay - startDay + 7) % 7) * 1440 + minuteOfDay(period.closeTime);
+    const offset = ((weekday - startDay + 7) % 7) * 1440;
+    if (offset > 0 && (end > offset || (end === offset && hasSubMinute(period.closeTime)))) return false;
+    if (startDay !== weekday) continue;
+    if (end > 1440 || end <= start || hasSubMinute(period.openTime) || hasSubMinute(period.closeTime)) return false;
+    normal.push(`${start}-${end}`);
+  }
+  if (desired.length === 1 && desired[0].closed) return normal.length === 0;
+  const confirmed: string[] = [];
+  for (const period of desired) {
+    const endDay = Date.parse(`${dateKey(period.endDate ?? period.startDate)}T00:00:00Z`);
+    const start = minuteOfDay(period.openTime);
+    const end = (endDay - midnight) / 60000 + minuteOfDay(period.closeTime);
+    if (period.closed || end > 1440 || end <= start || hasSubMinute(period.openTime) || hasSubMinute(period.closeTime)) return false;
+    confirmed.push(`${start}-${end}`);
+  }
+  return confirmed.length > 0 && JSON.stringify(confirmed.sort()) === JSON.stringify(normal.sort());
+}
+
+export function inheritRegularHours(current: GbpPeriod[], desired: GbpPeriod[], owned: Record<string, GbpPeriod[]>, date: string, lastWritten: GbpPeriod[]) {
+  const live = periodsByDate(current)[date] ?? [];
+  const nextOwned = { ...owned };
+  delete nextOwned[date];
+  if (!live.length) return { periods: current, owned: nextOwned };
+  // Older jobs could record a matching manual entry as owned without ever writing it.
+  if (owned[date] && canonicalPeriods(live) === canonicalPeriods(owned[date]) && canonicalPeriods(live) === canonicalPeriods(lastWritten)) {
+    return { periods: current.filter(period => dateKey(period.startDate) !== date), owned: nextOwned };
+  }
+  if (canonicalPeriods(live) === canonicalPeriods(desired)) return { periods: current, owned: nextOwned };
+  throw new HoursConflict(`Google の特別営業時間と競合しています: ${date}`);
+}
+
 // Only dates present in this publication are managed; unstaffed/unconfirmed dates retain Google's settings.
 export function mergeSpecialHours(current: GbpPeriod[], desired: GbpPeriod[], owned: Record<string, GbpPeriod[]>) {
   const targets = periodsByDate(desired);
   const actual = periodsByDate(current);
+  const nextOwned = { ...owned };
   for (const [date, periods] of Object.entries(targets)) {
     const live = actual[date] ?? [];
-    if (canonicalPeriods(live) === canonicalPeriods(periods)) continue;
+    if (canonicalPeriods(live) === canonicalPeriods(periods)) {
+      if (!owned[date] || canonicalPeriods(live) !== canonicalPeriods(owned[date])) {
+        delete targets[date];
+        delete nextOwned[date];
+      }
+      continue;
+    }
     if (live.length && (!owned[date] || canonicalPeriods(live) !== canonicalPeriods(owned[date]))) throw new HoursConflict(`Google の特別営業時間と競合しています: ${date}`);
     if (!live.length && owned[date]?.length) throw new HoursConflict(`Google の特別営業時間が削除されています: ${date}`);
   }
-  return { periods: [...current.filter(period => !targets[dateKey(period.startDate)]), ...desired], owned: { ...owned, ...targets } };
+  return { periods: [...current.filter(period => !targets[dateKey(period.startDate)]), ...Object.values(targets).flat()], owned: { ...nextOwned, ...targets } };
 }

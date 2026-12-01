@@ -1,5 +1,6 @@
 import { requireOsSession } from "../../../../../lib/api-auth";
 import { sql } from "../../../../../lib/db";
+import { demaeManualOnlyError, isDemaeManualOnly } from "../../../../../lib/bridge-manual-platform";
 import { retryInventorySyncCommandSql } from "../../../../../lib/inventory-sync-attention";
 import { withInventoryOperationLock } from "../../../../../lib/inventory-operation-lock";
 import {
@@ -29,6 +30,12 @@ export async function POST(request: Request) {
     return Response.json({ error: "権限がありません。" }, { status: 403 });
   }
   if (!commandId) return Response.json({ error: "Command ID is required." }, { status: 400 });
+
+  if (await isDemaeManualOnly(storeId)) {
+    const [command] = await sql`select platform from local_bridge_commands
+      where id::text=${commandId} and store_id::text=${storeId}`;
+    if (command?.platform === "demae_can") return Response.json({ error: demaeManualOnlyError }, { status: 409 });
+  }
 
   // Read retries cannot change availability or revive an applied/stale preview.
   if (body.action === 'retry_read') {

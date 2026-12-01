@@ -24,9 +24,10 @@ function load(path: string, modules: Record<string, unknown> = {}) {
 }
 
 const policy = load("./store-inventory-policy.ts") as unknown as typeof import("./store-inventory-policy");
+const supplyPolicy = load("./store-supply-order-policy.ts") as unknown as typeof import("./store-supply-order-policy");
 const auth = load("./auth.ts", { "node:crypto": crypto }) as unknown as typeof import("./auth");
 const navigation = load("../app/store/components/store-navigation.ts", {
-  "lucide-react": {}, "../../../lib/store-inventory-policy": policy
+  "lucide-react": {}, "../../../lib/store-inventory-policy": policy, "../../../lib/store-supply-order-policy": supplyPolicy
 }) as unknown as typeof import("../app/store/components/store-navigation");
 const permissions = load("./role-permissions.ts", {
   "./db": { sql: async () => [] }
@@ -41,6 +42,7 @@ const proxy = load("../proxy.ts", {
   } },
   "./lib/store-terminal-login-policy": load("./store-terminal-login-policy.ts", {}),
   "./lib/store-inventory-policy": policy,
+  "./lib/store-supply-order-policy": supplyPolicy,
   "./lib/role-permissions": permissions
 }).default as (request: unknown) => Promise<ProxyResult>;
 
@@ -70,7 +72,7 @@ test("signed franchise-owner sessions reach every Store workbench entry, includi
   }
 });
 
-test("store managers and staff retain the inventory-only personal Store boundary", async () => {
+test("store managers and staff keep existing inventory and limited workbench boundaries", async () => {
   for (const role of ["store_manager", "staff"]) {
     const token = auth.createSessionToken(employee(role));
     for (const path of ["/store/inventory", "/store/inventory/history", "/store/replenishment", "/store/receiving", "/store/logout"]) {
@@ -82,6 +84,17 @@ test("store managers and staff retain the inventory-only personal Store boundary
       assert.equal(result.pathname, "/store/inventory", `${role}:${path}`);
       assert.equal(result.search, "", `${role}:${path}`);
     }
+  }
+});
+
+test("the headquarters supply Store page is available only to personal ordering roles", async () => {
+  for (const role of ["owner", "manager", "store_owner", "store_manager"]) {
+    const response = await proxy(proxyRequest("/store/supply-orders", auth.createSessionToken(employee(role))));
+    assert.equal(response.kind, "next", role);
+  }
+  for (const role of ["staff", "store_terminal"]) {
+    const response = await proxy(proxyRequest("/store/supply-orders", auth.createSessionToken(employee(role))));
+    assert.equal(response.kind, "redirect", role);
   }
 });
 
@@ -99,16 +112,21 @@ test("anonymous, expired and forged Store sessions still require login and prese
 
 test("franchise owners see the complete Store navigation while inventory permission and restricted roles retain their limits", () => {
   const allPaths = navigation.storeNavigationItems.map(item => item.href);
-  assert.deepEqual(Array.from(navigation.getVisibleStoreNavigation("store_owner", true), item => item.href), Array.from(allPaths));
+  assert.deepEqual(Array.from(navigation.getVisibleStoreNavigation("store_owner", true, true), item => item.href), Array.from(allPaths));
   const inventoryPaths = ["/store/inventory", "/store/replenishment", "/store/receiving"];
   for (const role of ["store_manager", "staff"]) {
-    assert.deepEqual(Array.from(navigation.getVisibleStoreNavigation(role, true), item => item.href), inventoryPaths);
-    assert.equal(navigation.getVisibleStoreNavigation(role, false).length, 0);
+    assert.deepEqual(Array.from(navigation.getVisibleStoreNavigation(role, true, false), item => item.href), inventoryPaths);
+    assert.equal(navigation.getVisibleStoreNavigation(role, false, false).length, 0);
   }
-  const withoutInventory = navigation.getVisibleStoreNavigation("store_owner", false).map(item => item.href);
+  const withoutInventory = navigation.getVisibleStoreNavigation("store_owner", false, true).map(item => item.href);
   assert.equal(withoutInventory.length, allPaths.length - inventoryPaths.length);
   for (const path of inventoryPaths) assert.equal(withoutInventory.includes(path as typeof allPaths[number]), false, path);
-  assert.equal(navigation.getVisibleStoreNavigation(null, false).length, 0);
+  assert.equal(navigation.getVisibleStoreNavigation(null, false, false).length, 0);
+  assert.equal(navigation.getVisibleStoreNavigation("store_owner", true, false).some(item => item.href === "/store/supply-orders"), false);
+  assert.deepEqual(Array.from(navigation.getVisibleStoreNavigation("store_manager", false, true), item => item.href), ["/store/supply-orders"]);
+  for (const role of ["staff", "store_terminal"]) {
+    assert.equal(navigation.getVisibleStoreNavigation(role, true, true).some(item => item.href === "/store/supply-orders"), false);
+  }
 });
 
 type Query = { text: string; values: unknown[] };

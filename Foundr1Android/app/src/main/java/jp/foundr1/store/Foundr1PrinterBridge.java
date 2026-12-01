@@ -661,26 +661,87 @@ public class Foundr1PrinterBridge {
             for (int i = 0; i < items.length(); i += 1) {
                 JSONObject item = items.optJSONObject(i);
                 if (item == null) continue;
-                String itemLabel = item.optString("name", "Item") + " x" + item.optInt("quantity", 1);
+                String name = item.optString("name", "Item");
+                int quantity = item.optInt("quantity", 1);
+                boolean prefixQuantity = item.optBoolean("quantityAtStart", false);
+                String itemLabel = prefixQuantity ? quantity + "x " + name : name + " x" + quantity;
                 if (kitchenBool(template, "showAmounts", false)) {
                     addPair(lines, itemLabel, yen(item.optInt("amount", 0)), itemPaint, contentWidth);
+                } else if (prefixQuantity && quantity > 1) {
+                    addKitchenOptionQuantity(lines, name, quantity, itemPaint, contentWidth, "");
                 } else {
                     addKitchenText(lines, itemLabel, itemPaint, style, contentWidth);
                 }
                 if (kitchenBool(template, "showOptions", true)) {
-                    JSONArray options = item.optJSONArray("options");
-                    Paint optionPaint = kitchenBlockPaint(style, largeText, true);
-                    if (options != null) {
-                        for (int optionIndex = 0; optionIndex < options.length(); optionIndex += 1) {
-                            addKitchenText(lines, "  " + options.optString(optionIndex), optionPaint, style, contentWidth);
-                        }
-                    }
+                    addKitchenOptions(lines, item, style, largeText, contentWidth);
                 }
             }
         }
         if (kitchenBool(template, "showAmounts", false)) {
             addSeparator(lines, contentWidth, itemPaint);
             addPair(lines, chineseKitchen ? "合计" : "合計", yen(order.optInt("totalAmount", 0)), kitchenBlockPaint(style, largeText, false), contentWidth);
+        }
+    }
+
+    private void addKitchenOptions(List<RasterLine> lines, JSONObject item, JSONObject style, boolean largeText, int contentWidth) {
+        JSONArray options = item.optJSONArray("options");
+        if (options == null) return;
+        JSONArray rows = item.optJSONArray("optionRows");
+        boolean hasStructuredRows = rows != null && rows.length() == options.length();
+        Paint optionPaint = kitchenBlockPaint(style, largeText, true);
+        for (int index = 0; index < options.length(); index += 1) {
+            JSONObject row = hasStructuredRows ? rows.optJSONObject(index) : null;
+            String label = row == null ? "" : row.optString("text", "").trim();
+            int quantity = row == null ? 1 : row.optInt("quantity", 1);
+            int quantityPrefix = row == null ? 1 : row.optInt("quantityPrefix", 1);
+            if (label.isEmpty()) {
+                addKitchenText(lines, "  " + options.optString(index), optionPaint, style, contentWidth);
+            } else if ("soup".equals(row.optString("emphasis"))) {
+                Paint soupPaint = textPaint(Math.round(optionPaint.getTextSize()), true);
+                String markedLabel = "■ " + label;
+                float width = soupPaint.measureText(markedLabel);
+                // Close fits should stay on one line. Long names still wrap at a legible size.
+                if (width > contentWidth && width <= contentWidth / 0.9f) {
+                    soupPaint.setTextSize(soupPaint.getTextSize() * (contentWidth - 1) / width);
+                }
+                int alignment = "center".equals(style.optString("alignment")) ? 1 : 0;
+                addAlignedText(lines, markedLabel, soupPaint, contentWidth, alignment);
+            } else if ("bold".equals(row.optString("emphasis"))) {
+                Paint boldPaint = textPaint(Math.round(optionPaint.getTextSize()), true);
+                if (quantityPrefix > 1) {
+                    addKitchenOptionQuantity(lines, label, quantityPrefix, boldPaint, contentWidth, row.optString("quantityLabelPrefix", ""));
+                } else {
+                    addKitchenText(lines, "  " + label, boldPaint, style, contentWidth);
+                }
+            } else if (quantityPrefix > 1) {
+                addKitchenOptionQuantity(lines, label, quantityPrefix, optionPaint, contentWidth, row.optString("quantityLabelPrefix", ""));
+            } else if (quantity > 1) {
+                addKitchenOptionQuantity(lines, "  " + label, quantity, optionPaint, contentWidth, null);
+            } else {
+                addKitchenText(lines, "  " + options.optString(index), optionPaint, style, contentWidth);
+            }
+        }
+    }
+
+    private void addKitchenOptionQuantity(List<RasterLine> lines, String label, int quantity, Paint optionPaint, int contentWidth, String groupLabel) {
+        String count = groupLabel == null ? "×" + quantity : quantity + "x";
+        Paint countPaint = textPaint(Math.round(optionPaint.getTextSize() * 1.55f), true);
+        int gap = KITCHEN_QUANTITY_GAP;
+        float countWidth = countPaint.measureText(count);
+        float maxCountWidth = (contentWidth - gap) / 2f;
+        if (countWidth > maxCountWidth) countPaint.setTextSize(countPaint.getTextSize() * maxCountWidth / countWidth);
+        float countWidthWithGap = countPaint.measureText(count) + gap;
+        int labelWidth = (int) Math.floor(contentWidth - countWidthWithGap);
+        if (groupLabel != null && optionPaint.measureText(groupLabel) > labelWidth / 2f) {
+            addText(lines, groupLabel.trim(), optionPaint, contentWidth);
+            groupLabel = "";
+        }
+        int firstLineLabelWidth = labelWidth - (groupLabel == null ? 0 : (int) Math.ceil(optionPaint.measureText(groupLabel)));
+        List<String> wrappedLabel = wrapText(label, optionPaint, firstLineLabelWidth);
+        lines.add(groupLabel != null ? RasterLine.inlinePair(groupLabel, count, wrappedLabel.get(0), countPaint, optionPaint)
+            : new RasterLine(wrappedLabel.get(0), count, optionPaint, countPaint));
+        for (String continuation : wrappedLabel.subList(1, wrappedLabel.size())) {
+            lines.add(RasterLine.left(continuation, optionPaint));
         }
     }
 
@@ -1143,11 +1204,14 @@ public class Foundr1PrinterBridge {
             .replace("\r", "\\r");
     }
 
+    private static final int KITCHEN_QUANTITY_GAP = 14;
+
     private static class RasterLine {
         final String left;
         final String right;
         final Paint paint;
         Paint rightPaint;
+        String groupLabel = "";
         final int align;
         final Bitmap image;
         final int spacerHeight;
@@ -1163,8 +1227,18 @@ public class Foundr1PrinterBridge {
         }
 
         private RasterLine(String left, String right, Paint paint, Paint rightPaint) {
-            this(left, right, paint, 3);
+            this(left, right, paint, rightPaint, 3);
+        }
+
+        private RasterLine(String left, String right, Paint paint, Paint rightPaint, int alignment) {
+            this(left, right, paint, alignment);
             this.rightPaint = rightPaint;
+        }
+
+        static RasterLine inlinePair(String groupLabel, String left, String right, Paint leftPaint, Paint rightPaint) {
+            RasterLine line = new RasterLine(left, right, leftPaint, rightPaint, 7);
+            line.groupLabel = groupLabel;
+            return line;
         }
 
         private RasterLine(Bitmap image, int align) {
@@ -1243,6 +1317,11 @@ public class Foundr1PrinterBridge {
             } else if (align == 3) {
                 canvas.drawText(left, leftEdge, baseline, paint);
                 canvas.drawText(right, rightEdge - rightPaint.measureText(right), baseline, rightPaint);
+            } else if (align == 7) {
+                canvas.drawText(groupLabel, leftEdge, baseline, rightPaint);
+                float countStart = leftEdge + rightPaint.measureText(groupLabel);
+                canvas.drawText(left, countStart, baseline, paint);
+                canvas.drawText(right, countStart + paint.measureText(left) + KITCHEN_QUANTITY_GAP, baseline, rightPaint);
             } else {
                 canvas.drawText(left, leftEdge, baseline, paint);
             }

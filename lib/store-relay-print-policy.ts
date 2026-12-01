@@ -1,5 +1,6 @@
 import { sql } from './db';
 import type { PosPrintPayload } from './pos-printer';
+import { POS_STANDALONE_KITCHEN_KEY_PREFIX } from './pos-print-document-contract';
 
 // These fixed SQL fragments all refer to the print job as `j`. No caller input is
 // interpolated as SQL. A bowl code identifies one item; aggregate legacy kitchen
@@ -43,6 +44,9 @@ export function cancelRefundedRelayJobs(storeId: string, orderId = '') {
   return sql`update store_relay_print_jobs j set state='cancelled',claim_token=null,
     error='返金・キャンセルにより未送信の伝票を終了しました。',updated_at=now()
     where j.store_id::text=${storeId} and (${orderId}='' or j.order_id::text=${orderId})
+      -- The ledger checks refunds against the items on the standalone ticket.
+      and not exists(select 1 from pos_print_documents d where d.relay_job_id=j.id
+        and d.document_key like ${`${POS_STANDALONE_KITCHEN_KEY_PREFIX}%`})
       and j.state='pending' and ${sql.unsafe(relayJobRefundedSql)} returning j.id`;
 }
 

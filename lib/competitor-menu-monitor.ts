@@ -3,6 +3,8 @@ import { Buffer } from "node:buffer";
 import { isIP } from "node:net";
 import { lookup } from "node:dns/promises";
 import { sql } from "./db";
+import { publishBridgeCommandAvailable } from "./local-bridge-realtime";
+import { COMPETITOR_BRIDGE_SCHEDULE_MODULE } from "./module-settings";
 import { sendLarkTextMessage } from "./lark";
 import { createOsNotification } from "./web-push";
 import { canonicalCompetitorProductIdentity } from "./competitor-menu-identity";
@@ -1354,24 +1356,15 @@ export async function scanAllActiveCompetitorMenus() {
   for (const row of rows) {
     results.push(await scanCompetitorMenuSource(String(row.id), "scheduled"));
     if (String(row.sourceType) !== "uber_eats") continue;
-    const bridgeRows = await sql`
-      select store_id::text as "storeId"
-      from local_bridge_devices
-      where platform = 'desktop' and is_enabled = true
-      order by last_seen_at desc nulls last, created_at
-      limit 1
-    `;
-    const storeId = String(bridgeRows[0]?.storeId ?? "");
-    if (!storeId) continue;
     const sourceUrl = String(row.sourceUrl ?? "");
     const storeUuid = uberStoreUuid(sourceUrl);
     if (!storeUuid) continue;
     const hourKey = new Date().toISOString().slice(0, 13);
-    await sql`
+    const queued = await sql`
       insert into local_bridge_commands (
         store_id, platform, command_type, idempotency_key, payload
-      ) values (
-        ${storeId}, 'uber_eats', 'capture_competitor_menu_snapshot',
+      )
+      select store_id, 'uber_eats', 'capture_competitor_menu_snapshot',
         ${`competitor-menu:${String(row.id)}:${hourKey}`},
         ${JSON.stringify({
           sourceId: String(row.id),
@@ -1379,8 +1372,19 @@ export async function scanAllActiveCompetitorMenus() {
           storeUuid,
           syncSource: "scheduled"
         })}::jsonb
-      ) on conflict (idempotency_key) do nothing
+      from local_bridge_devices
+      where platform = 'desktop' and is_enabled = true
+        and not exists (
+          select 1 from module_settings
+          where scope_key = 'global' and module_key = ${COMPETITOR_BRIDGE_SCHEDULE_MODULE}
+            and settings->'enabled' = 'false'::jsonb
+        )
+      order by last_seen_at desc nulls last, created_at
+      limit 1
+      on conflict (idempotency_key) do nothing
+      returning store_id::text as "storeId"
     `;
+    if (queued[0]) await publishBridgeCommandAvailable(String(queued[0].storeId)).catch(() => undefined);
   }
   return { ok: results.every((result) => result.ok), scanned: results.length, results };
 }

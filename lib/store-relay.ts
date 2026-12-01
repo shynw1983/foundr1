@@ -23,9 +23,8 @@ export async function relayStoreAccess(session: EmployeeSession, storeId: string
   const access = await getStoreOrderAccess(session);
   if (!storeId || getScopedStoreFilter(access, storeId) === '__forbidden__' || !access.stores.some(s => s.id === storeId)) relayError('権限がありません。', 403);
 }
-export async function relayStations(storeId: string) {
-  try {
-    return await sql`select s.id, s.name, s.enabled, s.print_enabled, s.scale_enabled, s.epoch,
+export function relayStationsQuery(storeId: string) {
+  return sql`select s.id, s.name, s.enabled, s.print_enabled, s.scale_enabled, s.epoch,
       s.owner_until, s.owner_employee_id, (${sql.unsafe(relayRegisterOpenSql)}) as register_open,
       (${sql.unsafe(relayRegisterOpenSql)} and s.scale_enabled) as scale_operating,
       case when s.owner_until>now() and ${sql.unsafe(relayRegisterOpenSql)} then s.scale_session else null end as scale_session, s.scale_sequence, s.scale_reading, s.scale_received_at,
@@ -38,14 +37,25 @@ export async function relayStations(storeId: string) {
       from store_relay_stations s left join store_relay_devices d on d.station_id=s.id
       left join pos_store_settings p on p.store_id=s.store_id
       where s.store_id::text=${storeId} order by s.name`;
-  } catch (error) { if ((error as {code?:string}).code === '42P01') return []; throw error; }
 }
-export async function activeRelayDevice(request: Request) {
+export async function relayStations(storeId: string) {
+  try {
+    return await relayStationsQuery(storeId);
+  } catch (error) {
+    if ((error as {code?:string}).code === '42P01') return [];
+    throw error;
+  }
+}
+export function relayDeviceTokenHash(request: Request) {
   const secret = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1];
   if (!secret) relayError('端末認証が必要です。', 401);
+  return relayHash(secret);
+}
+export async function activeRelayDevice(request: Request) {
+  const hash = relayDeviceTokenHash(request);
   const rows = await sql`select d.id, d.station_id, s.store_id, s.print_enabled, s.scale_enabled, s.scale_session, s.epoch
     from store_relay_devices d join store_relay_stations s on s.id=d.station_id
-    where d.token_hash=${relayHash(secret)} and not d.revoked and s.enabled`;
+    where d.token_hash=${hash} and not d.revoked and s.enabled`;
   if (!rows[0]) relayError('端末認証が無効です。', 401);
   return rows[0];
 }

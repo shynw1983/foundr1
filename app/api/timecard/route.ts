@@ -194,6 +194,9 @@ async function getVisibleEmployees(allStores: boolean, storeIds: string[]) {
         json_agg(
           json_build_object(
             'storeId', payroll_settings.store_id::text,
+            'revisionOrder', payroll_settings.revision_order,
+            'wageApplicable', payroll_settings.wage_applicable,
+            'commuteApplicable', payroll_settings.commute_applicable,
             'payrollEnabled', payroll_settings.payroll_enabled,
             'employmentType', payroll_settings.employment_type,
             'hourlyWage', payroll_settings.hourly_wage,
@@ -219,7 +222,7 @@ async function getVisibleEmployees(allStores: boolean, storeIds: string[]) {
             'wageValidFrom', payroll_settings.wage_valid_from,
             'commuteValidFrom', payroll_settings.commute_valid_from
           )
-          order by stores.name, payroll_settings.valid_from desc
+          order by stores.name, payroll_settings.valid_from desc, payroll_settings.revision_order desc
         ) filter (where stores.id is not null and payroll_settings.store_id is not null),
         '[]'::json
       ) as "storePayrollSettings"
@@ -229,29 +232,33 @@ async function getVisibleEmployees(allStores: boolean, storeIds: string[]) {
     join stores on stores.id = employee_work_stores.store_id
     left join lateral (
       select
-        employee_work_stores.store_id,
-        employee_work_stores.payroll_enabled,
-        employee_work_stores.employment_type,
-        employee_work_stores.hourly_wage,
-        employee_work_stores.monthly_salary,
-        coalesce(employee_work_stores.prescribed_monthly_work_minutes, stores.prescribed_monthly_work_minutes) as prescribed_monthly_work_minutes,
-        employee_work_stores.commute_allowance_per_workday,
-        employee_work_stores.commute_allowance_monthly_cap,
-        employee_work_stores.apply_social_insurance,
-        employee_work_stores.social_insurance_standard_monthly_amount,
-        employee_work_stores.social_insurance_deduction_from,
-        employee_work_stores.apply_employment_insurance,
-        employee_work_stores.employment_insurance_deduction_from,
-        employee_work_stores.apply_income_tax,
-        employee_work_stores.income_tax_category,
-        employee_work_stores.dependent_count,
-        employee_work_stores.apply_resident_tax,
-        employee_work_stores.resident_tax_year,
-        employee_work_stores.resident_tax_june_amount,
-        employee_work_stores.resident_tax_monthly_amount,
+        base.store_id,
+        base.payroll_enabled,
+        base.employment_type,
+        base.hourly_wage,
+        base.monthly_salary,
+        coalesce(base.prescribed_monthly_work_minutes, stores.prescribed_monthly_work_minutes) as prescribed_monthly_work_minutes,
+        base.commute_allowance_per_workday,
+        base.commute_allowance_monthly_cap,
+        base.apply_social_insurance,
+        base.social_insurance_standard_monthly_amount,
+        base.social_insurance_deduction_from,
+        base.apply_employment_insurance,
+        base.employment_insurance_deduction_from,
+        base.apply_income_tax,
+        base.income_tax_category,
+        base.dependent_count,
+        base.apply_resident_tax,
+        base.resident_tax_year,
+        base.resident_tax_june_amount,
+        base.resident_tax_monthly_amount,
         '1970-01-01'::date as valid_from,
         '1970-01-01'::date as wage_valid_from,
-        '1970-01-01'::date as commute_valid_from
+        '1970-01-01'::date as commute_valid_from,
+        0::bigint as revision_order,
+        coalesce((employee_work_stores.payroll_baseline ->> 'wageApplicable')::boolean, true) as wage_applicable,
+        coalesce((employee_work_stores.payroll_baseline ->> 'commuteApplicable')::boolean, true) as commute_applicable
+      from jsonb_populate_record(employee_work_stores, coalesce(employee_work_stores.payroll_baseline, '{}'::jsonb)) base
       union all
       select
         employee_work_store_payroll_history.store_id,
@@ -276,7 +283,11 @@ async function getVisibleEmployees(allStores: boolean, storeIds: string[]) {
         employee_work_store_payroll_history.resident_tax_monthly_amount,
         employee_work_store_payroll_history.valid_from,
         employee_work_store_payroll_history.wage_valid_from,
-        employee_work_store_payroll_history.commute_valid_from
+        employee_work_store_payroll_history.commute_valid_from,
+        row_number() over (order by employee_work_store_payroll_history.updated_at,
+          employee_work_store_payroll_history.created_at, employee_work_store_payroll_history.id),
+        employee_work_store_payroll_history.wage_superseded_by is null,
+        employee_work_store_payroll_history.commute_superseded_by is null
       from employee_work_store_payroll_history
       where employee_work_store_payroll_history.employee_id = employee_work_stores.employee_id
         and employee_work_store_payroll_history.store_id = employee_work_stores.store_id
@@ -300,6 +311,9 @@ async function getVisibleEmployees(allStores: boolean, storeIds: string[]) {
     storeIds: Array.isArray(row.storeIds) ? row.storeIds.map(String) : [],
     storePayrollSettings: (Array.isArray(row.storePayrollSettings) ? row.storePayrollSettings : []).map((setting) => ({
       storeId: String(setting.storeId),
+      revisionOrder: Number(setting.revisionOrder ?? 0),
+      wageApplicable: setting.wageApplicable !== false,
+      commuteApplicable: setting.commuteApplicable !== false,
       payrollEnabled: setting.payrollEnabled !== false,
       employmentType: setting.employmentType === "monthly" ? "monthly" : "hourly",
       hourlyWage: toMoneyNumber(setting.hourlyWage),

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { canUseFullStoreWorkbench,isRestrictedStorePersonalRole,isRestrictedStoreExecutionPath } from "./lib/store-inventory-policy";
 import { getNavPathsForPermissions, getPermissionsForRole, isPermittedOsPagePath } from "./lib/role-permissions";
 import { canApproveTerminalLoginRole } from "./lib/store-terminal-login-policy";
+import { canOrderStoreSupply } from "./lib/store-supply-order-policy";
 
 const authCookieName = "foundr1_os_session";
 const storeTerminalAllowedPaths = [
@@ -127,7 +128,8 @@ async function runFoundr1Proxy(request: NextRequest) {
       // The appearance page/API check the live permission and scope. This exact
       // exception does not open the rest of the Store workbench to managers.
       const isStoreAppearance = pathname === "/store/settings/appearance" && ["store_owner", "store_manager"].includes(session.role ?? "");
-      if(!isRestrictedStoreExecutionPath(pathname) && !isStoreAppearance) {
+      const isSupplyOrdering = pathname === "/store/supply-orders" && canOrderStoreSupply(session.role ?? "");
+      if(!isRestrictedStoreExecutionPath(pathname) && !isStoreAppearance && !isSupplyOrdering) {
         const url=request.nextUrl.clone();url.pathname="/store/inventory";url.search="";
         return NextResponse.redirect(url);
       }
@@ -148,7 +150,7 @@ async function runFoundr1Proxy(request: NextRequest) {
         return NextResponse.redirect(url);
       }
 
-      if (isStorePath && !storeTerminalAllowedPaths.some((path) => pathname === path || pathname.startsWith(`${path}/`))) {
+      if (isStorePath && (pathname === "/store/supply-orders" || !storeTerminalAllowedPaths.some((path) => pathname === path || pathname.startsWith(`${path}/`)))) {
         const url = request.nextUrl.clone();
         url.pathname = "/store";
         url.search = "";

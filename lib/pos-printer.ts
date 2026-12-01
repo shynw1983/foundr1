@@ -96,6 +96,9 @@ export type PosKitchenTicketTemplateSettings = {
   showWeight: boolean;
   showOptionGroupNames: boolean;
   optionGroupVisibility: Record<string, boolean>;
+  standardSoup?: { groupId: string; optionId: string } | null;
+  quantityHighlightGroupIds?: string[];
+  boldOptionGroupIds?: string[];
   showNote: boolean;
   showTimestamp: boolean;
   showAmounts: boolean;
@@ -161,7 +164,11 @@ export type PosPrintLineItem = {
   unitPrice?: number | null;
   amount: number;
   options?: string[];
+  optionRows?: PosPrintOptionRow[];
+  quantityAtStart?: true;
 };
+
+export type PosPrintOptionRow = { text: string; emphasis?: "soup" | "bold"; quantity?: number; quantityPrefix?: number; quantityLabelPrefix?: string };
 
 export type PosPrintPayload = {
   version: 1;
@@ -190,6 +197,7 @@ export type PosPrintPayload = {
     taxRate: number;
     taxBreakdown?: PosCounterTaxBucket[];
     originalNote?: string;
+    paymentRoundingAmount?: number;
     totalAmount: number;
     cashTenderedAmount?: number | null;
     cashChangeAmount?: number | null;
@@ -206,17 +214,19 @@ export function applyPosReceiptTaxBreakdown(
   order: NonNullable<PosPrintPayload['order']>,
   taxBreakdown = order.taxBreakdown
 ) {
-  if (!taxBreakdown?.length) return { receiptTemplate, order };
+  const rounding = order.paymentRoundingAmount ?? 0;
+  if (!taxBreakdown?.length && !rounding) return { receiptTemplate, order };
   const yen = (amount: number) => `¥${amount.toLocaleString('ja-JP')}`;
-  const taxNotes = taxBreakdown.map(bucket => `${bucket.rate}%対象 ${yen(bucket.grossAmount)} (内税 ${yen(bucket.taxAmount)})`);
-  if (taxBreakdown.some(bucket => bucket.rate === 8)) taxNotes.push('※軽減税率対象');
+  const taxNotes = (taxBreakdown ?? []).map(bucket => `${bucket.rate}%対象 ${yen(bucket.grossAmount)} (内税 ${yen(bucket.taxAmount)})`);
+  if (taxBreakdown?.some(bucket => bucket.rate === 8)) taxNotes.push('※軽減税率対象');
+  if (rounding > 0) taxNotes.push(`端数調整 -${yen(rounding)}`);
   const originalNote = order.originalNote ?? order.note ?? '';
   // Both installed receipt renderers wrap order.note. A plain separator works
   // in the raw renderer and the bitmap renderer without requiring a new APK.
   const note = [...taxNotes, ...(receiptTemplate.showOrderNote && originalNote ? [originalNote] : [])].join(' / ');
   return {
     receiptTemplate: { ...receiptTemplate, showOrderNote: true },
-    order: { ...order, note, originalNote, taxBreakdown, taxRate: taxBreakdown.length > 1 ? 0 : taxBreakdown[0].rate }
+    order: { ...order, note, originalNote, taxBreakdown, taxRate: taxBreakdown?.length ? (taxBreakdown.length > 1 ? 0 : taxBreakdown[0].rate) : order.taxRate }
   };
 }
 
@@ -474,6 +484,8 @@ export function normalizePosKitchenTicketTemplateSettings(value: unknown): PosKi
       separatorBefore: typeof raw.separatorBefore === "boolean" ? raw.separatorBefore : fallback.separatorBefore
     }];
   })) as Record<PosKitchenTicketBlock, PosKitchenTicketBlockStyle>;
+  const id = (value: unknown): value is string => typeof value === "string" && /^[a-zA-Z0-9:_-]{1,160}$/.test(value);
+  const soup = source.standardSoup;
   return {
     language: source.language === "zh" ? "zh" : "ja",
     showTitle: source.showTitle !== false,
@@ -487,6 +499,12 @@ export function normalizePosKitchenTicketTemplateSettings(value: unknown): PosKi
     showWeight: source.showWeight !== false,
     showOptionGroupNames: source.showOptionGroupNames !== false,
     optionGroupVisibility: Object.fromEntries(Object.entries(source.optionGroupVisibility && typeof source.optionGroupVisibility === "object" && !Array.isArray(source.optionGroupVisibility) ? source.optionGroupVisibility : {}).filter(([key, value]) => key.length > 0 && key.length <= 160 && typeof value === "boolean").slice(0, 1000)),
+    ...(soup === null ? { standardSoup: null } : soup && id(soup.groupId) && id(soup.optionId)
+      ? { standardSoup: { groupId: soup.groupId, optionId: soup.optionId } } : {}),
+    ...(Array.isArray(source.boldOptionGroupIds)
+      ? { boldOptionGroupIds: [...new Set(source.boldOptionGroupIds.filter(id))].slice(0, 100) } : {}),
+    ...(Array.isArray(source.quantityHighlightGroupIds)
+      ? { quantityHighlightGroupIds: [...new Set(source.quantityHighlightGroupIds.filter(id))].slice(0, 100) } : {}),
     showNote: source.showNote !== false,
     showTimestamp: source.showTimestamp !== false,
     showAmounts: source.showAmounts === true,

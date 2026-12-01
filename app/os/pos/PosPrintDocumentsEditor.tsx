@@ -3,12 +3,23 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { buildPosPrintDocumentSnapshots } from "../../../lib/pos-print-document-builder";
+import { getPosOptionSelectionRules } from "../../../lib/dine-in-option-selection";
 import { getPosBowlTicketSettings, resolvePosBowlTicketTemplate, type PosBowlTicketKind, type PosKitchenTicketBlock, type PosKitchenTicketBlockStyle, type PosKitchenTicketTemplateSettings, type PosPrintPayload, type PosPrinterSettings } from "../../../lib/pos-printer";
 import { useOsTranslation } from "../components/OsTranslationProvider";
 import { PosPrintContentPreview } from "./PosSavedPrintPreviews";
 import styles from "./PosPrintDocumentsEditor.module.css";
 
-export type PosPrintOptionGroup = { id: string; name: string; brandId: string; options?: Array<{ name: string }> };
+export type PosPrintOptionGroup = {
+  id: string;
+  name: string;
+  brandId: string;
+  groupKey?: string;
+  selectionType?: string;
+  ruleJson?: Record<string, unknown>;
+  sourceGroupId?: string;
+  localKind?: string;
+  options?: Array<{ id?: string; name: string }>;
+};
 
 export type PosPrintDocumentTab = PosBowlTicketKind | "receipt";
 const documentLabels: Record<PosPrintDocumentTab, string> = { kitchen: "厨房伝票", finishing: "出品伝票", pickup: "お客様番号札", receipt: "レシート" };
@@ -20,6 +31,7 @@ const sampleName = (en: string, zh: string, zhHant: string) => ({ en, zh, "zh-Ha
 /** A read-only example follows the production document builder and resolver. */
 export function createPosTicketExample(settings: PosPrinterSettings, kind: PosBowlTicketKind, brandId: string, brandName: string, storeName: string, language = "ja", groups: PosPrintOptionGroup[] = []): PosPrintPayload {
   const noodle = { id: "sample-noodle", groupId: "sample-noodles", groupName: "麺", groupDisplayNames: sampleName("Noodles", "面条", "麵條"), name: "春雨 50g", displayNames: sampleName("Glass noodles 50g", "粉丝 50g", "冬粉 50g") };
+  const template = kind === "kitchen" ? resolvePosBowlTicketTemplate(settings, kind, brandId, "ja") : null;
   const documents = buildPosPrintDocumentSnapshots(settings, storeName, {
     pickupCode: "037", orderType: "eat_in", paymentMethod: "cash", amount: 1920, subtotalAmount: 1920,
     discountAmount: 0, couponDiscountAmount: 0, taxAmount: 175, taxRate: 10,
@@ -27,7 +39,12 @@ export function createPosTicketExample(settings: PosPrinterSettings, kind: PosBo
   }, [{
     orderItemId: "sample-bowl", brandId, brandName, name: "麻辣湯", displayNames: sampleName("Malatang", "麻辣烫", "麻辣燙"),
     quantity: 1, amount: 1920, measuredQuantity: 250, measuredUnit: "g", measuredUnitPrice: 4, preparationNote: "辛さ控えめ・アレルギーを確認",
-    selectedOptions: groups.length ? groups.map(group => ({ id: `sample-${group.id}`, groupId: group.id, groupName: group.name, name: group.options?.[0]?.name || "選択肢の例" })) : [
+    selectedOptions: groups.length ? groups.flatMap(group => {
+      const standard = template?.standardSoup?.groupId === group.id ? template.standardSoup : null;
+      const choice = (standard ? group.options?.find(option => option.id !== standard.optionId) : null) ?? group.options?.[0];
+      const sample = { id: choice?.id || `sample-${group.id}`, groupId: group.id, groupName: group.name, name: choice?.name || "選択肢の例" };
+      return template?.quantityHighlightGroupIds?.includes(group.id) && !standard ? [sample, sample] : [sample];
+    }) : [
       { id: "sample-flavor", groupId: "sample-flavors", groupName: "味", groupDisplayNames: sampleName("Flavor", "口味", "口味"), name: "豚骨", displayNames: sampleName("Pork broth", "豚骨", "豚骨") },
       noodle, noodle,
       { id: "sample-topping", groupId: "sample-toppings", groupName: "追加", groupDisplayNames: sampleName("Add-ons", "加料", "加料"), name: "牛筋 50g", displayNames: sampleName("Beef tendon 50g", "牛筋 50g", "牛筋 50g") },
@@ -61,12 +78,20 @@ function PosBowlTicketSettings({ settings, kind, brandId, brandName, storeName, 
   // Preserve text while typing. Only the resolved preview applies fallback copy.
   const template = { ...resolved, title: rawTemplate?.title ?? resolved.title, customMessage: rawTemplate?.customMessage ?? resolved.customMessage };
   const hasOverride = brandId ? document.templateVariants.some(item => item.brandId === brandId) : document.template !== null;
+  const groups = optionGroups.filter(group => !brandId || group.brandId === brandId);
+  const groupIds = new Set(groups.map(group => group.id));
   function updateDocument(patch: Partial<typeof document>) {
     if (disabled) return;
     onChange({ ...settings, bowlTickets: { ...settings.bowlTickets, [kind]: { ...document, ...patch } } });
   }
   function updateTemplate(patch: Partial<PosKitchenTicketTemplateSettings>) {
-    const next = { ...template, ...patch };
+    const scopedEmphasis = kind === "kitchen" && brandId && !hasOverride
+      ? {
+        standardSoup: template.standardSoup && groupIds.has(template.standardSoup.groupId) ? template.standardSoup : null,
+        quantityHighlightGroupIds: template.quantityHighlightGroupIds?.filter(id => groupIds.has(id)) ?? []
+      }
+      : {};
+    const next = { ...template, ...scopedEmphasis, ...patch };
     if (brandId) updateDocument({ templateVariants: [...document.templateVariants.filter(item => item.brandId !== brandId), { brandId, brandName, template: next }] });
     else updateDocument({ template: next });
   }
@@ -78,7 +103,17 @@ function PosBowlTicketSettings({ settings, kind, brandId, brandName, storeName, 
     if (index < 0 || target < 0 || target >= order.length) return;
     [order[index], order[target]] = [order[target], order[index]]; updateTemplate({ blockOrder: order });
   }
-  const groups = optionGroups.filter(group => !brandId || group.brandId === brandId);
+  const soupKeys = new Set(["soup-selection", "soup", "soup_base", "broth"]);
+  const soupGroups = groups.filter(group => (group.selectionType ?? "single") === "single" && group.options?.some(option => option.id))
+    .sort((first, second) => Number(soupKeys.has(second.groupKey ?? "")) - Number(soupKeys.has(first.groupKey ?? "")));
+  const soup = brandId && !hasOverride && !groupIds.has(template.standardSoup?.groupId ?? "") ? null : template.standardSoup;
+  const soupValue = soup ? `${soup.groupId}/${soup.optionId}` : "";
+  const soupAvailable = soupGroups.some(group => group.id === soup?.groupId && group.options?.some(option => option.id === soup?.optionId));
+  const quantityGroups = groups.filter(group => getPosOptionSelectionRules({ ...group, groupKey: group.groupKey ?? "", selectionType: group.selectionType ?? "single" }).perOptionMax > 1);
+  const quantityIds = (template.quantityHighlightGroupIds ?? []).filter(id => !brandId || hasOverride || groupIds.has(id));
+  function updateQuantityHighlight(groupId: string, checked: boolean) {
+    updateTemplate({ quantityHighlightGroupIds: checked ? [...quantityIds, groupId] : quantityIds.filter(id => id !== groupId) });
+  }
   const example = createPosTicketExample(settings, kind, brandId || "sample-brand", brandName || "まぁ麻", storeName, kind === "pickup" ? previewLanguage : "ja", groups);
   return <div className={styles.document} data-bowl-editor={kind}>
     <fieldset disabled={disabled} className={styles.fieldset}>
@@ -108,6 +143,33 @@ function PosBowlTicketSettings({ settings, kind, brandId, brandName, storeName, 
               {groups.map(group => <label className={styles.check} key={group.id}><input type="checkbox" data-ticket-option-group={group.id} disabled={!template.showOptions} checked={template.optionGroupVisibility[group.id] !== false} onChange={event => updateTemplate({ optionGroupVisibility: { ...template.optionGroupVisibility, [group.id]: event.target.checked } })} /><span data-i18n-ignore>{group.name}</span></label>)}
               {!groups.length ? <p className={styles.help}>{t("現在のメニューに選択肢グループがありません。")}</p> : null}
             </details>
+            {kind === "kitchen" ? <details data-kitchen-emphasis-settings>
+              <summary>{t("スープ変更・複数個の強調")}</summary>
+              <label className={styles.emphasisSelect}>
+                <span>{t("標準スープ")}</span>
+                <select data-ticket-standard-soup data-i18n-ignore value={soupAvailable ? soupValue : soup ? "unavailable" : ""} onChange={event => {
+                  const [groupId, optionId] = event.target.value.split("/");
+                  updateTemplate({ standardSoup: groupId && optionId ? { groupId, optionId } : null });
+                }}>
+                  <option value="">{t("指定しない")}</option>
+                  {soup && !soupAvailable ? <option value="unavailable" disabled>{t("現在のメニューにない選択肢")}</option> : null}
+                  {soupGroups.map(group => <optgroup key={group.id} label={group.name}>
+                    {group.options?.map(option => option.id ? <option key={option.id} value={`${group.id}/${option.id}`}>{option.name}</option> : null)}
+                  </optgroup>)}
+                </select>
+              </label>
+              <p className={styles.help}>{t("同じグループで標準以外のスープを選んだときに「スープ変更」と印刷します。")}</p>
+              <span>{t("複数個の数量を強調するグループ")}</span>
+              {quantityGroups.map(group => <label className={styles.check} key={group.id}>
+                <input type="checkbox" data-ticket-quantity-group={group.id} checked={quantityIds.includes(group.id)} onChange={event => updateQuantityHighlight(group.id, event.target.checked)} />
+                <span data-i18n-ignore>{group.name}</span>
+              </label>)}
+              {quantityIds.filter(id => !quantityGroups.some(group => group.id === id)).map(id => <label className={styles.check} key={id}>
+                <input type="checkbox" data-ticket-quantity-group={id} checked onChange={() => updateQuantityHighlight(id, false)} />
+                <span>{t("現在のメニューにないグループ")}</span>
+              </label>)}
+              {!quantityGroups.length && !quantityIds.length ? <p className={styles.help}>{t("複数個を選べるグループはありません。")}</p> : null}
+            </details> : null}
             <label><span>{t("注文区分の位置")}</span><select data-ticket-order-type-position value={template.orderTypePosition} onChange={event => updateTemplate({ orderTypePosition: event.target.value as "below" | "number_right" })}><option value="below">{t("独立した行")}</option><option value="number_right">{t("受取番号の右側（右揃え）")}</option></select></label>
             <p className={styles.help}>{t("番号と注文区分を両方表示すると同じ行になります。番号を非表示にした場合は独立した行に表示します。")}</p>
             {!template.showPickupCode ? <p className={styles.help}>{t("受取番号を非表示にすると、伝票同士の照合ができなくなります。")}</p> : null}

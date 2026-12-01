@@ -1,0 +1,502 @@
+.overview {
+  --overview-surface: color-mix(in srgb, var(--panel) 95%, var(--line));
+  --overview-radius: 14px;
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  color: var(--ink);
+}
+
+.overview :is(h2, h3, h4, dl, dd, p, ul) {
+  margin: 0;
+}
+
+.intro,
+.sectionHeading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 12px;
+}
+
+.intro {
+  margin-bottom: -8px;
+}
+
+.intro h2 {
+  font-size: 1.25rem;
+}
+
+.sectionHeading h3 {
+  font-size: 1rem;
+  font-weight: 750;
+}
+
+.sectionHeading small,
+.subtle,
+.cutoff {
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.panel {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--overview-radius);
+  background: var(--panel);
+}
+
+.scope,
+.periodControls,
+.dateForm,
+.switcher {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+}
+
+.scopeActions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.periodControls {
+  margin-top: 10px;
+  gap: 8px 14px;
+}
+
+.switcher {
+  align-items: center;
+  gap: 4px;
+}
+
+.scope label,
+.dateForm label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 0.79rem;
+  font-weight: 650;
+  color: var(--muted);
+}
+
+.scope select,
+.dateForm input {
+  appearance: auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9rem;
+}
+
+.dateForm input {
+  appearance: none;
+  box-sizing: border-box;
+}
+
+.dateForm {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+}
+
+.overview :global(.secondary-button),
+.switcher button {
+  min-height: 40px;
+  padding: 6px 10px;
+  gap: 5px;
+  font-size: 0.82rem;
+  white-space: normal;
+}
+
+.switcher button {
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--overview-surface);
+  color: var(--muted);
+  font-weight: 650;
+}
+
+.switcher button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.switcher button:not([aria-pressed="true"]):not(:disabled):hover,
+.recordDetails summary:hover {
+  background: var(--overview-surface);
+  color: var(--ink);
+}
+
+.switcher button:disabled {
+  cursor: default;
+  opacity: 0.58;
+}
+
+.cutoff {
+  margin-top: 9px !important;
+}
+
+.error {
+  padding: 9px 12px;
+  border-inline-start: 3px solid var(--amber);
+  background: var(--overview-surface);
+  color: var(--ink);
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
+.detailLink {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 3px;
+  min-height: 32px;
+  color: var(--green);
+  font-size: 0.81rem;
+  font-weight: 700;
+  text-underline-offset: 0.22em;
+}
+
+.detailLink:hover {
+  text-decoration: underline;
+}
+
+.detailLink svg,
+.actionRow > svg,
+.recoveryTotal > svg {
+  flex-shrink: 0;
+}
+
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.metric {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--overview-radius);
+  background: var(--panel);
+}
+
+.metric dt,
+.metric small,
+.channelRow small,
+.recordRow small,
+.recordDetails summary small,
+.actionRow small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.77rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.metric dd {
+  line-height: 1.25;
+}
+
+.metric dd > strong {
+  display: block;
+  color: var(--green);
+  font-size: clamp(1.05rem, 2.5vw + 0.25rem, 1.65rem);
+  font-weight: 750;
+  letter-spacing: -0.035em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.metric small {
+  margin-top: 4px;
+}
+
+.rows {
+  display: grid;
+  list-style: none;
+  padding: 0;
+}
+
+.actionRow,
+.channelRow,
+.hourRow,
+.recordRow,
+.orderRow {
+  display: grid;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.86rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.rows > li + li {
+  border-top: 1px solid var(--line);
+}
+
+.channelRow {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.channelRow > :last-child {
+  text-align: end;
+}
+
+.actionRow {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.actionRow > svg {
+  color: var(--amber);
+}
+
+.restState {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.restState svg {
+  color: var(--green);
+  flex-shrink: 0;
+}
+
+.cashLedger {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--overview-surface);
+}
+
+.cashDate {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--green);
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.cashLedger dl,
+.recoveryBreakdown {
+  margin-top: 8px !important;
+}
+
+.cashLedger dl > div,
+.recoveryBreakdown > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 0;
+  font-size: 0.86rem;
+}
+
+.cashLedger dd,
+.recoveryBreakdown dd {
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.cashLedger .difference {
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+  padding-top: 5px;
+}
+
+.cashLedger .difference[data-variance="true"] {
+  color: var(--amber);
+}
+
+.recovery {
+  margin-top: 14px;
+}
+
+.recoveryTotal {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.recoveryTotal > svg,
+.recoveryTotal strong {
+  color: var(--green);
+}
+
+.recoveryTotal h4 {
+  font-size: 0.9rem;
+}
+
+.recoveryTotal strong {
+  font-size: 1.34rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.recoveryTotal span {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.recordDetails {
+  min-width: 0;
+  min-inline-size: 0;
+  border-block-start: 1px solid var(--line);
+}
+
+.recordDetails summary {
+  display: list-item;
+  cursor: pointer;
+  min-height: 40px;
+  padding: 8px 2px;
+  color: var(--green);
+  font-size: 0.86rem;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.itemList {
+  margin-top: 8px;
+}
+
+.itemList summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(42px, max-content) minmax(50px, max-content);
+  align-items: center;
+  gap: 6px 10px;
+  color: var(--ink);
+}
+
+.itemList summary > :first-child {
+  padding-inline-start: 14px;
+  position: relative;
+}
+
+.itemList summary > :first-child::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 1px;
+  top: 0.42em;
+  width: 7px;
+  height: 7px;
+  border-right: 1.7px solid var(--green);
+  border-bottom: 1.7px solid var(--green);
+  transform: rotate(-45deg);
+}
+
+.itemList details[open] summary > :first-child::before {
+  transform: rotate(45deg);
+}
+
+.itemList summary > :not(:first-child),
+.orderRow > :not(:first-child) {
+  text-align: end;
+}
+
+.recordRow,
+.orderRow {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.orderRow {
+  grid-template-columns: minmax(0, 1fr) minmax(42px, max-content) minmax(50px, max-content);
+  padding-inline-start: 16px;
+}
+
+.panel > .switcher {
+  margin-bottom: 8px;
+}
+
+.hourRow {
+  grid-template-columns: minmax(42px, auto) minmax(20px, 1fr) minmax(35px, max-content) minmax(58px, max-content);
+}
+
+.hourRow > :nth-last-child(-n+2) {
+  text-align: end;
+}
+
+.hourBar {
+  overflow: hidden;
+  height: 5px;
+  border-radius: 9px;
+  background: var(--overview-surface);
+}
+
+.hourBar span {
+  display: block;
+  height: 100%;
+  min-width: 0;
+  background: var(--green);
+}
+
+@media (max-width: 850px) {
+  .metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .overview {
+    gap: 14px;
+  }
+
+  .scope {
+    column-gap: 6px;
+  }
+
+  .panel,
+  .metric {
+    padding: 11px;
+  }
+
+  .periodControls,
+  .dateForm {
+    width: 100%;
+  }
+}
+
+@media (max-width: 355px) {
+  .scope {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .scopeActions {
+    grid-column: 2;
+  }
+
+  .actionRow {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .actionRow .detailLink {
+    grid-column: 2;
+    justify-self: start;
+  }
+}

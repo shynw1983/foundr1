@@ -20,26 +20,35 @@ final class InventoryApiClient {
     static final String INVENTORY_URL = BASE_URL + "/api/store/display/kitchen/inventory";
     static final String CACHE_NAME = "quick_inventory_cache";
     static final String CACHE_KEY = "all_items_json";
+    private static final String SESSION_COOKIE_PREFIX = "foundr1_os_session=";
 
     private InventoryApiClient() {}
 
     // Do not persist a session cookie. Its fingerprint only partitions display snapshots after account changes.
     static String sessionKey() {
-        return sessionKey(CookieManager.getInstance().getCookie(BASE_URL));
+        return sessionKey(sessionCookie(CookieManager.getInstance().getCookie(BASE_URL)));
     }
-    private static String sessionKey(String cookies) {
+    private static String sessionCookie(String cookies) {
         if (cookies == null) return "";
         for (String cookie : cookies.split(";")) {
             String entry = cookie.trim();
-            if (!entry.startsWith("foundr1_os_session=")) continue;
-            try {
-                byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(entry.getBytes(StandardCharsets.UTF_8));
-                StringBuilder result = new StringBuilder();
-                for (byte value : digest) result.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-                return result.toString();
-            } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+            if (entry.startsWith(SESSION_COOKIE_PREFIX) && entry.length() > SESSION_COOKIE_PREFIX.length()) {
+                return entry;
+            }
         }
         return "";
+    }
+
+    private static String sessionKey(String cookie) {
+        if (cookie.isEmpty()) return "";
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(cookie.getBytes(StandardCharsets.UTF_8));
+            StringBuilder result = new StringBuilder();
+            for (byte value : digest) result.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
+            return result.toString();
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     static JSONObject loadOperation(String storeId) throws Exception {
@@ -125,11 +134,7 @@ final class InventoryApiClient {
     static JSONObject loadAll(String storeId) throws Exception {
         // Use the same ID-addressed catalog as the Store sales-status page.
         // Kitchen inventory rows can aggregate several options by ingredient.
-        JSONObject result = normalizeMenuSettings(loadConfiguration(storeId));
-        if (storeId != null && !storeId.isEmpty() && !storeId.equals(result.optString("storeId"))) {
-            throw new ApiException(403, "店舗の操作権限を確認してください。 / 请确认门店操作权限。");
-        }
-        return result;
+        return normalizeMenuSettings(loadConfiguration(storeId, null));
     }
 
     static JSONObject loadHistory(String storeId) throws Exception {
@@ -137,11 +142,22 @@ final class InventoryApiClient {
             + URLEncoder.encode(storeId, "UTF-8"), null);
     }
 
-    static JSONObject loadConfiguration(String storeId) throws Exception {
-        String query = storeId == null || storeId.trim().isEmpty()
-            ? ""
-            : "?storeId=" + URLEncoder.encode(storeId.trim(), "UTF-8");
-        return request("GET", BASE_URL + "/api/store/menu-settings" + query, null);
+    static JSONArray loadWidgetStores(String expectedSession) throws Exception {
+        JSONObject body = request("GET", BASE_URL + "/api/store/context", null, expectedSession);
+        return body.getJSONObject("access").getJSONArray("stores");
+    }
+
+    static JSONObject loadConfiguration(String storeId, String expectedSession) throws Exception {
+        if (storeId == null || storeId.trim().isEmpty()) {
+            throw new ApiException(400, "店舗を選択してください。 / 请选择门店。");
+        }
+        String requestedStoreId = storeId.trim();
+        JSONObject response = request("GET", BASE_URL + "/api/store/menu-settings?storeId="
+            + URLEncoder.encode(requestedStoreId, "UTF-8"), null, expectedSession);
+        if (!requestedStoreId.equals(response.optString("selectedStoreId"))) {
+            throw new ApiException(403, "店舗の操作権限を確認してください。 / 请确认门店操作权限。");
+        }
+        return response;
     }
 
     static JSONObject apply(QuickInventoryActivity.InventoryItem item, boolean available) throws Exception {
@@ -293,12 +309,13 @@ final class InventoryApiClient {
             connection.setRequestMethod(method);
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("X-Foundr1-Native-Surface", "store-widget");
-            String cookies = CookieManager.getInstance().getCookie(BASE_URL);
-            if (expectedSession != null && (expectedSession.isEmpty() || !expectedSession.equals(sessionKey(cookies)))) {
+            // The widget supplies its own store. Send the login credential without the WebView's store filter.
+            String cookie = sessionCookie(CookieManager.getInstance().getCookie(BASE_URL));
+            if (expectedSession != null && (expectedSession.isEmpty() || !expectedSession.equals(sessionKey(cookie)))) {
                 throw new ApiException(409, "ログインが変更されました。再読み込みしてください。");
             }
-            if (cookies != null && !cookies.trim().isEmpty()) {
-                connection.setRequestProperty("Cookie", cookies);
+            if (!cookie.isEmpty()) {
+                connection.setRequestProperty("Cookie", cookie);
             }
             if (payload != null) {
                 byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);

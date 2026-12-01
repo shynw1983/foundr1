@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { sql } from "./db";
+import { isDemaeManualOnly } from "./bridge-manual-platform";
+import { isShimizuDemaeVpsFull } from "./demae-vps-execution";
 import { inventoryPlatformExternalIds, loadInventoryPlatformExternalIdMap,loadDemaeStagingHints } from "./inventory-platform-object-mappings";
 import { assertNoWholeStoreSync, withInventoryOperationLock } from "./inventory-operation-lock";
 import { inventoryReferencePlatform, validateUberAvailability, type AuditTarget, type InventoryReferencePlatform } from "./inventory-authority-policy";
@@ -211,14 +213,22 @@ export async function startUberAvailabilitySync(storeId: string, targets: Omit<A
     const commandId = randomUUID();
     const destinations=await sql`select distinct source_platform as platform from store_sales_sources where store_id=${storeId} and is_enabled=true and source_platform in ('rocket_now','demae_can')`;
     const policy=await comparisonExclusions(storeId);
-    const comparisonPlatforms=destinations.map(p=>String(p.platform));
+    const manualDemae=destinations.some(row=>row.platform==='demae_can') && await isDemaeManualOnly(storeId);
+    const comparisonPlatforms=destinations.filter(p=>!manualDemae||p.platform!=='demae_can').map(p=>String(p.platform));
     const comparisonExcluded=comparisonPlatforms.flatMap(platform=>auditTargets.filter(t=>t.label.includes('こちら商品ではありません')||policy.some(p=>p.platform===platform&&p.kind===t.kind&&p.targetId===t.targetId)).map(t=>({platform,kind:t.kind,targetId:t.targetId})));
+    // Keep the existing whole-store confirmation usable without turning a
+    // not-yet-bound Demae item into a guessed mapping or a permanent exclusion.
+    const demaeUnboundHeld=comparisonPlatforms.includes('demae_can')&&await isShimizuDemaeVpsFull(storeId)
+      ? auditTargets.filter(t=>!inventoryPlatformExternalIds(mappings,'demae_can',t).length
+        && !comparisonExcluded.some(e=>e.platform==='demae_can'&&e.kind===t.kind&&e.targetId===t.targetId))
+        .map(({kind,targetId})=>({kind,targetId})) : [];
     const destinationCommands=comparisonPlatforms.map(platform=>({platform,targets:auditTargets.filter(t=>!comparisonExcluded.some(e=>e.platform===platform&&e.kind===t.kind&&e.targetId===t.targetId)).map(t=>({...t,knownExternalIds:inventoryPlatformExternalIds(mappings,platform,t)})).filter(t=>t.knownExternalIds.length)}));
     const demaeStaging=comparisonPlatforms.includes('demae_can')?await loadDemaeStagingHints(storeId):[];
     await sql.transaction([
       sql`insert into menu_inventory_sync_runs (id,store_id,run_type,action,item_label,inventory_key,source,requested_by,details)
         values (${runId},${storeId},'full_sync','full_sync','Uber 基準の全店手動同期',${`full-sync:${runId}`},'store',${requestedBy},
-          ${JSON.stringify({authority:'uber_eats',referencePlatform:'uber_eats',phase:'reading_uber',targetCount:auditTargets.length,excluded,comparisonVersion:1,comparisonPlatforms,comparisonExclusions:comparisonExcluded})}::jsonb)`,
+          ${JSON.stringify({authority:'uber_eats',referencePlatform:'uber_eats',phase:'reading_uber',targetCount:auditTargets.length,excluded,comparisonVersion:1,comparisonPlatforms,comparisonExclusions:comparisonExcluded,
+            ...(demaeUnboundHeld.length?{demaeUnboundHeld}:{}),...(manualDemae?{manualPlatforms:['demae_can']}:{})})}::jsonb)`,
       sql`insert into local_bridge_commands (id,store_id,platform,command_type,idempotency_key,payload)
         values (${commandId},${storeId},'uber_eats','audit_inventory',${`uber-full-sync:${runId}`},
           ${JSON.stringify({availabilityAuthority:'uber_eats',fullSyncRunId:runId,targets:auditTargets})}::jsonb)`,
@@ -282,6 +292,11 @@ export async function applyUberAvailabilitySync(storeId: string, payload: Record
     }
     await assertReferenceAudit(storeId,reference,details,comparisonCommands);
     const mappings=await assertReferenceMappings(storeId,{...details,snapshot:details.snapshot??{targets:payload.targets,result}},comparisonCommands,reference);
+    const demaeUnboundHeld=Array.isArray(details.demaeUnboundHeld)?details.demaeUnboundHeld as Array<{kind:'item'|'option';targetId:string}>:[];
+    if(demaeUnboundHeld.length&&(!await isShimizuDemaeVpsFull(storeId)
+      || demaeUnboundHeld.some(held=>inventoryPlatformExternalIds(mappings,'demae_can',held).length))) {
+      throw new Error('出前館の商品対応が読取後に変更されました。再読み取りしてください。');
+    }
     const audited=uberAudited.flatMap(t=>{
       const row=comparison.rows.find(r=>r.kind===t.kind&&r.targetId===t.targetId);
       return typeof row?.referenceAvailable==='boolean'?[{...t,isAvailable:row.referenceAvailable}]:[];
@@ -295,14 +310,22 @@ export async function applyUberAvailabilitySync(storeId: string, payload: Record
       join store_brands b on b.brand_id=s.brand_id and b.store_id=${storeId}
       where s.is_enabled=false and (s.store_id is null or s.store_id=${storeId})`;
     const authorityExclusions = await comparisonExclusions(storeId);
-    const enabled = await sql`select distinct source_platform as platform from store_sales_sources
+    const connections = await sql`select distinct source_platform as platform from store_sales_sources
       where store_id=${storeId} and is_enabled=true and source_platform in ('uber_eats','rocket_now','demae_can')`;
+    const manualDemae=await isDemaeManualOnly(storeId);
+    const enabled=manualDemae?connections.filter(row=>row.platform!=='demae_can'):connections;
+    const expected=['uber_eats',...(details.comparisonPlatforms??[])];
+    if(expected.length!==enabled.length||!expected.every(platform=>enabled.some(row=>row.platform===platform)))
+      throw new Error('連携設定が読取後に変更されました。再読み取りしてください。');
     const commands: Array<{id:string;platform:string;payload:Record<string,unknown>;error?:string}> = [];
     const excluded: Array<{platform:string;label:string;reason:string}> = [];
     for (const {platform} of enabled) {
       if(platform===reference)continue;
       if(platform!=='uber_eats'&&!comparison.platforms.includes(String(platform)))throw new Error('連携設定が読取後に変更されました。再読み取りしてください。');
       const platformTargets=audited.filter(t=>{
+        if(platform==='demae_can'&&demaeUnboundHeld.some(held=>held.kind===t.kind&&held.targetId===t.targetId)) {
+          excluded.push({platform,label:t.label,reason:'demae_mapping_missing_held'});return false;
+        }
         if(comparison.rows.some(r=>r.kind===t.kind&&r.targetId===t.targetId&&r.cells[String(platform)]?.state==='staged'&&(!t.isAvailable||!r.cells[String(platform)].releaseReady))) {
           excluded.push({platform:String(platform),label:t.label,reason:'verified_unpublished_draft'});return false;
         }
@@ -360,7 +383,11 @@ export async function applyUberAvailabilitySync(storeId: string, payload: Record
       sql`delete from menu_inventory_availability_blocks b using jsonb_to_recordset(${reference==='uber_eats'?data:blockConflicts}::jsonb) as t(kind text,"targetId" uuid)
         where b.store_id=${storeId} and b.target_kind=t.kind and b.target_id=t."targetId"`,
       sql`delete from menu_platform_availability_settings s using jsonb_to_recordset(${data}::jsonb) as t(kind text,"targetId" uuid)
-        where ${reference==='uber_eats'} and s.store_id=${storeId} and s.target_kind=t.kind and s.target_id=t."targetId"`,
+        where ${reference==='uber_eats'} and s.store_id=${storeId} and s.target_kind=t.kind and s.target_id=t."targetId"
+          and (s.platform<>'demae_can' or not exists (
+            select 1 from jsonb_to_recordset(${JSON.stringify(demaeUnboundHeld)}::jsonb) as held(kind text,"targetId" uuid)
+            where held.kind=s.target_kind and held."targetId"=s.target_id
+          ))`,
       sql`delete from menu_platform_availability_settings s using jsonb_to_recordset(${overrideConflicts}::jsonb) as t(kind text,"targetId" uuid,platform text)
         where ${reference!=='uber_eats'} and s.store_id=${storeId} and s.target_kind=t.kind and s.target_id=t."targetId" and s.platform=t.platform`,
       sql`insert into menu_store_settings (brand_id,store_id,menu_catalog_item_id,is_available,stock_status,status_note,updated_at)

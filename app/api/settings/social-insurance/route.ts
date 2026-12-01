@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import { parseSocialInsuranceWorkbook } from "../../../../lib/social-insurance-workbook";
 import { requireMasterOsSession, requireOsSession } from "../../../../lib/api-auth";
 import { writeAuditLog } from "../../../../lib/audit-log";
 import { sql } from "../../../../lib/db";
@@ -8,88 +8,6 @@ type UploadPayload = {
   fileBase64?: string;
   fiscalYear?: number | string;
 };
-
-function toNumber(value: unknown) {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  const numberValue = Number(String(value ?? "").replace(/[,\s円]/g, ""));
-  return Number.isFinite(numberValue) ? numberValue : null;
-}
-
-function normalizePrefecture(sheetName: string) {
-  return sheetName.endsWith("県") || sheetName.endsWith("府") || sheetName.endsWith("都") || sheetName === "北海道"
-    ? sheetName
-    : `${sheetName}県`;
-}
-
-function detectFiscalYear(title: string, fallback: unknown) {
-  const fallbackYear = Number(fallback);
-  if (Number.isFinite(fallbackYear) && fallbackYear >= 2020 && fallbackYear <= 2100) return Math.round(fallbackYear);
-  const reiwa = /令和\s*(\d+)\s*年/.exec(title);
-  if (reiwa) return 2018 + Number(reiwa[1]);
-  const western = /(20\d{2})年/.exec(title);
-  return western ? Number(western[1]) : new Date().getFullYear();
-}
-
-function parseSocialInsuranceWorkbook(fileBase64: string, fiscalYearValue: unknown) {
-  const workbook = XLSX.read(Buffer.from(fileBase64, "base64"), { type: "buffer" });
-  const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-  const firstRows = XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: "" }) as unknown[][];
-  const title = String(firstRows[0]?.find((value) => String(value).trim()) ?? "健康保険・厚生年金保険の保険料額表");
-  const fiscalYear = detectFiscalYear(title, fiscalYearValue);
-  const rows: Array<{
-    prefecture: string;
-    grade: string;
-    standardMonthlyAmount: number;
-    rewardMin: number | null;
-    rewardMax: number | null;
-    healthRateWithoutCare: number | null;
-    healthRateWithCare: number | null;
-    childSupportRate: number | null;
-    pensionRate: number | null;
-    healthHalfWithoutCare: number | null;
-    healthHalfWithCare: number | null;
-    childSupportHalf: number | null;
-    pensionHalf: number | null;
-    sortOrder: number;
-  }> = [];
-
-  for (const sheetName of workbook.SheetNames) {
-    const sheet = workbook.Sheets[sheetName];
-    const sheetRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" }) as unknown[][];
-    const rateRow = sheetRows[7] ?? [];
-    const prefecture = normalizePrefecture(sheetName);
-    const healthRateWithoutCare = toNumber(rateRow[5]);
-    const healthRateWithCare = toNumber(rateRow[7]);
-    const childSupportRate = toNumber(rateRow[9]);
-    const pensionRate = toNumber(rateRow[11]);
-
-    for (const [index, row] of sheetRows.entries()) {
-      if (index < 10) continue;
-      const standardMonthlyAmount = toNumber(row[1]);
-      const rewardMax = toNumber(row[4]);
-      if (!standardMonthlyAmount || !rewardMax) continue;
-      rows.push({
-        prefecture,
-        grade: String(row[0] ?? ""),
-        standardMonthlyAmount,
-        rewardMin: toNumber(row[2]),
-        rewardMax,
-        healthRateWithoutCare,
-        healthRateWithCare,
-        childSupportRate,
-        pensionRate,
-        healthHalfWithoutCare: toNumber(row[6]),
-        healthHalfWithCare: toNumber(row[8]),
-        childSupportHalf: toNumber(row[10]),
-        pensionHalf: toNumber(row[12]),
-        sortOrder: rows.length
-      });
-    }
-  }
-
-  if (!rows.length) throw new Error("社会保険料表の明細行を読み取れませんでした。");
-  return { title, fiscalYear, rows };
-}
 
 export async function GET() {
   const session = await requireOsSession();
@@ -131,8 +49,13 @@ export async function POST(request: Request) {
     return Response.json({ error: error instanceof Error ? error.message : "社会保険料表を読み取れませんでした。" }, { status: 400 });
   }
 
-  const upserted = await sql`
+  const targetTable = sql`
+    select id from social_insurance_tables where fiscal_year = ${parsed.fiscalYear}
+    order by is_active desc, created_at desc, id limit 1
+  `;
+  const upsertTable = sql`
     insert into social_insurance_tables (
+      id,
       fiscal_year,
       title,
       source_file_name,
@@ -142,6 +65,7 @@ export async function POST(request: Request) {
       uploaded_by
     )
     values (
+      coalesce((${targetTable}), gen_random_uuid()),
       ${parsed.fiscalYear},
       ${parsed.title},
       ${body.fileName ?? null},
@@ -150,7 +74,7 @@ export async function POST(request: Request) {
       true,
       ${session.id}
     )
-    on conflict (fiscal_year)
+    on conflict (id)
     do update set
       title = excluded.title,
       source_file_name = excluded.source_file_name,
@@ -161,12 +85,18 @@ export async function POST(request: Request) {
       created_at = now()
     returning id::text
   `;
-  const tableId = String(upserted[0]?.id ?? "");
-
-  await sql`delete from social_insurance_table_rows where table_id = ${tableId}`;
+  const deleteOldRows = sql`
+    delete from social_insurance_table_rows
+    where table_id = (${targetTable})
+  `;
+  const writes = [
+    sql`select pg_advisory_xact_lock(hashtext('social_insurance_tables'), ${parsed.fiscalYear}::integer)`,
+    upsertTable,
+    deleteOldRows
+  ];
   for (let index = 0; index < parsed.rows.length; index += 500) {
     const chunk = parsed.rows.slice(index, index + 500);
-    await sql`
+    writes.push(sql`
       insert into social_insurance_table_rows (
         table_id,
         prefecture,
@@ -185,7 +115,7 @@ export async function POST(request: Request) {
         sort_order
       )
       select
-        ${tableId}::uuid,
+        (${targetTable}),
         *
       from unnest(
         ${chunk.map((row) => row.prefecture)}::text[],
@@ -203,8 +133,11 @@ export async function POST(request: Request) {
         ${chunk.map((row) => row.pensionHalf)}::numeric[],
         ${chunk.map((row) => row.sortOrder)}::integer[]
       )
-    `;
+    `);
   }
+
+  const [, upserted] = await sql.transaction(writes);
+  const tableId = String(upserted[0].id);
 
   await writeAuditLog({
     actorEmployeeId: session.id,

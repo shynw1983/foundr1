@@ -12,6 +12,7 @@ export type PosCampaignFields = {
   giftItemIds?: string[];
   giftOptionIds?: string[];
   giftOptionGroupIds?: string[];
+  takeoutPackagingDiscount?: number;
 };
 export type PosDiscountRule = PosCampaignFields & {
   key: string; name: string; enabled: boolean;
@@ -31,7 +32,7 @@ export function posCampaignDate(now: number | Date = Date.now()) {
   const date = new Date(timestamp + 9 * 3600000);
   return Number.isFinite(timestamp) && Number.isFinite(date.valueOf()) ? date.toISOString().slice(0, 10) : "";
 }
-export function normalizePosCampaignFields(value: unknown): Required<PosCampaignFields> {
+export function normalizePosCampaignFields(value: unknown): Required<Omit<PosCampaignFields, "takeoutPackagingDiscount">> & Pick<PosCampaignFields, "takeoutPackagingDiscount"> {
   const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
   return {
     applicationMode: source.applicationMode === "campaign" ? "campaign" : "manual",
@@ -40,6 +41,9 @@ export function normalizePosCampaignFields(value: unknown): Required<PosCampaign
     bowlDefaultChoice: source.bowlDefaultChoice === "discount" ? "discount" : "none",
     bowlBenefitMode: source.bowlBenefitMode === "gift_only" || source.bowlBenefitMode === "discount_only" ? source.bowlBenefitMode : "choice",
     giftButtonLabel: text(source.giftButtonLabel).slice(0, 40),
+    ...(source.applicationMode === "campaign" && source.campaignBasis === "bowl_choice" && source.bowlBenefitMode === "gift_only"
+      && isPosPackagingCampaignAmount(source.takeoutPackagingDiscount) && source.takeoutPackagingDiscount > 0
+      ? { takeoutPackagingDiscount: source.takeoutPackagingDiscount } : {}),
     giftCategories: Array.isArray(source.giftCategories) ? source.giftCategories.filter((r): r is {brandId:string;category:string} => !!r && typeof r === "object" && typeof r.brandId === "string" && typeof r.category === "string").slice(0, 100).map(r => ({brandId:r.brandId,category:r.category})) : [],
     giftOptionIds: Array.isArray(source.giftOptionIds) ? [...new Set(source.giftOptionIds.filter((id):id is string => typeof id === "string" && id.length > 0 && id.length <= 200))].slice(0,500) : [],
     giftOptionGroupIds: Array.isArray(source.giftOptionGroupIds) ? [...new Set(source.giftOptionGroupIds.filter((id):id is string => typeof id === "string" && id.length > 0 && id.length <= 200))].slice(0,100) : [],
@@ -47,6 +51,10 @@ export function normalizePosCampaignFields(value: unknown): Required<PosCampaign
     minimumSubtotal: source.minimumSubtotal === undefined && source.applicationMode !== "campaign" ? 0 : Number.isSafeInteger(Number(source.minimumSubtotal)) && Number(source.minimumSubtotal) >= 0 && Number(source.minimumSubtotal) <= 9999999 ? Number(source.minimumSubtotal) : -1
   };
 }
+function isPosPackagingCampaignAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 9999;
+}
+
 /** Validate before persisting; malformed saved rules also fail closed during evaluation. */
 export function validatePosCampaignPresets(value: unknown): string | null {
   if (!Array.isArray(value)) return "割引・キャンペーンの設定を確認してください。";
@@ -56,6 +64,11 @@ export function validatePosCampaignPresets(value: unknown): string | null {
     if (!entry || typeof entry !== "object") return "割引・キャンペーンの設定を確認してください。";
     const row = entry as Record<string, unknown>;
     if (row.applicationMode !== undefined && row.applicationMode !== "manual" && row.applicationMode !== "campaign") return "割引の適用方法が正しくありません。";
+    if (row.takeoutPackagingDiscount !== undefined &&
+      (!isPosPackagingCampaignAmount(row.takeoutPackagingDiscount)
+        || (row.takeoutPackagingDiscount > 0 && (row.applicationMode !== "campaign" || row.campaignBasis !== "bowl_choice" || row.bowlBenefitMode !== "gift_only")))) {
+      return "持ち帰り容器代の割引は、店内でプレゼントを提供する1杯ごとの特典に0〜9,999円で設定してください。";
+    }
     if (row.applicationMode !== "campaign") continue;
     const key = text(row.key);
     if (!key || keys.has(key)) return "キャンペーンの識別子が重複しています。";
@@ -100,6 +113,10 @@ export function isPosCampaignActive(rule: PosDiscountRule, now: number | Date = 
   return rule.enabled && rule.applicationMode === "campaign" && Boolean(today) && (
     (!rule.startsOn && !rule.endsOn) || (isPosCampaignDate(rule.startsOn) && isPosCampaignDate(rule.endsOn) && rule.startsOn <= rule.endsOn && rule.startsOn <= today && today <= rule.endsOn));
 }
+export function posCampaignRulesForOrderType<T extends PosDiscountRule>(rules: T[], orderType: string): T[] {
+  return orderType === "eat_in" ? rules : rules.filter(rule => !rule.takeoutPackagingDiscount);
+}
+
 export function evaluatePosDiscounts<T extends PosDiscountRule>(rules: T[], manualKey: string, lines: PosDiscountLine[], subtotal: number, now: number | Date = Date.now()) {
   const manual = rules.find(rule => rule.enabled && rule.applicationMode !== "campaign" && rule.key === manualKey);
   let preset = manual;

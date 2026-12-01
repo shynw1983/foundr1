@@ -403,12 +403,14 @@ export default function TimecardShiftRequestsPage() {
             <span className="source-indicator">{isLoading ? "読み込み中" : `未確認 ${openCount} 件`}</span>
           </div>
           <div className="timecard-toolbar">
-            <select value={selectedStoreId} onChange={(event) => {
-              setSelectedStoreId(event.target.value);
-              void loadRequests(event.target.value, selectedPeriodKey);
-            }}>
-              {data?.stores.map((store) => <option value={store.id} key={store.id}>{store.name}</option>)}
-            </select>
+            {(data?.stores.length ?? 0) > 1 ? (
+              <select value={selectedStoreId} onChange={(event) => {
+                setSelectedStoreId(event.target.value);
+                void loadRequests(event.target.value, selectedPeriodKey);
+              }}>
+                {data?.stores.map((store) => <option value={store.id} key={store.id}>{store.name}</option>)}
+              </select>
+            ) : null}
             <button className="secondary-button" type="button" onClick={() => loadRequests(selectedStoreId, selectedPeriodKey)}>
               <RefreshCw size={16} />
               更新

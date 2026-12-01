@@ -258,4 +258,28 @@ public class StoreAndBleScaleReconnectTest {
         elapseWithHeartbeats(5000); step(); assertTrue(RecordingDevice.connections.isEmpty());
         assertTrue(scale.select(ADDRESS).optBoolean("ok")); assertNotNull(currentGatt());
     }
+
+    @Test public void stateDiagnosticsPreserveTheOriginalSessionAndGattErrorWithoutDeviceIdentity() {
+        List<String> records=new ArrayList<>();
+        scale.setRelayContext(TOKEN,true,"11111111-1111-4111-8111-111111111111",3);
+        scale.setListener(new StoreAndBleScale.Listener(){
+            @Override public void onLine(String line,String session,int epoch,long time){}
+            @Override public void onDiagnostic(String identity,String session,String code,Integer detail){
+                assertEquals(StoreRelayDiagnostics.identity(TOKEN),identity);
+                records.add(session+":"+code+":"+detail);
+            }
+        });
+        callback.onConnectionStateChange(oldGatt,133,BluetoothProfile.STATE_DISCONNECTED);barrier();
+        assertEquals(List.of("11111111-1111-4111-8111-111111111111:android_ble_link_error:133",
+            "11111111-1111-4111-8111-111111111111:android_ble_disconnected:null"),records);
+        assertNull(currentGatt());assertFalse(ReflectionHelpers.getField(scale,"manualDisconnect"));
+    }
+    @Test public void aBrokenDiagnosticListenerNeverInterruptsDisconnectOrRetryScheduling() {
+        scale.setListener(new StoreAndBleScale.Listener(){
+            @Override public void onLine(String line,String session,int epoch,long time){}
+            @Override public void onDiagnostic(String identity,String session,String code,Integer detail){throw new IllegalStateException("telemetry unavailable");}
+        });
+        powerOff();assertEquals("disconnected",scale.snapshot().optString("state"));assertNull(currentGatt());
+        elapseWithHeartbeats(5000);step();assertEquals(List.of(ADDRESS),RecordingDevice.addresses);
+    }
 }

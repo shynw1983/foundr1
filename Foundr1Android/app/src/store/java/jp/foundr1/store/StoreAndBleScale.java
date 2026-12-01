@@ -22,6 +22,7 @@ public final class StoreAndBleScale {
         default void onLine(String line, String session, int epoch, long measurementElapsed, String tareToken) {
             onLine(line, session, epoch, measurementElapsed);
         }
+        default void onDiagnostic(String identity, String session, String code, Integer detail) {}
     }
     public static final int PERMISSION_REQUEST = 7341;
     private static final UUID SERVICE = UUID.fromString("5699d362-0c53-11e7-93ae-92361f002671");
@@ -106,6 +107,14 @@ public final class StoreAndBleScale {
         catch(Exception error) { throw new IllegalStateException(error); }
     }
     public void setListener(Listener value) { run(() -> { listener = value; return result(true,""); }); }
+    private void diagnostic(String code, Integer detail) {
+        try { if (listener != null && !identity.isEmpty()) listener.onDiagnostic(identity, session, code, detail); }
+        catch (RuntimeException ignored) { /* Observability never changes GATT/query behavior. */ }
+    }
+    private void setState(String next) {
+        if (state.equals(next)) return;
+        state = next; diagnostic("android_ble_" + next, null);
+    }
     public void setRelayContext(String tokenIdentity, boolean active, String nextSession, int nextEpoch) {
         setRelayContext(tokenIdentity, active, nextSession, nextEpoch, null);
     }
@@ -115,7 +124,7 @@ public final class StoreAndBleScale {
             try { nextTare = TareContext.parse(nextTareContext); }
             catch (Exception error) {
                 enabled = false; verifiedElapsed = 0; stopScan(); closeGatt(); session = ""; epoch = -1; tareContext = TareContext.LEGACY;
-                state = "tare_context_error"; message = "容器重量の設定を確認できません。接続を確認してください。";
+                setState("tare_context_error"); message = "容器重量の設定を確認できません。接続を確認してください。";
                 return result(false, message);
             }
             String nextIdentity = tokenIdentity == null || tokenIdentity.isEmpty() ? "" : hash(tokenIdentity);
@@ -139,8 +148,8 @@ public final class StoreAndBleScale {
             }
             tareContext = nextTare;
             session = safeSession; epoch = nextEpoch; enabled = active && !identity.isEmpty(); verifiedElapsed = SystemClock.elapsedRealtime();
-            if (!enabled) { waitingPermission = false; permissionActivity.clear(); stopScan(); closeGatt(); state = "disabled"; message = "店舗で電子はかり連携を有効にしてください。"; }
-            else if (gatt == null && !manualDisconnect && !scanning) { state = address.isEmpty() ? "not_selected" : "disconnected"; message = address.isEmpty() ? "使う電子はかりを選んでください。" : "選択した電子はかりへの接続を待っています。"; }
+            if (!enabled) { waitingPermission = false; permissionActivity.clear(); stopScan(); closeGatt(); setState("disabled"); message = "店舗で電子はかり連携を有効にしてください。"; }
+            else if (gatt == null && !manualDisconnect && !scanning) { setState(address.isEmpty() ? "not_selected" : "disconnected"); message = address.isEmpty() ? "使う電子はかりを選んでください。" : "選択した電子はかりへの接続を待っています。"; }
             return result(true,"");
         });
     }
@@ -173,7 +182,7 @@ public final class StoreAndBleScale {
             if (!authorized()) return result(false,"店舗との接続を確認してから、電子はかりを検索してください。");
             if (!permissions()) {
                 permissionActivity = new WeakReference<>(activity); waitingPermission = true;
-                state = "permission_required"; message = "近くの機器への接続を許可してください。";
+                setState("permission_required"); message = "近くの機器への接続を許可してください。";
                 activity.runOnUiThread(() -> {
                     if (!activity.isFinishing()) activity.requestPermissions(Build.VERSION.SDK_INT >= 31
                         ? new String[]{Manifest.permission.BLUETOOTH_SCAN,Manifest.permission.BLUETOOTH_CONNECT}
@@ -190,26 +199,26 @@ public final class StoreAndBleScale {
         scale.run(() -> {
             if (!scale.waitingPermission) return scale.result(true,"");
             scale.waitingPermission = false; scale.permissionActivity.clear();
-            if (!scale.permissions()) { scale.state = "permission_denied"; scale.message = "電子はかりを探すには、近くの機器への接続許可が必要です。"; return scale.result(false,scale.message); }
+            if (!scale.permissions()) { scale.setState("permission_denied"); scale.message = "電子はかりを探すには、近くの機器への接続許可が必要です。"; return scale.result(false,scale.message); }
             return scale.beginScan();
         });
     }
     private JSONObject beginScan() {
         if (!authorized()) return result(false,"店舗との接続を確認してから、電子はかりを検索してください。");
-        if (!bluetoothOn()) { state = "bluetooth_off"; message = "スマホの Bluetooth をオンにしてください。"; return result(false,message); }
-        if (!locationOn()) { state = "location_off"; message = "電子はかりを探すには、スマホの位置情報をオンにしてください。"; return result(false,message); }
+        if (!bluetoothOn()) { setState("bluetooth_off"); message = "スマホの Bluetooth をオンにしてください。"; return result(false,message); }
+        if (!locationOn()) { setState("location_off"); message = "電子はかりを探すには、スマホの位置情報をオンにしてください。"; return result(false,message); }
         stopScan(); closeGatt(); devices.clear();
         try {
             scanner = adapter().getBluetoothLeScanner();
             if (scanner == null) throw new IllegalStateException();
             // Official advertising contains a local name, not the private service UUID.
             scanner.startScan(null,new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),scanCallback);
-            scanning = true; scanUntil = SystemClock.elapsedRealtime()+SCAN_MS; state = "scanning";
+            scanning = true; scanUntil = SystemClock.elapsedRealtime()+SCAN_MS; setState("scanning");
             message = "A&D の電子はかりを検索しています。見つからない場合は、はかりの電源を入れ直してください。";
             return result(true,"");
-        } catch(Exception error) { state = "error"; message = "電子はかりの検索を開始できません。Bluetooth と接続許可を確認してください。"; return result(false,message); }
+        } catch(Exception error) { setState("error"); message = "電子はかりの検索を開始できません。Bluetooth と接続許可を確認してください。"; return result(false,message); }
     }
-    public JSONObject cancelScan() { return run(() -> { waitingPermission = false; stopScan(); state = gatt == null ? "disconnected" : state; message = "電子はかりの検索を終了しました。"; return result(true,""); }); }
+    public JSONObject cancelScan() { return run(() -> { waitingPermission = false; stopScan(); setState(gatt == null ? "disconnected" : state); message = "電子はかりの検索を終了しました。"; return result(true,""); }); }
     private void stopScan() { try { if (scanner != null && scanning) scanner.stopScan(scanCallback); } catch(Exception ignored) {} scanning = false; scanner = null; }
     public JSONObject select(String target) {
         return run(() -> {
@@ -221,14 +230,14 @@ public final class StoreAndBleScale {
             connect(); return result(true,"");
         });
     }
-    public JSONObject disconnect() { return run(() -> { manualDisconnect = true; stopScan(); closeGatt(); state = "disconnected"; message = "電子はかりとの接続を停止しました。"; return result(true,""); }); }
-    public JSONObject forget() { return run(() -> { manualDisconnect = true; stopScan(); closeGatt(); address = ""; name = ""; prefs.edit().clear().apply(); state = "not_selected"; message = "このスマホに保存した電子はかりの設定を削除しました。"; return result(true,""); }); }
-    public void suspend() { run(() -> { enabled = false; verifiedElapsed = 0; waitingPermission = false; permissionActivity.clear(); stopScan(); closeGatt(); state = "disabled"; message = "電子はかりとの接続を停止しています。"; return result(true,""); }); }
+    public JSONObject disconnect() { return run(() -> { manualDisconnect = true; stopScan(); closeGatt(); setState("disconnected"); message = "電子はかりとの接続を停止しました。"; return result(true,""); }); }
+    public JSONObject forget() { return run(() -> { manualDisconnect = true; stopScan(); closeGatt(); address = ""; name = ""; prefs.edit().clear().apply(); setState("not_selected"); message = "このスマホに保存した電子はかりの設定を削除しました。"; return result(true,""); }); }
+    public void suspend() { run(() -> { enabled = false; verifiedElapsed = 0; waitingPermission = false; permissionActivity.clear(); stopScan(); closeGatt(); setState("disabled"); message = "電子はかりとの接続を停止しています。"; return result(true,""); }); }
     private void closeGatt() {
         BluetoothGatt previous = gatt; gatt = null; rx = null; tx = null; pending = null; pendingRetired = false; preparedTareToken = ""; lastReading = null; lastReadingElapsed = 0; stageUntil = 0;
         if (previous != null) { try { previous.disconnect(); } catch(Exception ignored) {} try { previous.close(); } catch(Exception ignored) {} }
     }
-    private void fail(String code, String text, boolean retry) { closeGatt(); state = code; message = text; nextConnect = SystemClock.elapsedRealtime()+Math.min(60000,5000L<<Math.min(reconnectFailures++,4)); if (!retry) manualDisconnect = true; }
+    private void fail(String code, String text, boolean retry) { closeGatt(); setState(code); message = text; nextConnect = SystemClock.elapsedRealtime()+Math.min(60000,5000L<<Math.min(reconnectFailures++,4)); if (!retry) manualDisconnect = true; }
     private void retryDiscoveryFailure() {
         if (discoveryFailures >= DISCOVERY_RETRY_MS.length) {
             fail("reconnect_required","はかりの電源と Bluetooth を確認し、「選択中のはかりに再接続」を押してください。",false);
@@ -241,7 +250,7 @@ public final class StoreAndBleScale {
     private void connect() {
         if (!authorized() || manualDisconnect || address.isEmpty() || !permissions() || !bluetoothOn()) return;
         try {
-            state = "connecting"; message = "選択した電子はかりに接続しています。";
+            setState("connecting"); message = "選択した電子はかりに接続しています。";
             gatt = adapter().getRemoteDevice(address).connectGatt(context,false,callback,BluetoothDevice.TRANSPORT_LE);
             stageUntil = SystemClock.elapsedRealtime()+25000;
             if (gatt == null) fail("error","電子はかりに接続できません。電源と距離を確認してください。",true);
@@ -249,14 +258,14 @@ public final class StoreAndBleScale {
     }
     private void discover(BluetoothGatt current) {
         if (current != gatt || !authorized()) return;
-        try { state = "discovering"; message = "電子はかりの接続方法を確認しています。"; stageUntil = SystemClock.elapsedRealtime()+10000; if (!current.discoverServices()) fail("error","電子はかりの接続方法を確認できません。",true); }
+        try { setState("discovering"); message = "電子はかりの接続方法を確認しています。"; stageUntil = SystemClock.elapsedRealtime()+10000; if (!current.discoverServices()) fail("error","電子はかりの接続方法を確認できません。",true); }
         catch(Exception error) { fail("error","電子はかりの接続許可を確認してください。",false); }
     }
     private final Runnable tick = new Runnable() { public void run() {
         try {
             long now = SystemClock.elapsedRealtime();
-            if (enabled && !authorized()) { stopScan(); closeGatt(); state = "authorization_expired"; message = "店舗との通信を確認できません。接続が戻るまで計量を停止します。"; }
-            if (scanning && now >= scanUntil) { stopScan(); state = gatt == null ? "disconnected" : state; message = "検索を終了しました。見つからない場合は、はかりの電源を入れ直して検索してください。"; }
+            if (enabled && !authorized()) { stopScan(); closeGatt(); setState("authorization_expired"); message = "店舗との通信を確認できません。接続が戻るまで計量を停止します。"; }
+            if (scanning && now >= scanUntil) { stopScan(); setState(gatt == null ? "disconnected" : state); message = "検索を終了しました。見つからない場合は、はかりの電源を入れ直して検索してください。"; }
             if (authorized()) {
                 if (gatt != null && !permissions()) fail("permission_required","近くの機器への接続を許可してください。",false);
                 else if (gatt != null && !bluetoothOn()) fail("bluetooth_off","スマホの Bluetooth をオンにしてください。",true);
@@ -314,7 +323,7 @@ public final class StoreAndBleScale {
             try { String foundAddress = result.getDevice().getAddress(); if (devices.size() < 24 || devices.containsKey(foundAddress)) devices.put(foundAddress,new JSONObject().put("name",foundName).put("address",foundAddress).put("rssi",result.getRssi())); }
             catch(Exception ignored) {}
         }); }
-        @Override public void onScanFailed(int code) { handler.post(() -> { stopScan(); state = "error"; message = "電子はかりを検索できません。しばらく待ってから再操作してください。"; }); }
+        @Override public void onScanFailed(int code) { handler.post(() -> { stopScan(); setState("error"); message = "電子はかりを検索できません。しばらく待ってから再操作してください。"; }); }
     };
     private final BroadcastReceiver bondReceiver = new BroadcastReceiver() { @Override public void onReceive(Context c, Intent intent) {
         if (!BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(intent.getAction())) return;
@@ -329,19 +338,20 @@ public final class StoreAndBleScale {
     private final BluetoothGattCallback callback = new BluetoothGattCallback() {
         @Override public void onConnectionStateChange(BluetoothGatt current, int status, int nextState) { handler.post(() -> {
             if (current != gatt) return;
+            if (status != BluetoothGatt.GATT_SUCCESS) diagnostic("android_ble_link_error", status);
             if (status != BluetoothGatt.GATT_SUCCESS || nextState == BluetoothProfile.STATE_DISCONNECTED) { fail("disconnected","電子はかりとの接続が切れました。同じはかりへの再接続を待っています。",!"bonding".equals(state)); return; }
             if (nextState == BluetoothProfile.STATE_CONNECTED) { try {
                 if (!authorized()) { closeGatt(); return; }
                 BluetoothDevice device = current.getDevice();
                 if (device.getBondState() == BluetoothDevice.BOND_BONDED) discover(current);
-                else { state = "bonding"; message = "スマホに表示される Bluetooth のペア設定を確認してください。"; stageUntil = SystemClock.elapsedRealtime()+35000; if (device.getBondState() != BluetoothDevice.BOND_BONDING && !device.createBond()) fail("error","Bluetooth のペア設定を開始できません。",false); }
+                else { setState("bonding"); message = "スマホに表示される Bluetooth のペア設定を確認してください。"; stageUntil = SystemClock.elapsedRealtime()+35000; if (device.getBondState() != BluetoothDevice.BOND_BONDING && !device.createBond()) fail("error","Bluetooth のペア設定を開始できません。",false); }
             } catch(Exception error) { fail("error","Bluetooth の接続許可を確認してください。",false); } }
         }); }
         @Override public void onServicesDiscovered(BluetoothGatt current, int status) { handler.post(() -> {
             if (current != gatt || !authorized()) return;
             // A failed discovery callback does not prove that a known scale lacks this profile.
             // Retry the selected identity with a bounded backoff; explicit selection resets it.
-            if (status != BluetoothGatt.GATT_SUCCESS) { retryDiscoveryFailure(); return; }
+            if (status != BluetoothGatt.GATT_SUCCESS) { diagnostic("android_ble_link_error", status); retryDiscoveryFailure(); return; }
             BluetoothGattService service = current.getService(SERVICE);
             rx = service == null ? null : service.getCharacteristic(RX); tx = service == null ? null : service.getCharacteristic(TX);
             if (rx == null || tx == null) { fail("unsupported_properties","対応する A&D 電子はかりを確認できません。",false); return; }
@@ -353,7 +363,7 @@ public final class StoreAndBleScale {
             if ((!notify && !indicate) || descriptor == null || (tx.getProperties() & (BluetoothGattCharacteristic.PROPERTY_WRITE|BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) == 0) { fail("unsupported_properties","このはかりの通信方法は未確認です。最新重量を確認できないため、自動読み取りは使用できません。",false); return; }
             try {
                 if (!current.setCharacteristicNotification(rx,true)) { fail("error","重量の受信を開始できません。",false); return; }
-                state = "subscribing"; message = "電子はかりから重量を受け取る準備をしています。"; stageUntil = SystemClock.elapsedRealtime()+10000;
+                setState("subscribing"); message = "電子はかりから重量を受け取る準備をしています。"; stageUntil = SystemClock.elapsedRealtime()+10000;
                 byte[] value = notify ? BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE : BluetoothGattDescriptor.ENABLE_INDICATION_VALUE;
                 boolean accepted;
                 if (Build.VERSION.SDK_INT >= 33) accepted = current.writeDescriptor(descriptor,value) == BluetoothStatusCodes.SUCCESS;
@@ -363,10 +373,10 @@ public final class StoreAndBleScale {
         }); }
         @Override public void onDescriptorWrite(BluetoothGatt current, BluetoothGattDescriptor descriptor, int status) { handler.post(() -> {
             if (current != gatt || !CCCD.equals(descriptor.getUuid()) || !"subscribing".equals(state)) return;
-            if (status != BluetoothGatt.GATT_SUCCESS) { fail("error","重量の受信設定を完了できません。",true); return; }
-            reconnectFailures = 0; state = "connected"; message = "電子はかりに接続しました。POS で計量を開始すると重量を読み取ります。"; stageUntil = 0; nextQuery = 0;
+            if (status != BluetoothGatt.GATT_SUCCESS) { diagnostic("android_ble_link_error", status); fail("error","重量の受信設定を完了できません。",true); return; }
+            reconnectFailures = 0; setState("connected"); message = "電子はかりに接続しました。POS で計量を開始すると重量を読み取ります。"; stageUntil = 0; nextQuery = 0;
         }); }
-        @Override public void onCharacteristicWrite(BluetoothGatt current, BluetoothGattCharacteristic characteristic, int status) { handler.post(() -> { if (current == gatt && TX.equals(characteristic.getUuid()) && status != BluetoothGatt.GATT_SUCCESS) fail("error","電子はかりへの計量要求を送信できません。",true); }); }
+        @Override public void onCharacteristicWrite(BluetoothGatt current, BluetoothGattCharacteristic characteristic, int status) { handler.post(() -> { if (current == gatt && TX.equals(characteristic.getUuid()) && status != BluetoothGatt.GATT_SUCCESS) { diagnostic("android_ble_link_error", status); fail("error","電子はかりへの計量要求を送信できません。",true); } }); }
         @Override public void onCharacteristicChanged(BluetoothGatt current, BluetoothGattCharacteristic characteristic) {
             if (Build.VERSION.SDK_INT >= 33) return;
             AndBleQuery receivedFor = pending;

@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -10,10 +10,17 @@ const appConfigs = {
     legacyFileName: "foundr1-store-latest.apk",
     buildType: "release"
   },
-  os: {
+  "os-mobile": {
     title: "Foundr1 OS",
-    packageName: "jp.foundr1.os",
-    legacyFileName: "foundr1-os-latest.apk"
+    description: "本部発注の通知に対応。旧版と同じ端末にインストールできます。OSのアカウントでログインしてください。",
+    packageName: "jp.foundr1.os.mobile",
+    downloadFilePrefix: "os",
+    legacyFileName: "foundr1-os-mobile-latest.apk",
+    gradleFlavor: "os",
+    buildType: "release",
+    initialVersionName: "0.1.8",
+    initialVersionCode: 8,
+    signerSha256: "043563376a2e0d52d253896559d0c8616e17cd1c277a7e153399e7d06e8aec58"
   },
   member: {
     title: "Foundr1 MEMBER",
@@ -45,9 +52,11 @@ if (!flavor || !appConfigs[flavor]) {
 
 const repoRoot = process.cwd();
 const androidRoot = join(repoRoot, "Foundr1Android");
-const buildType = appConfigs[flavor].buildType ?? "debug";
-const gradleTask = `assemble${flavor[0].toUpperCase()}${flavor.slice(1)}${buildType[0].toUpperCase()}${buildType.slice(1)}`;
-const outputDir = join(androidRoot, "app", "build", "outputs", "apk", flavor, buildType);
+const appConfig = appConfigs[flavor];
+const buildType = appConfig.buildType ?? "debug";
+const gradleFlavor = appConfig.gradleFlavor ?? flavor;
+const gradleTask = `assemble${gradleFlavor[0].toUpperCase()}${gradleFlavor.slice(1)}${buildType[0].toUpperCase()}${buildType.slice(1)}`;
+const outputDir = join(androidRoot, "app", "build", "outputs", "apk", gradleFlavor, buildType);
 const metadataPath = join(outputDir, "output-metadata.json");
 const downloadsDir = join(repoRoot, "public", "downloads");
 const appDownloadDir = join(downloadsDir, flavor);
@@ -80,7 +89,7 @@ function parseArgValue(arg) {
 
 const previousVersion = readPreviousVersion();
 const previousVersionCode = Number(previousVersion?.versionCode ?? 0);
-const nextVersionCode = Number(parseArgValue(versionCodeArg)) || Math.max(1, previousVersionCode + 1);
+const nextVersionCode = Number(parseArgValue(versionCodeArg)) || Math.max(appConfig.initialVersionCode ?? 1, previousVersionCode + 1);
 const dateKey = formatTokyoDateKey();
 const previousVersionName = String(previousVersion?.versionName ?? "").trim();
 const semanticVersionMatch = previousVersionName.match(/^(\d+)\.(\d+)\.(\d+)$/);
@@ -106,6 +115,9 @@ const element = metadata.elements?.[0];
 if (!element?.outputFile) {
   throw new Error(`Cannot find APK output in ${metadataPath}`);
 }
+if (appConfig.signerSha256 && metadata.applicationId !== appConfig.packageName) {
+  throw new Error(`APK package mismatch in ${metadataPath}`);
+}
 
 function formatDownloadFileName(flavor, versionName) {
   const safeVersion = String(versionName || "latest").replace(/[^0-9A-Za-z._-]/g, "-");
@@ -114,17 +126,38 @@ function formatDownloadFileName(flavor, versionName) {
 
 const sourceApk = join(outputDir, element.outputFile);
 const resolvedVersionName = String(element.versionName ?? nextVersionName);
-const targetFileName = formatDownloadFileName(flavor, resolvedVersionName);
+const targetFileName = formatDownloadFileName(appConfig.downloadFilePrefix ?? flavor, resolvedVersionName);
 const targetApk = join(appDownloadDir, targetFileName);
 const latestApk = join(appDownloadDir, "latest.apk");
 const legacyApk = join(downloadsDir, appConfigs[flavor].legacyFileName);
+const apkBytes = readFileSync(sourceApk);
+const apkSha256 = createHash("sha256").update(apkBytes).digest("hex");
+
+if (appConfig.signerSha256) {
+  const localProperties = join(androidRoot, "local.properties");
+  const localSdk = existsSync(localProperties) ? readFileSync(localProperties, "utf8").match(/^sdk\.dir\s*=\s*(.+)$/m)?.[1].trim() : undefined;
+  const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || localSdk;
+  const buildTools = sdk ? join(sdk, "build-tools") : null;
+  const signer = buildTools && existsSync(buildTools) ? readdirSync(buildTools)
+    .sort((left, right) => right.localeCompare(left, "en", { numeric: true }))
+    .map(version => join(buildTools, version, "apksigner"))
+    .find(existsSync) : undefined;
+  const verification = execFileSync(signer ?? "apksigner", ["verify", "--print-certs", sourceApk], { encoding: "utf8" });
+  const certificates = [...verification.matchAll(/^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})$/gm)];
+  if (certificates.length !== 1 || certificates[0][1] !== appConfig.signerSha256) {
+    throw new Error("APK signing certificate does not match the published Foundr1 OS certificate.");
+  }
+  if (Number(element.versionCode) < previousVersionCode
+    || (Number(element.versionCode) === previousVersionCode && apkSha256 !== previousVersion?.sha256)) {
+    throw new Error("Foundr1 OS APK publication requires a higher versionCode for a changed APK.");
+  }
+}
 
 mkdirSync(appDownloadDir, { recursive: true });
 copyFileSync(sourceApk, targetApk);
 copyFileSync(sourceApk, latestApk);
 copyFileSync(sourceApk, legacyApk);
 
-const apkBytes = readFileSync(sourceApk);
 const apkStat = statSync(sourceApk);
 const gitCommit = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
   cwd: repoRoot,
@@ -138,6 +171,7 @@ const gitSubject = execFileSync("git", ["log", "-1", "--pretty=%s"], {
 const version = {
   app: flavor,
   title: appConfigs[flavor].title,
+  ...(appConfig.description ? { description: appConfig.description } : {}),
   packageName: appConfigs[flavor].packageName,
   versionName: resolvedVersionName,
   versionCode: Number(element.versionCode ?? nextVersionCode),
@@ -148,7 +182,7 @@ const version = {
   latestDownloadPath: `/downloads/${flavor}/latest.apk`,
   legacyDownloadPath: `/downloads/${appConfigs[flavor].legacyFileName}`,
   sizeBytes: apkStat.size,
-  sha256: createHash("sha256").update(apkBytes).digest("hex"),
+  sha256: apkSha256,
   builtAt: new Date().toISOString(),
   gitCommit,
   gitSubject

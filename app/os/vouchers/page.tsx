@@ -1383,12 +1383,14 @@ export default function VouchersPage() {
             </div>
           </div>
           <form className="voucher-upload-form" onSubmit={uploadVouchers}>
-            <label className="store-context-selector is-os is-compact">
-              <span>証憑の店舗</span>
-              <select value={selectedStoreId} onChange={(event) => setSelectedStoreId(event.target.value)} disabled={!canUpload || isUploading}>
-                {stores.map((store) => <option value={store.id} key={store.id}>{store.name}</option>)}
-              </select>
-            </label>
+            {stores.length > 1 ? (
+              <label className="store-context-selector is-os is-compact">
+                <span>証憑の店舗</span>
+                <select value={selectedStoreId} onChange={(event) => setSelectedStoreId(event.target.value)} disabled={!canUpload || isUploading}>
+                  {stores.map((store) => <option value={store.id} key={store.id}>{store.name}</option>)}
+                </select>
+              </label>
+            ) : null}
             <label>
               <span>用途</span>
               <select value={usageType} onChange={(event) => setUsageType(event.target.value as VoucherUsageType)} disabled={!canUpload || isUploading}>

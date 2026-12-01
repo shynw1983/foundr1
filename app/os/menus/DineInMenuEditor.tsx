@@ -436,7 +436,7 @@ export function DineInMenuEditor({ brandId, brandName, stores, initialStoreId, o
       <button type="button" className="secondary-button compact-button" disabled={saving || loading || !storeId || !brandId} onClick={() => setReload(value => value + 1)}><RefreshCw size={15} aria-hidden="true" />{t("再読込")}</button>
     </div>
     <div className={styles.context}>
-      <label>{t("対象店舗")}<select aria-label={t("店内メニューの対象店舗")} value={storeId} disabled={busy || loading} onChange={event => changeStore(event.target.value)}><option value="" disabled>{t("店舗を選択")}</option>{eligibleStores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label>
+      {eligibleStores.length > 1 ? <label>{t("対象店舗")}<select aria-label={t("店内メニューの対象店舗")} value={storeId} disabled={busy || loading} onChange={event => changeStore(event.target.value)}><option value="" disabled>{t("店舗を選択")}</option>{eligibleStores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label> : null}
       <div><span>{t("対象")}</span><strong><Store size={15} aria-hidden="true" />{storeName || t("店舗を選択")}<span> / </span>{brandName || t("ブランドを選択")}<span> / </span>{t("店内飲食")}</strong></div>
       {body?.exists ? <span className={body.enabled ? styles.enabled : styles.paused}>{t(body.enabled ? "独立メニューを使用中" : "独立メニューは停止中")}</span> : null}
     </div>

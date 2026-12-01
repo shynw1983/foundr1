@@ -639,23 +639,25 @@ export default function StoreDeviceSettingsPage() {
         {message ? <div className="action-notice">{message}</div> : null}
 
         <section className="panel pos-admin-toolbar">
-          <label className="store-context-selector is-os">
-            <span>設定対象店舗</span>
-            <strong>{stores.find((store) => store.id === selectedStoreId)?.name ?? "店舗未選択"}</strong>
-            <select
-              value={selectedStoreId}
-              onChange={(event) => {
-                const storeId = event.target.value;
-                guardAction(() => {
-                  setSelectedStoreId(storeId);
-                  void load(storeId);
-                }, "店舗を切替");
-              }}
-            >
-              {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
-            </select>
-            <small>この店舗の表示・設備設定を編集中</small>
-          </label>
+          {stores.length > 1 ? (
+            <label className="store-context-selector is-os">
+              <span>設定対象店舗</span>
+              <strong>{stores.find((store) => store.id === selectedStoreId)?.name ?? "店舗未選択"}</strong>
+              <select
+                value={selectedStoreId}
+                onChange={(event) => {
+                  const storeId = event.target.value;
+                  guardAction(() => {
+                    setSelectedStoreId(storeId);
+                    void load(storeId);
+                  }, "店舗を切替");
+                }}
+              >
+                {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
+              </select>
+              <small>この店舗の表示・設備設定を編集中</small>
+            </label>
+          ) : null}
           <div className="pos-admin-actions">
             <a href="/os/stores"><Store size={16} />店舗管理</a>
             <a href="/os/pos"><Printer size={16} />POS 設定</a>

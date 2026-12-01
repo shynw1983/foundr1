@@ -2,6 +2,8 @@ import { requireStaffAdminSession, requireStaffViewSession, canAssignStaffRole, 
 import { writeAuditLog } from "../../../lib/audit-log";
 import { hashPassword, shouldRequirePasswordChangeForRole, validatePasswordStrength } from "../../../lib/auth";
 import { sql } from "../../../lib/db";
+import { getStoreSocialInsuranceGrades } from "../../../lib/social-insurance-grade-data";
+import { getStaffSocialInsuranceGradeError } from "../../../lib/staff-social-insurance-validation";
 import { isStoreTerminalName } from "../../../lib/store-terminal-names";
 
 type StaffPayload = {
@@ -230,6 +232,7 @@ export async function GET() {
   const employees = await sql`
     select
       employees.id,
+      employees.updated_at::text as "updatedAt",
       employees.name,
       employees.login_id as "loginId",
       employees.email,
@@ -303,27 +306,27 @@ export async function GET() {
           'resignationReason', employee_work_stores.resignation_reason,
           'businessType', employee_work_stores.business_type,
           'employeeType', employee_work_stores.employee_type,
-          'payrollEnabled', coalesce(current_wage.payroll_enabled, employee_work_stores.payroll_enabled),
-          'employmentType', coalesce(current_wage.employment_type, employee_work_stores.employment_type),
-          'hourlyWage', coalesce(current_wage.hourly_wage, employee_work_stores.hourly_wage),
-          'monthlySalary', coalesce(current_wage.monthly_salary, employee_work_stores.monthly_salary),
-          'prescribedMonthlyWorkMinutes', coalesce(current_wage.prescribed_monthly_work_minutes, employee_work_stores.prescribed_monthly_work_minutes),
+          'payrollEnabled', case when current_wage.id is not null then current_wage.payroll_enabled else employee_work_stores.payroll_enabled end,
+          'employmentType', case when current_wage.id is not null then current_wage.employment_type else employee_work_stores.employment_type end,
+          'hourlyWage', case when current_wage.id is not null then current_wage.hourly_wage else employee_work_stores.hourly_wage end,
+          'monthlySalary', case when current_wage.id is not null then current_wage.monthly_salary else employee_work_stores.monthly_salary end,
+          'prescribedMonthlyWorkMinutes', case when current_wage.id is not null then current_wage.prescribed_monthly_work_minutes else employee_work_stores.prescribed_monthly_work_minutes end,
           'storePrescribedMonthlyWorkMinutes', stores.prescribed_monthly_work_minutes,
-          'commuteAllowancePerWorkday', coalesce(current_commute.commute_allowance_per_workday, employee_work_stores.commute_allowance_per_workday),
-          'commuteAllowanceMonthlyCap', coalesce(current_commute.commute_allowance_monthly_cap, employee_work_stores.commute_allowance_monthly_cap),
-          'applySocialInsurance', coalesce(current_wage.apply_social_insurance, employee_work_stores.apply_social_insurance),
-          'socialInsuranceStandardMonthlyAmount', coalesce(current_wage.social_insurance_standard_monthly_amount, employee_work_stores.social_insurance_standard_monthly_amount),
-          'socialInsuranceDeductionFrom', coalesce(current_wage.social_insurance_deduction_from, employee_work_stores.social_insurance_deduction_from),
-          'applyEmploymentInsurance', coalesce(current_wage.apply_employment_insurance, employee_work_stores.apply_employment_insurance),
-          'employmentInsuranceDeductionFrom', coalesce(current_wage.employment_insurance_deduction_from, employee_work_stores.employment_insurance_deduction_from),
-          'applyLaborInsurance', coalesce(current_wage.apply_labor_insurance, employee_work_stores.apply_labor_insurance),
-          'applyIncomeTax', coalesce(current_wage.apply_income_tax, employee_work_stores.apply_income_tax),
-          'incomeTaxCategory', coalesce(current_wage.income_tax_category, employee_work_stores.income_tax_category),
-          'dependentCount', coalesce(current_wage.dependent_count, employee_work_stores.dependent_count),
-          'applyResidentTax', coalesce(current_wage.apply_resident_tax, employee_work_stores.apply_resident_tax),
-          'residentTaxYear', coalesce(current_wage.resident_tax_year, employee_work_stores.resident_tax_year),
-          'residentTaxJuneAmount', coalesce(current_wage.resident_tax_june_amount, employee_work_stores.resident_tax_june_amount),
-          'residentTaxMonthlyAmount', coalesce(current_wage.resident_tax_monthly_amount, employee_work_stores.resident_tax_monthly_amount),
+          'commuteAllowancePerWorkday', case when current_commute.id is not null then current_commute.commute_allowance_per_workday else employee_work_stores.commute_allowance_per_workday end,
+          'commuteAllowanceMonthlyCap', case when current_commute.id is not null then current_commute.commute_allowance_monthly_cap else employee_work_stores.commute_allowance_monthly_cap end,
+          'applySocialInsurance', case when current_wage.id is not null then current_wage.apply_social_insurance else employee_work_stores.apply_social_insurance end,
+          'socialInsuranceStandardMonthlyAmount', case when current_wage.id is not null then current_wage.social_insurance_standard_monthly_amount else employee_work_stores.social_insurance_standard_monthly_amount end,
+          'socialInsuranceDeductionFrom', case when current_wage.id is not null then current_wage.social_insurance_deduction_from else employee_work_stores.social_insurance_deduction_from end,
+          'applyEmploymentInsurance', case when current_wage.id is not null then current_wage.apply_employment_insurance else employee_work_stores.apply_employment_insurance end,
+          'employmentInsuranceDeductionFrom', case when current_wage.id is not null then current_wage.employment_insurance_deduction_from else employee_work_stores.employment_insurance_deduction_from end,
+          'applyLaborInsurance', case when current_wage.id is not null then current_wage.apply_labor_insurance else employee_work_stores.apply_labor_insurance end,
+          'applyIncomeTax', case when current_wage.id is not null then current_wage.apply_income_tax else employee_work_stores.apply_income_tax end,
+          'incomeTaxCategory', case when current_wage.id is not null then current_wage.income_tax_category else employee_work_stores.income_tax_category end,
+          'dependentCount', case when current_wage.id is not null then current_wage.dependent_count else employee_work_stores.dependent_count end,
+          'applyResidentTax', case when current_wage.id is not null then current_wage.apply_resident_tax else employee_work_stores.apply_resident_tax end,
+          'residentTaxYear', case when current_wage.id is not null then current_wage.resident_tax_year else employee_work_stores.resident_tax_year end,
+          'residentTaxJuneAmount', case when current_wage.id is not null then current_wage.resident_tax_june_amount else employee_work_stores.resident_tax_june_amount end,
+          'residentTaxMonthlyAmount', case when current_wage.id is not null then current_wage.resident_tax_monthly_amount else employee_work_stores.resident_tax_monthly_amount end,
           'payrollHistory', coalesce(payroll_history.records, '[]'::json)
         )
         order by stores.name
@@ -336,17 +339,19 @@ export async function GET() {
         from employee_work_store_payroll_history
         where employee_work_store_payroll_history.employee_id = employee_work_stores.employee_id
           and employee_work_store_payroll_history.store_id = employee_work_stores.store_id
+          and employee_work_store_payroll_history.wage_superseded_by is null
           and employee_work_store_payroll_history.wage_valid_from <= (now() at time zone 'Asia/Tokyo')::date
-        order by employee_work_store_payroll_history.wage_valid_from desc, employee_work_store_payroll_history.updated_at desc, employee_work_store_payroll_history.created_at desc
+        order by employee_work_store_payroll_history.wage_valid_from desc, employee_work_store_payroll_history.updated_at desc, employee_work_store_payroll_history.created_at desc, employee_work_store_payroll_history.id desc
         limit 1
       ) current_wage on true
       left join lateral (
-        select commute_allowance_per_workday, commute_allowance_monthly_cap
+        select id, commute_allowance_per_workday, commute_allowance_monthly_cap
         from employee_work_store_payroll_history
         where employee_work_store_payroll_history.employee_id = employee_work_stores.employee_id
           and employee_work_store_payroll_history.store_id = employee_work_stores.store_id
+          and employee_work_store_payroll_history.commute_superseded_by is null
           and employee_work_store_payroll_history.commute_valid_from <= (now() at time zone 'Asia/Tokyo')::date
-        order by employee_work_store_payroll_history.commute_valid_from desc, employee_work_store_payroll_history.updated_at desc, employee_work_store_payroll_history.created_at desc
+        order by employee_work_store_payroll_history.commute_valid_from desc, employee_work_store_payroll_history.updated_at desc, employee_work_store_payroll_history.created_at desc, employee_work_store_payroll_history.id desc
         limit 1
       ) current_commute on true
       left join lateral (
@@ -376,10 +381,12 @@ export async function GET() {
             'residentTaxMonthlyAmount', employee_work_store_payroll_history.resident_tax_monthly_amount,
             'wageValidFrom', employee_work_store_payroll_history.wage_valid_from,
             'commuteValidFrom', employee_work_store_payroll_history.commute_valid_from,
+            'wageSupersededBy', employee_work_store_payroll_history.wage_superseded_by,
+            'commuteSupersededBy', employee_work_store_payroll_history.commute_superseded_by,
             'updatedAt', employee_work_store_payroll_history.updated_at,
             'updatedByName', payroll_updater.name
           )
-          order by employee_work_store_payroll_history.valid_from desc, employee_work_store_payroll_history.updated_at desc, employee_work_store_payroll_history.created_at desc
+          order by employee_work_store_payroll_history.updated_at desc, employee_work_store_payroll_history.created_at desc, employee_work_store_payroll_history.id desc
         ) as records
         from employee_work_store_payroll_history
         left join employees payroll_updater on payroll_updater.id = employee_work_store_payroll_history.updated_by
@@ -434,7 +441,10 @@ export async function GET() {
     order by companies.name nulls last, stores.name
   `;
 
-  const manageableStaffIds = await getManageableStaffIds(access, employees.map(employee => String(employee.id)));
+  const [manageableStaffIds, gradesByStore] = await Promise.all([
+    getManageableStaffIds(access, employees.map(employee => String(employee.id))),
+    getStoreSocialInsuranceGrades(access.permissions.has("staff.manage") ? stores.map(store => String(store.id)) : [])
+  ]);
   return Response.json({
     employees: employees.map((employee) => {
       const canManage = canManageTargetRole(access, String(employee.role ?? "")) && manageableStaffIds.has(String(employee.id));
@@ -448,7 +458,7 @@ export async function GET() {
         canManage
       };
     }),
-    stores,
+    stores: stores.map(store => ({ ...store, socialInsuranceGrades: gradesByStore.get(String(store.id)) ?? [] })),
     currentUserId: session.id,
     currentUserRole: session.role,
     assignableRoles: ["owner", "manager", "store_owner", "store_manager", "staff", "store_terminal"].filter(role => canAssignStaffRole(access, role)),
@@ -538,6 +548,9 @@ export async function POST(request: Request) {
   if (myNumber && myNumber.length !== 12) {
     return Response.json({ error: "マイナンバーは12桁で入力してください。" }, { status: 400 });
   }
+
+  const gradeError = await getStaffSocialInsuranceGradeError(workStoreIds, workStoreSettings);
+  if (gradeError) return Response.json({ error: gradeError }, { status: 400 });
 
   const rows = await sql`
     insert into employees (

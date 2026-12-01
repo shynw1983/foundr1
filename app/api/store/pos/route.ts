@@ -1,6 +1,10 @@
+import { posCampaignRulesForOrderType } from "../../../../lib/pos-discount-campaigns";
+import { allocatePosPackagingFees, applyPosPackagingCampaign, eligiblePosPackagingCampaigns, summarizePosPackagingFee } from "../../../../lib/pos-packaging-fee";
+import { publishStoreRelayWakeAfterResponse } from '../../../../lib/store-relay-realtime';
+import { getPosPaymentRoundingAmount, normalizePosPaymentRounding } from "../../../../lib/pos-payment-rounding";
 import { normalizePosCounterMenuPolicy, usesLocalPosMenu, type PosCounterMenuPolicy } from '../../../../lib/pos-counter-menu-policy';
 import { posCounterMenuGuard, posCounterMenuPolicyRevision, readCounterMenuState } from '../../../../lib/pos-counter-menu-data';
-import { allocatePosAmountByWeight, calculatePosCounterTax } from '../../../../lib/pos-counter-tax';
+import { adjustPosTaxBreakdown, allocatePosAmountByWeight, calculatePosCounterTax } from '../../../../lib/pos-counter-tax';
 import { getTodaySummary } from "../../../../lib/pos-daily-summary-data";
 import { rejectDebugWrite } from '../../../../lib/pos-debug-write';
 import { validateInvoiceDetails } from '../../../../lib/pos-invoice';
@@ -53,6 +57,7 @@ export const dynamic = "force-dynamic";
 
 type PosCheckoutItemInput = {
   fulfillmentMode?: string;
+  posTicketMode?: 'kitchen_only';
   bowlBenefit?: PosBowlChoice;
   scaleCaptureId?: string;
   weightMeasurement?: PosWeightMeasurement;
@@ -76,6 +81,8 @@ function publishPosOrderEventAfterResponse(eventName: "order.created" | "order.u
 }
 
 type PosCheckoutBody = {
+  packagingFeeQuote?: number;
+  packagingCampaignKey?: string;
   posFulfillmentPolicyVersion?: number;
   printDocumentVersion?: number;
   printMode?: PosPrintMode;
@@ -88,6 +95,7 @@ type PosCheckoutBody = {
   offlineCreatedAt?: string;
   offlinePickupCode?: string;
   offlineExpectedAmount?: number;
+  paymentRoundingQuote?: number;
   storeId?: string;
   orderType?: string;
   paymentMethod?: string;
@@ -762,7 +770,7 @@ async function refreshTableQrOrderAfterAdjustment(input: {
 }
 
 async function getPosSettings(selectedStoreId: string) {
-  const defaults = { dineInEnabled: true, takeoutEnabled: true, dineInTaxRate: 10, takeoutTaxRate: 8, externalPaymentTerminalBrand: "PayCAS", priceTaxMode: "tax_included", discountPresets: defaultDiscountPresets, customerDisplayMediaSettings: defaultCustomerDisplayMediaSettings, printerSettings: normalizePosPrinterSettings(null), scaleTareSettings: defaultPosScaleTareSettings(), scaleFilterSettings: defaultPosScaleFilterSettings(), fulfillmentWorkspace: defaultPosFulfillmentWorkspaceSettings() };
+  const defaults = { dineInEnabled: true, takeoutEnabled: true, dineInTaxRate: 10, takeoutTaxRate: 8, externalPaymentTerminalBrand: "PayCAS", paymentRounding: normalizePosPaymentRounding(null), priceTaxMode: "tax_included", discountPresets: defaultDiscountPresets, customerDisplayMediaSettings: defaultCustomerDisplayMediaSettings, printerSettings: normalizePosPrinterSettings(null), scaleTareSettings: defaultPosScaleTareSettings(), scaleFilterSettings: defaultPosScaleFilterSettings(), fulfillmentWorkspace: defaultPosFulfillmentWorkspaceSettings() };
   if (!selectedStoreId) return { ...defaults, counterMenuPolicyState: readCounterMenuState(), counterMenuPolicy: normalizePosCounterMenuPolicy(null) };
   const rows = await sql`
     select
@@ -771,6 +779,7 @@ async function getPosSettings(selectedStoreId: string) {
       coalesce(takeout_enabled, true) as "takeoutEnabled",
       coalesce(dine_in_tax_rate, 10)::float as "dineInTaxRate",
       coalesce(takeout_tax_rate, 8)::float as "takeoutTaxRate",
+      to_jsonb(pos_store_settings)->'payment_rounding' as "paymentRounding",
       coalesce(nullif(external_payment_terminal_brand, ''), 'PayCAS') as "externalPaymentTerminalBrand",
       coalesce(nullif(price_tax_mode, ''), 'tax_included') as "priceTaxMode",
       coalesce(discount_presets, '[]'::jsonb) as "discountPresets",
@@ -788,6 +797,7 @@ async function getPosSettings(selectedStoreId: string) {
   return settings ? {
     ...settings,
     discountPresets: normalizeDiscountPresets(settings.discountPresets),
+    paymentRounding: normalizePosPaymentRounding(settings.paymentRounding),
     customerDisplayMediaSettings: normalizeCustomerDisplayMediaSettings(settings.customerDisplayMediaSettings),
     printerSettings: normalizePosPrinterSettings(settings.printerSettings),
     fulfillmentWorkspace: normalizePosFulfillmentWorkspaceSettings((settings.printerSettings as unknown as Record<string, unknown> | null)?.fulfillmentWorkspace),
@@ -1254,6 +1264,7 @@ export async function POST(request: Request) {
     sourceItemId?: string;
     optionGroupIds?: string[];
     fulfillmentMode?: PosItemFulfillmentMode;
+    posTicketMode?: 'kitchen_only';
     counterStandardTax?: boolean;
     counterTakeoutRestricted?: boolean;
     productionType?: 'bowl' | 'drink' | 'item';
@@ -1331,6 +1342,7 @@ export async function POST(request: Request) {
     campaignKey?: string;
     originalUnitPrice?: number;
     giftSourceGroupName?: string;
+    finishingTicketOnly?: true;
   };
   const checkoutOptions: CheckoutMenuOption[] = [
     ...applyPosOptions(optionRows as CheckoutMenuOption[],posMenuConfig.settings).filter(option => !sharedCounterMenu && !independentBrands.has(option.brandId)),
@@ -1372,6 +1384,7 @@ export async function POST(request: Request) {
     bowlBenefit?: PosBowlChoice;
     sourceItemId?: string;
     fulfillmentMode?: PosItemFulfillmentMode;
+    posTicketMode?: 'kitchen_only';
     counterStandardTax?: boolean;
     counterTakeoutRestricted?: boolean;
     productionType?: 'bowl' | 'drink' | 'item';
@@ -1381,7 +1394,8 @@ export async function POST(request: Request) {
     normalizedItems = cartItems.map((item) => {
       const menuItem = menuById.get(normalizeText(item.menuCatalogItemId));
       if (!menuItem) throw new Error("商品の販売状態が変わりました。商品を選び直してください。");
-      if (offlineQueued && body.posFulfillmentPolicyVersion === 1 && item.fulfillmentMode !== getPosItemFulfillmentMode(menuItem))
+      if (offlineQueued && body.posFulfillmentPolicyVersion === 1 &&
+          (item.fulfillmentMode !== getPosItemFulfillmentMode(menuItem) || item.posTicketMode !== menuItem.posTicketMode))
         throw new Error('オフライン会計時の提供方法と現在の設定が一致しません。元の会計を確認してください。');
       if (item.bowlBenefit && (!isPosBowl(menuItem) || Number(item.quantity) !== 1 || offlineQueued)) throw new Error("特典はオンラインで1杯ずつ選択してください。");
       const weightPricing = getWeightPricingConfig(menuItem, useLocalMenu);
@@ -1526,7 +1540,7 @@ export async function POST(request: Request) {
       ...option, id:option.groupId, name:option.groupName, applicableCategories:option.groupApplicableCategories
     }, item))
   })), ...checkoutOptions.filter(option => !(restrictTakeout && option.counterTakeoutRestricted)).map(option => createPosOptionGift(option))];
-  const bowlEvaluation = evaluatePosBowlBenefits(offlineQueued ? [] : posSettings.discountPresets, requestedDiscountPresetKey,
+  const bowlEvaluation = evaluatePosBowlBenefits(offlineQueued ? [] : posCampaignRulesForOrderType(posSettings.discountPresets, orderType), requestedDiscountPresetKey,
     normalizedItems.map(item => ({ ...item, isBowl:isPosBowl(item), choice:item.bowlBenefit })), giftCatalog, discountEvaluatedAt);
   const hasBowlChoice = bowlEvaluation.applications.length > 0 || normalizedItems.some(item => item.bowlBenefit);
   if (bowlEvaluation.errors.length) return Response.json({code:"POS_BOWL_BENEFIT_CHANGED",error:bowlEvaluation.errors[0]}, {status:409});
@@ -1539,7 +1553,15 @@ export async function POST(request: Request) {
       error: hasBowlChoice ? "特典設定が変わりました。メニューを更新して、特典を選び直してください。" : "割引・キャンペーン条件が変わりました。金額を確認し直してください。",
       storeId, discountPresets: posSettings.discountPresets, serverTime: discountEvaluatedAt.toISOString() }, { status: 409 });
   }
-  if (bowlEvaluation.usedRules.some(rule => !rule.allowCouponCombination) && couponId) {
+  const grossPackagingFee = summarizePosPackagingFee(counterPolicy.takeoutContainerFee, orderType, normalizedItems);
+  const packagingCampaign = offlineQueued ? undefined : eligiblePosPackagingCampaigns(posSettings.discountPresets, grossPackagingFee, normalizedItems, discountEvaluatedAt)
+    .find(rule => rule.key === body.packagingCampaignKey);
+  if (body.packagingCampaignKey && (!packagingCampaign || !grossPackagingFee)) {
+    return Response.json({ code: "POS_PACKAGING_CAMPAIGN_CHANGED", error: "容器代キャンペーンを再確認してください。",
+      storeId, discountPresets: posSettings.discountPresets, serverTime: discountEvaluatedAt.toISOString() }, { status: 409 });
+  }
+  if ((bowlEvaluation.usedRules.some(rule => !rule.allowCouponCombination)
+      || (packagingCampaign && !packagingCampaign.allowCouponCombination)) && couponId) {
     return Response.json({ error: "割引とクーポンは同時に利用できません。" }, { status: 400 });
   }
   if (discountPreset && posDiscountAmount <= 0 && !bowlEvaluation.applications.some(a => a.kind === "gift")) {
@@ -1646,26 +1668,45 @@ export async function POST(request: Request) {
       });
     }
   }
+  const packagingFee = grossPackagingFee && packagingCampaign
+    ? applyPosPackagingCampaign(grossPackagingFee, packagingCampaign) : grossPackagingFee;
+  const packagingFeeAmount = packagingFee?.amount ?? 0;
+  if ((packagingFee || body.packagingFeeQuote !== undefined) && body.packagingFeeQuote !== packagingFeeAmount) {
+    return await findRecordedCheckout() ?? Response.json({ code: "POS_PACKAGING_FEE_CHANGED",
+      error: "持ち帰り容器代を確認できません。POSを再読み込みして合計金額を確認してください。" }, { status: 409 });
+  }
+  const chargedSubtotal = subtotalAmount + packagingFeeAmount;
+  const itemPackagingFees = allocatePosPackagingFees(packagingFee, normalizedItems, packagingCampaign);
   const itemPaidAmounts = normalizedItems.map((item, index) => Math.max(0, item.amount - itemDiscountAmounts[index] - itemCouponDiscountAmounts[index]));
   if (sharedCounterMenu) couponDiscountAmount = itemCouponDiscountAmounts.reduce((sum, discount) => sum + discount, 0);
   const orderRate = getOrderTaxRate(posSettings, orderType);
   const counterTax = sharedCounterMenu ? calculatePosCounterTax({
     orderType, dineInTaxRate: posSettings.dineInTaxRate, takeoutTaxRate: posSettings.takeoutTaxRate,
+    packagingFeeAmount,
     lines: normalizedItems.map((item, index) => ({ ...item, paidAmount: itemPaidAmounts[index],
       discountAmount: itemDiscountAmounts[index], couponDiscountAmount: itemCouponDiscountAmounts[index], exchangeCoupon: couponItemIndex === index }))
   }) : undefined;
   const taxRate = counterTax?.taxRate ?? orderRate;
-  const taxBreakdown = counterTax?.taxBreakdown;
-  const taxSummary = counterTax ? { ...counterTax, taxableAmount: counterTax.amount } : calculateTaxSummary({
+  const unadjustedTax = counterTax ? { ...counterTax, taxableAmount: counterTax.amount } : calculateTaxSummary({
     subtotalAmount,
     discountAmount: posDiscountAmount,
     couponDiscountAmount,
     taxRate,
     priceTaxMode: posSettings.priceTaxMode
   });
-  const amount = taxSummary.amount;
-  if (offlineClientOrderId && Number.isFinite(offlineExpectedAmount) && offlineExpectedAmount > 0 && amount !== Math.round(offlineExpectedAmount)) {
-    return Response.json({ error: offlineQueued
+  const paymentRoundingAmount = getPosPaymentRoundingAmount(unadjustedTax.amount, paymentMethod, posSettings.paymentRounding);
+  const amount = unadjustedTax.amount - paymentRoundingAmount;
+  const taxBreakdown = adjustPosTaxBreakdown(counterTax?.taxBreakdown, unadjustedTax.amount, taxRate, paymentRoundingAmount);
+  const taxSummary = paymentRoundingAmount && taxBreakdown
+    ? { taxableAmount: posSettings.priceTaxMode === "tax_excluded" ? amount - taxBreakdown[0].taxAmount : amount,
+        taxAmount: taxBreakdown.reduce((sum, bucket) => sum + bucket.taxAmount, 0) }
+    : unadjustedTax;
+  const requiresPaymentQuote = paymentRoundingAmount > 0 || body.paymentRoundingQuote !== undefined;
+  if (requiresPaymentQuote && (body.paymentRoundingQuote !== paymentRoundingAmount || typeof body.offlineExpectedAmount !== "number" || !Number.isSafeInteger(offlineExpectedAmount) || offlineExpectedAmount < 0)) {
+    return await findRecordedCheckout() ?? Response.json({ error: "会計金額を確認できません。POS を再読み込みしてください。" }, { status: 409 });
+  }
+  if ((packagingFee || requiresPaymentQuote || (offlineClientOrderId && Number.isFinite(offlineExpectedAmount) && offlineExpectedAmount > 0)) && amount !== Math.round(offlineExpectedAmount)) {
+    return await findRecordedCheckout() ?? Response.json({ error: offlineQueued
       ? `オフライン会計時の金額と現在のメニュー金額が一致しません（会計時 ${offlineExpectedAmount}円 / 現在 ${amount}円）。管理者の確認が必要です。`
       : 'メニューの価格が変更されました。再読込して商品を選び直してください。' }, { status: 409 });
   }
@@ -1683,7 +1724,7 @@ export async function POST(request: Request) {
   const posItemFulfillment = createPosItemFulfillmentSnapshot(normalizedItems.map((item, index) => ({ ...item, orderItemId: orderItemIds[index] })), handoffTime);
   const printSnapshots = durablePrintDocuments ? buildPosPrintDocumentSnapshots(posSettings.printerSettings,
     access.stores.find(store => store.id === storeId)?.name || 'Foundr1 STORE', {
-      pickupCode, orderType, paymentMethod, amount, subtotalAmount, discountAmount: posDiscountAmount, couponDiscountAmount,
+      pickupCode, orderType, paymentMethod, amount, subtotalAmount: chargedSubtotal, packagingFee, discountAmount: posDiscountAmount, couponDiscountAmount, paymentRoundingAmount,
       taxAmount: taxSummary.taxAmount, taxRate, taxBreakdown, cashTenderedAmount, cashChangeAmount, receiptRequested, ...invoiceDetails, note,
       memberLanguage: normalizeMemberLanguage(member?.preferredLanguage || memberLanguage), cashierName: session.name
     }, normalizedItems.map((item, index) => ({ ...item, orderItemId: orderItemIds[index] })),
@@ -1748,11 +1789,13 @@ export async function POST(request: Request) {
         memberNumber: member?.memberNumber ?? "",
         memberLabel: member ? (member.displayName || member.phone || member.email || member.memberNumber) : "",
         memberLanguage: normalizeMemberLanguage(member?.preferredLanguage || memberLanguage),
-        subtotalAmount,
+        subtotalAmount: chargedSubtotal,
+        packagingFee,
         taxableAmount: taxSummary.taxableAmount,
         taxAmount: taxSummary.taxAmount,
         taxRate,
         taxBreakdown,
+        paymentRoundingAmount,
         priceTaxMode: posSettings.priceTaxMode,
         discountPresetKey,
         discountPresetName: discountPreset?.name ?? "",
@@ -1765,7 +1808,7 @@ export async function POST(request: Request) {
           evaluatedAt: discountEvaluatedAt.toISOString(), amount: posDiscountAmount
         } : null,
         discountAmount: posDiscountAmount,
-        stampEligible: bowlEvaluation.usedRules.every(rule => rule.stampEligible),
+        stampEligible: bowlEvaluation.usedRules.every(rule => rule.stampEligible) && (!packagingCampaign || packagingCampaign.stampEligible === true),
         couponId: coupon?.id ?? "",
         couponCode: coupon?.couponCode ?? "",
         couponName: coupon?.name ?? "",
@@ -1775,7 +1818,8 @@ export async function POST(request: Request) {
         cashTenderedAmount,
         cashChangeAmount,
         itemCount: normalizedItems.reduce((sum, item) => sum + item.quantity, 0),
-        items: normalizedItems.map((item) => ({
+        items: normalizedItems.map((item, index) => ({
+          ...(itemPackagingFees[index] ? { packagingFeeAmount: itemPackagingFees[index] } : {}),
           menuCatalogItemId: item.sourceItemId || item.id,
           storeMenuItemId: item.sourceItemId ? item.id : undefined,
           storeMenuRevision: item.dineInMenuRevision,
@@ -1783,6 +1827,7 @@ export async function POST(request: Request) {
           displayNames: item.displayNames,
           productionType: item.productionType,
           fulfillmentMode: getPosItemFulfillmentMode(item),
+          posTicketMode: item.posTicketMode,
           counterStandardTax: item.counterStandardTax,
           quantity: item.quantity,
           scaleCaptureId: item.scaleCaptureId || undefined,
@@ -1909,11 +1954,11 @@ export async function POST(request: Request) {
         ${item.measuredUnit},
         ${item.measuredUnitPrice},
         ${JSON.stringify(item.weightMeasurement||{})}::jsonb,
-        ${item.amount},
-        ${item.amount},
+        ${item.amount + itemPackagingFees[index]},
+        ${item.amount + itemPackagingFees[index]},
         ${itemDiscountAmounts[index]},
         ${itemCouponDiscountAmounts[index]},
-        ${itemPaidAmounts[index]},
+        ${itemPaidAmounts[index] + itemPackagingFees[index]},
         ${itemCouponDiscountAmounts[index] > 0 && coupon?.id ? coupon.id : null},
         ${index}
       where exists (select 1 from store_customer_orders where id = ${orderId}::uuid)
@@ -1932,6 +1977,7 @@ export async function POST(request: Request) {
       or exists (select 1 from member_coupons where id::text=${coupon.id} and used_order_id=${orderId}::uuid)
       then 1 else 0 end as coupon_committed`);
   }
+  let relayPrintQueued = durablePrintDocuments && relayPrinting && printSnapshots.some(snapshot => snapshot.requested);
   if (durablePrintDocuments) {
     try { writes.push(...posPrintSnapshotWrites({ storeId, orderId, mode: printMode, snapshots: printSnapshots,
       relayStationId: relayPrinting ? String(relayStation?.id || '') : undefined, employeeId: session.id })); }
@@ -1940,10 +1986,11 @@ export async function POST(request: Request) {
   if (!durablePrintDocuments && relayPrinting && relayStation) {
     let documents;
     try { documents = buildRelayDocuments(posSettings.printerSettings, access.stores.find(s=>s.id===storeId)?.name || 'Foundr1 STORE', {
-      pickupCode,orderType,paymentMethod,amount,subtotalAmount,discountAmount:posDiscountAmount,couponDiscountAmount,
+      pickupCode,orderType,paymentMethod,amount,subtotalAmount:chargedSubtotal,packagingFee,discountAmount:posDiscountAmount,couponDiscountAmount,paymentRoundingAmount,
       taxAmount:taxSummary.taxAmount,taxRate,taxBreakdown,cashTenderedAmount,cashChangeAmount,receiptRequested,...invoiceDetails,note,
       memberLanguage:normalizeMemberLanguage(member?.preferredLanguage || memberLanguage)
     },normalizedItems,servingTickets); } catch(e) { return Response.json({error:e instanceof Error?e.message:'印刷設定を確認してください。'},{status:409}); }
+    relayPrintQueued = documents.length > 0;
     for (const [sequence,doc] of documents.entries()) writes.push(sql`insert into store_relay_print_jobs(station_id,store_id,order_id,document_key,sequence,kind,payload,created_by)
       select ${relayStation.id}::uuid,${storeId}::uuid,${orderId}::uuid,${`${orderId}:${sequence}`},${sequence},${doc.kind},${JSON.stringify(doc.payload)}::jsonb,${session.id}::uuid
       where exists(select 1 from store_customer_orders where id=${orderId}::uuid)`);
@@ -2014,6 +2061,7 @@ export async function POST(request: Request) {
   }
 
 
+  if (relayPrintQueued && relayStation) publishStoreRelayWakeAfterResponse(storeId, String(relayStation.id));
   await markInventoryOrderReady(orderId);
   await ensureProductionTasksForOrder(orderId);
   const loyaltyMember = await awardLoyaltyForPaidOrder(orderId);
@@ -2033,11 +2081,13 @@ export async function POST(request: Request) {
     amount,
     receiptRequested,
     ...invoiceDetails,
-    subtotalAmount,
+    subtotalAmount: chargedSubtotal,
+    packagingFee,
     taxableAmount: taxSummary.taxableAmount,
     taxAmount: taxSummary.taxAmount,
     taxRate,
     taxBreakdown,
+    paymentRoundingAmount,
     priceTaxMode: posSettings.priceTaxMode,
     discountAmount: posDiscountAmount,
     discountName: discountPreset?.name ?? "",

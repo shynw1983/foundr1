@@ -14,7 +14,7 @@ import { getStoreOrderAlertPhase, isStoreOrderAlertAcknowledged, shouldRepeatSto
 import { createStoreRefreshCoordinator, rememberStoreBusinessHours } from "../../../lib/store-polling-client";
 import { bindStoreRealtimeChannels } from "../../../lib/store-realtime-refresh";
 import { StoreNavTabs } from "../components/StoreNavTabs";
-import { getStoredStoreSelection, setStoredStoreSelection } from "../components/store-selection";
+import { getExplicitStoreSelection, getStoredStoreSelection, setStoredStoreSelection } from "../components/store-selection";
 
 type StoreOrder = {
   id: string;
@@ -102,6 +102,21 @@ type StoreOrderAccess = {
   stores: Array<{ id: string; name: string; businessHours?: unknown }>;
   storeIds: string[];
 };
+
+type StoreOrdersResponse = {
+  orders: StoreOrder[];
+  selectedStoreId: string | null;
+  access?: StoreOrderAccess;
+  nextCursor?: string | null;
+};
+
+function checkOrderStore(body: StoreOrdersResponse, explicitStoreId: string | null) {
+  if (explicitStoreId === null) return;
+  if (body.selectedStoreId !== explicitStoreId || !body.access?.stores?.some(store => store.id === explicitStoreId)
+    || !Array.isArray(body.orders) || body.orders.some(order => order.storeId !== explicitStoreId)) {
+    throw createReadError(new Response(null, { status: 403 }));
+  }
+}
 
 type StoreOrderStats = {
   days: number;
@@ -314,7 +329,9 @@ export default function StoreOrdersPage() {
   const statsRefreshRef = useRef<ReturnType<typeof createStoreRefreshCoordinator> | null>(null);
   const snapshotRef = useRef<(signal: AbortSignal) => Promise<unknown>>(async () => undefined);
   const [access, setAccess] = useState<StoreOrderAccess | null>(null);
-  const [selectedStoreId, setSelectedStoreId] = useState(() => getStoredStoreSelection());
+  const [explicitStoreId] = useState(getExplicitStoreSelection);
+  const [selectedStoreId, setSelectedStoreId] = useState(() => explicitStoreId ?? getStoredStoreSelection());
+  const canReadOperation = explicitStoreId === null || Boolean(access);
   const [stats, setStats] = useState<StoreOrderStats | null>(null);
   const [storeSettings, setStoreSettings] = useState<StoreModuleSettings>(defaultStoreModuleSettings);
   const [statsDays, setStatsDays] = useState(1);
@@ -383,16 +400,17 @@ export default function StoreOrdersPage() {
     };
   }, []);
 
-  const loadOperation = async (storeId = selectedStoreId) => {
+  const loadOperation = async (storeId = selectedStoreId, signal?: AbortSignal) => {
     if (!storeId) {
       setOperation(null);
       setMinimumPickupOffsetDraft(0);
       return;
     }
     const params = new URLSearchParams({ storeId });
-    const response = await fetch(`/api/store/operations?${params.toString()}`, { cache: "no-store" });
+    const response = await fetch(`/api/store/operations?${params.toString()}`, { cache: "no-store", signal });
     if (!response.ok) return;
     const body = await response.json();
+    if (signal?.aborted || (explicitStoreId !== null && (body.selectedStoreId !== explicitStoreId || body.operation?.id !== explicitStoreId))) return;
     const rawOperation = body.operation as StoreOperation | null;
     const nextOperation = rawOperation ? { ...rawOperation, acceptanceMode: rawOperation.acceptanceMode || "auto" as const } : null;
     setOperation(nextOperation);
@@ -548,7 +566,11 @@ export default function StoreOrdersPage() {
     if (!historyMode || !selectedStoreId) return;
     const params = new URLSearchParams({ storeId: selectedStoreId, view: "history", status, q: query, pageSize: "50" });
     if (historyCursor) params.set("cursor", historyCursor);
-    return historyRead.run(`${selectedStoreId}:${status}:${query}:${historyCursor ?? ""}`, signal => readJson<{ orders: StoreOrder[]; nextCursor?: string | null }>(`/api/store/orders?${params}`, signal), body => {
+    return historyRead.run(`${selectedStoreId}:${status}:${query}:${historyCursor ?? ""}`, async signal => {
+      const body = await readJson<StoreOrdersResponse>(`/api/store/orders?${params}`, signal);
+      checkOrderStore(body, explicitStoreId);
+      return body;
+    }, body => {
       setHistoryOrders(body.orders);
       setHistoryHasNext(body.nextCursor ?? null);
     });
@@ -581,12 +603,12 @@ export default function StoreOrdersPage() {
   const refreshSnapshot = (externalSignal: AbortSignal) => {
     const requestedStoreId = selectedStoreIdRef.current;
     return queueRead.run(requestedStoreId, async signal => {
+      if (explicitStoreId === "") throw createReadError(new Response(null, { status: 403 }));
       const startedAt = Date.now();
       const params = new URLSearchParams({ view: "active", pageSize: "100" });
       if (requestedStoreId) params.set("storeId", requestedStoreId);
-      let response = await fetch(`/api/store/orders?${params}`, { cache: "no-store", signal });
-      if (!response.ok) throw createReadError(response);
-      const body = await response.json();
+      const body = await readJson<StoreOrdersResponse>(`/api/store/orders?${params}`, signal);
+      checkOrderStore(body, explicitStoreId);
       if (body.selectedStoreId) params.set("storeId", body.selectedStoreId);
       const nextOrders: StoreOrder[] = [...(body.orders ?? [])];
       let cursor: string | null = body.nextCursor ?? null;
@@ -595,20 +617,21 @@ export default function StoreOrdersPage() {
         if (seenCursors.has(cursor)) throw new Error("Repeated order page");
         seenCursors.add(cursor);
         params.set("cursor", cursor);
-        const page = await readJson<{ orders: StoreOrder[]; nextCursor?: string | null }>(`/api/store/orders?${params}`, signal);
+        const page = await readJson<StoreOrdersResponse>(`/api/store/orders?${params}`, signal);
+        checkOrderStore(page, explicitStoreId);
         nextOrders.push(...page.orders);
         cursor = page.nextCursor ?? null;
       }
       return { ...body, orders: nextOrders, startedAt };
     }, body => {
-      const nextAccess = body.access as StoreOrderAccess | undefined;
+      const nextAccess = body.access;
       const responseStoreId = String(body.selectedStoreId || requestedStoreId || nextAccess?.stores[0]?.id || "");
       if (nextAccess) { setAccess(nextAccess); rememberStoreBusinessHours(nextAccess.stores); }
       if (responseStoreId && responseStoreId !== selectedStoreIdRef.current) {
         selectedStoreIdRef.current = responseStoreId;
         setSelectedStoreId(responseStoreId);
       }
-      if (responseStoreId) setStoredStoreSelection(responseStoreId);
+      if (responseStoreId && explicitStoreId === null) setStoredStoreSelection(responseStoreId);
       const nextOrders = body.orders as StoreOrder[];
       setOrders((current) => {
         const currentById = new Map(current.map((order) => [order.id, order]));
@@ -665,9 +688,12 @@ export default function StoreOrdersPage() {
   }, [selectedStoreId]);
 
   useEffect(() => {
-    void loadOperation(selectedStoreId);
+    if (!canReadOperation) return;
+    const controller = new AbortController();
+    void loadOperation(selectedStoreId, controller.signal).catch(() => undefined);
+    return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedStoreId]);
+  }, [selectedStoreId, canReadOperation]);
 
   useEffect(() => {
     if (!operationMessage) return;
@@ -944,7 +970,9 @@ export default function StoreOrdersPage() {
             <h1>注文管理</h1>
           </div>
         </a>
-        <StoreNavTabs active="orders" />
+        <StoreNavTabs active="orders" urlStoreContext={explicitStoreId === null ? undefined : {
+          selectedStoreId: explicitStoreId, access: access ?? undefined
+        }} />
       </header>
 
       <section className="store-orders-layout">

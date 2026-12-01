@@ -5,13 +5,14 @@ Prepared on 2026-11-01. This document describes a local repair, not deployment o
 ## Allowed scope
 
 - Assigned-store POS settings, table QR settings, sales, cash-session history, expected cash, counted cash and differences. Opening, closing and normal cash movements continue through Store POS. Existing refund/operator authorization remains in force.
+- From 2026-11-18, a franchise owner with POS access can correct the counted cash of a closed session at an assigned store. The reason, previous amount and denomination counts, replacement amount, operator and timestamp are recorded together with the correction. The difference uses the saved expected cash. The new count feeds subsequent handover checks and keeps existing opening records and movements intact.
 - Assigned-store operating expenses and expense receipts, in addition to the already-enabled sales/labor/cost/profit analysis.
 - Existing local staff/terminal administration, timecard, shifts, payroll, store operating settings, inventory, replenishment, procurement and reports. Employee hierarchy and store assignments remain independently enforced.
 - Local procedure creation/editing/deletion when every assigned store belongs to the caller. Published shared procedures remain readable. Product master remains read-only under the existing published-catalog policy.
 
 ## Headquarters boundary
 
-Headquarters product/supplier/brand master editing, menu/brand-site publication, shared competitor monitoring, global settings/permissions, headquarters account assignment and order-history deletion are not granted. Cash-history deletion, closed-session correction and historical refund through the reconciliation administration endpoint retain the existing headquarters-only policy; normal Store POS refund permissions are unchanged.
+Headquarters product/supplier/brand master editing, menu/brand-site publication, shared competitor monitoring, global settings/permissions, headquarters account assignment and order-history deletion are not granted. Cash-history deletion, date-wide recalculation and historical refunds through the reconciliation administration endpoint require headquarters authorization. Standard Store POS refunds use their existing permission rules.
 
 The audit found:
 

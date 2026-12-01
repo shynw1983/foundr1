@@ -1,4 +1,5 @@
 import { sql } from './db';
+import { normalizePosPackagingFeeSetting } from './pos-packaging-fee';
 import { normalizePosCounterMenuPolicy } from './pos-counter-menu-policy';
 import { posMenuLock } from './pos-menu-settings';
 import { dineInMenuGuard, readDineInMenus } from './store-dine-in-menu';
@@ -72,6 +73,9 @@ function parsePolicy(value: unknown): CounterMenuPolicy {
   if (typeof input.sharedMenuForTakeout !== 'boolean' || !validIds(input.standardTaxCategoryIds) || !validIds(input.takeoutRestrictedCategoryIds)) throw invalid();
   const standard = new Set(input.standardTaxCategoryIds);
   if (input.takeoutRestrictedCategoryIds.some(id => !standard.has(id))) throw invalid();
+  if (input.takeoutContainerFee !== undefined && !normalizePosPackagingFeeSetting(input.takeoutContainerFee)) {
+    throw new PosCounterMenuSettingsError('容器代は1〜9,999円の整数で入力してください。', 400);
+  }
   return normalizePosCounterMenuPolicy(input);
 }
 

@@ -20,6 +20,8 @@ public class StoreDeviceRelayService extends Service {
     private final ScheduledExecutorService printWorker=Executors.newSingleThreadScheduledExecutor();
     private final ScheduledExecutorService scaleWorker=Executors.newSingleThreadScheduledExecutor();
     private final AtomicReference<PendingReading> latestReading=new AtomicReference<>();
+    private final AtomicReference<String> realtimeWake=new AtomicReference<>();
+    private final StoreDeviceRelayRealtime realtime=new StoreDeviceRelayRealtime(this);
     private volatile boolean stopped;
     private boolean workersStarted;
     private volatile ScaleContext scaleContext=new ScaleContext("","",-1);
@@ -27,8 +29,16 @@ public class StoreDeviceRelayService extends Service {
     private String lastScaleState="";
     private long heartbeatIntervalMs=0,nextHeartbeatAttempt=0;
     private volatile long printIntervalMs=3000,nextPrintAt=0;
+    private volatile String closedIdlePrintToken="";
+    private volatile String openIdlePrintToken="";
     private int heartbeatFailures=0;
     private StoreAndBleScale scale;
+    private StoreRelayScaleClock scaleClock;
+    // Written only by the existing serialized relay worker.
+    private String scaleProgressStage = "awaiting_sample";
+    private long scaleFrameElapsed = -1;
+    private ScaleContext scaleProgressContext;
+    private StoreRelayScaleClock scaleClock(){if(scaleClock==null)scaleClock=new StoreRelayScaleClock(this);return scaleClock;}
     private android.os.PowerManager.WakeLock wakeLock;
     private static final String CHANNEL="store-device-relay";
     private static final Object ACK_LOCK=new Object();
@@ -66,6 +76,11 @@ public class StoreDeviceRelayService extends Service {
         scale=StoreAndBleScale.get(this);scale.setListener(new StoreAndBleScale.Listener(){
             @Override public void onLine(String line,String session,int epoch,long time){onScaleLine(line,session,epoch,time);}
             @Override public void onLine(String line,String session,int epoch,long time,String tareToken){onScaleLine(line,session,epoch,time,tareToken);}
+            @Override public void onDiagnostic(String identity,String session,String code,Integer detail){
+                String token=StoreDeviceRelayLifecycle.enabledToken(StoreDeviceRelayService.this);
+                if(currentToken(token)&&StoreRelayDiagnostics.identity(token).equals(identity))
+                    StoreRelayDiagnostics.record(StoreDeviceRelayService.this,token,code,detail,session);
+            }
         });
         // Check the newest slot promptly without catch-up runs after a slow request.
         // Network printing can block, so its worker remains separate from scale traffic.
@@ -86,6 +101,8 @@ public class StoreDeviceRelayService extends Service {
     @Override public IBinder onBind(Intent intent){return null;}
     @Override public void onDestroy(){
         stopped=true;running=false;workersStarted=false;StoreDeviceRelayLifecycle.serviceStopped();clearTarget();latestReading.set(null);
+        realtime.stop();
+        if(scaleClock!=null)scaleClock.clear();
         scaleContext=new ScaleContext("","",-1);
         if(scale!=null){scale.suspend();scale.setListener(null);}
         scaleWorker.shutdownNow();printWorker.shutdownNow();
@@ -93,7 +110,10 @@ public class StoreDeviceRelayService extends Service {
         super.onDestroy();
     }
     private static void clearTarget(){relayVerifiedElapsed=0;relayStoreId="";relayStationId="";}
-    private boolean currentToken(String token){return !stopped&&StoreDeviceRelayLifecycle.isCurrentEnabled(this,token);}
+    boolean currentToken(String token){return !stopped&&StoreDeviceRelayLifecycle.isCurrentEnabled(this,token);}
+    void requestRealtimeWake(String token){
+        if(currentToken(token))realtimeWake.set(token);
+    }
     boolean compareAndSetPendingAck(String token,String expected,String replacement){
         synchronized(ACK_LOCK){
             if(!currentToken(token)||!prefs(this).getString("pendingAck","").equals(expected))return false;
@@ -140,6 +160,7 @@ public class StoreDeviceRelayService extends Service {
     private void scaleTick(){
         if(stopped)return;
         String token=StoreDeviceRelayLifecycle.enabledToken(this);if(token.isEmpty()){stopSelf();return;}
+        StoreRelayDiagnostics.activate(this,token);
         if(SystemClock.elapsedRealtime()<nextHeartbeatAttempt)return;
         try{
             long now=SystemClock.elapsedRealtime();
@@ -148,14 +169,40 @@ public class StoreDeviceRelayService extends Service {
             // A POS starts each bowl on the server. Discover that context quickly while
             // idle; active measurements and printer-only stores keep the normal cadence.
             long heartbeatInterval=heartbeatIntervalMs>0?heartbeatIntervalMs:scaleStatus.optBoolean("enabled",false)&&scaleContext.session.isEmpty()?1000:3000;
-            if(!token.equals(scaleContext.token)||lastHeartbeat==0||now-lastHeartbeat>=heartbeatInterval||!state.equals(lastScaleState)){
-                JSONObject status=new JSONObject().put("printer","unknown").put("scale",state).put("scaleTareVersion",1);
-                JSONObject station=call(token,new JSONObject().put("action","heartbeat").put("status",status)).getJSONObject("station");
+            boolean wakeDue=token.equals(realtimeWake.get())&&now-lastHeartbeat>=1000;
+            if(wakeDue||!token.equals(scaleContext.token)||lastHeartbeat==0||now-lastHeartbeat>=heartbeatInterval||!state.equals(lastScaleState)){
+                // Consume before the read so a wake arriving in flight causes a trailing read.
+                realtimeWake.getAndSet(null);
+                JSONObject status=new JSONObject().put("printer","unknown").put("scale",state).put("scaleTareVersion",1).put("realtimeVersion",1).put("scaleClockVersion",1);
+                ScaleContext reportingContext = scaleProgressContext;
+                if (reportingContext != null && token.equals(reportingContext.token) && !reportingContext.session.isEmpty()) {
+                    String stage = "uploaded".equals(scaleProgressStage) && now - scaleFrameElapsed > 5000
+                        ? "awaiting_sample" : scaleProgressStage;
+                    status.put("scaleProgress", new JSONObject().put("sessionId", reportingContext.session).put("stage", stage));
+                }
+                org.json.JSONArray diagnostics=StoreRelayDiagnostics.pending(this,token);
+                JSONObject station;
+                try{
+                    long requestedElapsed=SystemClock.elapsedRealtime();
+                    JSONObject response=call(token,new JSONObject().put("action","heartbeat").put("status",status).put("diagnostics",diagnostics));
+                    long receivedElapsed=SystemClock.elapsedRealtime();
+                    station=response.getJSONObject("station");
+                    if(currentToken(token))scaleClock().heartbeat(token,station,requestedElapsed,receivedElapsed);
+                }catch(Exception error){
+                    if(currentToken(token))StoreRelayDiagnostics.heartbeatFailure(this,token,error instanceof ApiException?((ApiException)error).code:null,scaleContext.session);
+                    throw error;
+                }
                 if(!currentToken(token))return;
+                StoreRelayDiagnostics.acknowledge(this,token,diagnostics,station.optJSONArray("diagnosticAcceptedIds"));
+                StoreRelayDiagnostics.heartbeatRecovered(this,token,scaleContext.session);
                 heartbeatFailures=0;nextHeartbeatAttempt=0;
                 heartbeatIntervalMs=station.has("heartbeat_interval_ms")?Math.max(1000,Math.min(15000,station.optLong("heartbeat_interval_ms",3000))):0;
-                long nextPrintInterval=Math.max(3000,Math.min(15000,station.optLong("print_interval_ms",3000)));
-                if(nextPrintInterval<printIntervalMs)nextPrintAt=Math.min(nextPrintAt,SystemClock.elapsedRealtime()+nextPrintInterval);
+                JSONObject realtimeConfig=station.optJSONObject("realtime");
+                long serverPrintInterval=station.optLong("print_interval_ms",3000);
+                long nextPrintInterval=Math.max(3000,Math.min(15000,serverPrintInterval));
+                if(nextPrintInterval<printIntervalMs){
+                    nextPrintAt=realtimeConfig!=null?0:Math.min(nextPrintAt,SystemClock.elapsedRealtime()+nextPrintInterval);
+                }
                 printIntervalMs=nextPrintInterval;
                 String storeId=station.getString("store_id"),stationId=station.getString("id");
                 String session=station.isNull("scale_session")?"":station.optString("scale_session","");
@@ -166,25 +213,46 @@ public class StoreDeviceRelayService extends Service {
                 if(!scaleContext.matches(token,session,epoch,tareToken)){
                     latestReading.set(null);scaleSequence=Math.max(0,station.optLong("scale_sequence",-1));scaleContext=new ScaleContext(token,session,epoch,tareToken);
                 }
+                if (scaleProgressContext == null || !scaleProgressContext.matches(token,session,epoch,tareToken)) {
+                    scaleProgressContext = scaleContext;
+                    scaleProgressStage = "awaiting_sample";
+                    scaleFrameElapsed = -1;
+                }
                 scaleSequence=Math.max(scaleSequence,station.optLong("scale_sequence",-1));
                 scale.setRelayContext(token,station.optBoolean("scale_enabled",false),session,epoch,tare);
+                // Only stations enabled for the trial may replace closed idle claims
+                // with the queue state already checked by their authenticated heartbeat.
+                closedIdlePrintToken=realtimeConfig!=null&&Boolean.FALSE.equals(station.opt("register_open"))&&serverPrintInterval==15000?token:"";
+                openIdlePrintToken=Boolean.TRUE.equals(station.opt("register_open"))&&serverPrintInterval==15000?token:"";
                 relayStoreId=storeId;relayStationId=stationId;relayVerifiedElapsed=SystemClock.elapsedRealtime();
                 lastHeartbeat=relayVerifiedElapsed;lastScaleState=scale.snapshot().optString("state",state);
+                realtime.update(token,stationId,realtimeConfig);
             }
             PendingReading reading=latestReading.getAndSet(null);
             ScaleContext context=scaleContext;
             if(reading==null||!context.matches(token,reading.session,reading.epoch,reading.tareToken)||!currentToken(token)
                 ||!"connected".equals(scale.snapshot().optString("state")))return;
-            long age=SystemClock.elapsedRealtime()-reading.receivedElapsed;
+            long readingNow=SystemClock.elapsedRealtime();
+            long age=readingNow-reading.receivedElapsed;
             if(age<0||age>2000)return;
+            Long measuredAt=scaleClock().measuredAt(token,context.session+":"+context.epoch+":"+context.tareToken,reading.receivedElapsed,readingNow,System.currentTimeMillis());
+            scaleFrameElapsed = reading.receivedElapsed;
+            if(measuredAt==null){
+                scaleProgressStage = "clock_wait";
+                message="計量時刻を確認しています。店舗との通信が戻るまで自動入力を待機します。";
+                return;
+            }
             try{
                 JSONObject data=new JSONObject().put("action","reading").put("line",reading.line)
                     .put("scaleSession",reading.session).put("epoch",reading.epoch).put("sequence",++scaleSequence)
-                    .put("measuredAt",System.currentTimeMillis()-age);
+                    .put("measuredAt",measuredAt);
                 if(!reading.tareToken.isEmpty())data.put("tareToken",reading.tareToken);
+                scaleProgressStage = "upload_failed";
                 call(token,data);
+                scaleProgressStage = "uploaded";
             }catch(ApiException error){
                 if(error.code!=409)throw error;
+                scaleProgressStage = "rejected";
                 // Adoption/session changes can overtake one last sample. Refresh the authenticated
                 // context next tick; rejecting a sample does not revoke the device's BLE connection.
                 latestReading.set(null);lastHeartbeat=0;
@@ -192,10 +260,13 @@ public class StoreDeviceRelayService extends Service {
             }
         }catch(Exception e){
             if(currentToken(token)){
+                if(scaleClock!=null)scaleClock.clear();
                 heartbeatFailures=Math.min(heartbeatFailures+1,6);
                 nextHeartbeatAttempt=SystemClock.elapsedRealtime()+Math.min(60000,1000L<<(heartbeatFailures-1));
                 message="電子はかりの通信を確認してください。スマホの日時は自動設定を使用してください。";
                 latestReading.set(null);clearTarget();lastHeartbeat=0;
+                closedIdlePrintToken="";
+                openIdlePrintToken="";
                 scaleContext=new ScaleContext(token,"",-1);scale.setRelayContext(token,false,"",-1);
             }
         }
@@ -211,7 +282,8 @@ public class StoreDeviceRelayService extends Service {
                 JSONObject ack=new JSONObject(pending);try{call(token,ack);}catch(ApiException error){if(error.code!=409)throw error;}
                 if(!compareAndSetPendingAck(token,pending,""))return;
             }
-            if(SystemClock.elapsedRealtime()<nextPrintAt)return;
+            if(token.equals(closedIdlePrintToken)||(token.equals(openIdlePrintToken)&&realtime.isSubscribed(token))
+                ||SystemClock.elapsedRealtime()<nextPrintAt)return;
             nextPrintAt=SystemClock.elapsedRealtime()+printIntervalMs;
             for(int count=0;count<10&&currentToken(token);count++){
                 JSONObject response=call(token,new JSONObject().put("action","claim"));

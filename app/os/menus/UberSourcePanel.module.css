@@ -20,6 +20,10 @@
 .jobs>li[data-state="processing"] .badge {background:var(--blue-soft);color:var(--blue);}
 .jobs a {font-size:12px;color:var(--blue);}
 .jobs button {width:100%;white-space:normal;height:auto;min-height:36px;}
+.orderCoverage {margin:0;padding:0;list-style:none;}
+.orderCoverage>li {display:grid;gap:3px;padding:7px 0;border-block-start:1px solid var(--line);}
+.orderCoverage>li>strong {font-size:12px;font-weight:500;}
+.orderCoverage summary {padding:2px 0;font-size:12px;}
 .steps {list-style:none;display:flex;flex-wrap:wrap;gap:6px;margin:4px 0;padding:0;}
 .steps li {font-size:11px;color:var(--muted);}
 .steps li[data-current="true"] {color:var(--green);font-weight:600;text-decoration:underline;text-underline-offset:4px;}

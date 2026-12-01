@@ -2,166 +2,82 @@ import { requireStaffAdminSession, canManageTargetRole } from "../../../../../..
 import { writeAuditLog } from "../../../../../../lib/audit-log";
 import { sql } from "../../../../../../lib/db";
 
-function toNullableNumber(value: number | string | null | undefined) {
-  if (value === null || value === undefined || value === "") return null;
-  const numberValue = Number(value);
-  return Number.isFinite(numberValue) ? numberValue : null;
-}
-
-function normalizeEmploymentType(type?: string | null) {
-  return type === "monthly" ? "monthly" : "hourly";
-}
-
-function getJstDateLabel(date = new Date()) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(date);
-}
-
-async function refreshCurrentWorkStore(employeeId: string, storeId: string) {
-  const currentRows = await sql`
-    select
-      payroll_enabled as "payrollEnabled",
-      employment_type as "employmentType",
-      hourly_wage as "hourlyWage",
-      monthly_salary as "monthlySalary",
-      prescribed_monthly_work_minutes as "prescribedMonthlyWorkMinutes",
-      commute_allowance_per_workday as "commuteAllowancePerWorkday",
-      commute_allowance_monthly_cap as "commuteAllowanceMonthlyCap",
-      apply_social_insurance as "applySocialInsurance",
-      apply_employment_insurance as "applyEmploymentInsurance",
-      apply_labor_insurance as "applyLaborInsurance",
-      apply_income_tax as "applyIncomeTax",
-      apply_resident_tax as "applyResidentTax",
-      resident_tax_year as "residentTaxYear",
-      resident_tax_june_amount as "residentTaxJuneAmount",
-      resident_tax_monthly_amount as "residentTaxMonthlyAmount"
-    from employee_work_stores
-    where employee_id = ${employeeId}
-      and store_id = ${storeId}
-    limit 1
-  `;
-  const current = currentRows[0];
-  if (!current) return;
-
-  const today = getJstDateLabel();
-  const wageRows = await sql`
-    select
-      payroll_enabled as "payrollEnabled",
-      employment_type as "employmentType",
-      hourly_wage as "hourlyWage",
-      monthly_salary as "monthlySalary",
-      prescribed_monthly_work_minutes as "prescribedMonthlyWorkMinutes",
-      apply_social_insurance as "applySocialInsurance",
-      apply_employment_insurance as "applyEmploymentInsurance",
-      apply_labor_insurance as "applyLaborInsurance",
-      apply_income_tax as "applyIncomeTax",
-      apply_resident_tax as "applyResidentTax",
-      resident_tax_year as "residentTaxYear",
-      resident_tax_june_amount as "residentTaxJuneAmount",
-      resident_tax_monthly_amount as "residentTaxMonthlyAmount"
-    from employee_work_store_payroll_history
-    where employee_id = ${employeeId}
-      and store_id = ${storeId}
-      and wage_valid_from <= ${today}
-    order by wage_valid_from desc, updated_at desc, created_at desc
-    limit 1
-  `;
-  const commuteRows = await sql`
-    select
-      commute_allowance_per_workday as "commuteAllowancePerWorkday",
-      commute_allowance_monthly_cap as "commuteAllowanceMonthlyCap"
-    from employee_work_store_payroll_history
-    where employee_id = ${employeeId}
-      and store_id = ${storeId}
-      and commute_valid_from <= ${today}
-    order by commute_valid_from desc, updated_at desc, created_at desc
-    limit 1
-  `;
-  const wage = wageRows[0] ?? current;
-  const commute = commuteRows[0] ?? current;
-  const employmentType = normalizeEmploymentType(String(wage.employmentType ?? current.employmentType ?? ""));
-  const hourlyWage = employmentType === "hourly" ? toNullableNumber(wage.hourlyWage ?? current.hourlyWage) : null;
-  const monthlySalary = employmentType === "monthly" ? toNullableNumber(wage.monthlySalary ?? current.monthlySalary) : null;
-  const prescribedMonthlyWorkMinutes = toNullableNumber(wage.prescribedMonthlyWorkMinutes ?? current.prescribedMonthlyWorkMinutes);
-
-  await sql`
-    update employee_work_stores
-    set payroll_enabled = ${wage.payrollEnabled !== false},
-        employment_type = ${employmentType},
-        hourly_wage = ${hourlyWage},
-        monthly_salary = ${monthlySalary},
-        prescribed_monthly_work_minutes = ${prescribedMonthlyWorkMinutes},
-        commute_allowance_per_workday = ${toNullableNumber(commute.commuteAllowancePerWorkday ?? current.commuteAllowancePerWorkday) ?? 0},
-        commute_allowance_monthly_cap = ${toNullableNumber(commute.commuteAllowanceMonthlyCap ?? current.commuteAllowanceMonthlyCap)},
-        apply_social_insurance = ${Boolean(wage.applySocialInsurance ?? current.applySocialInsurance)},
-        apply_employment_insurance = ${Boolean(wage.applyEmploymentInsurance ?? current.applyEmploymentInsurance)},
-        apply_labor_insurance = ${Boolean(wage.applyLaborInsurance ?? current.applyLaborInsurance)},
-        apply_income_tax = ${Boolean(wage.applyIncomeTax ?? current.applyIncomeTax)},
-        apply_resident_tax = ${Boolean(wage.applyResidentTax ?? current.applyResidentTax)},
-        resident_tax_year = ${wage.residentTaxYear ?? current.residentTaxYear ?? null},
-        resident_tax_june_amount = ${toNullableNumber(wage.residentTaxJuneAmount ?? current.residentTaxJuneAmount)},
-        resident_tax_monthly_amount = ${toNullableNumber(wage.residentTaxMonthlyAmount ?? current.residentTaxMonthlyAmount)}
-    where employee_id = ${employeeId}
-      and store_id = ${storeId}
-  `;
-}
-
 export async function DELETE(request: Request, context: { params: Promise<{ id: string; historyId: string }> }) {
   const access = await requireStaffAdminSession();
   if (!access) return Response.json({ error: "権限がありません。" }, { status: 403 });
-  const session = access.session;
 
   const { id, historyId } = await context.params;
-  const targetRows = await sql`
-    select
-      employee_work_store_payroll_history.store_id::text as "storeId",
-      employee_work_store_payroll_history.wage_valid_from as "wageValidFrom",
-      employee_work_store_payroll_history.commute_valid_from as "commuteValidFrom",
-      employees.role
-    from employee_work_store_payroll_history
-    join employees on employees.id = employee_work_store_payroll_history.employee_id
-    where employee_work_store_payroll_history.id = ${historyId}
-      and employee_work_store_payroll_history.employee_id = ${id}
-      and (
-        ${access.allStores}
-        or employee_work_store_payroll_history.store_id::text = any(${access.storeIds})
-      )
-    limit 1
+  const [target] = await sql`
+    select h.store_id::text as "storeId", e.role, e.updated_at::text as "employeeVersion"
+    from employee_work_store_payroll_history h
+    join employees e on e.id = h.employee_id
+    where h.id = ${historyId} and h.employee_id = ${id}
+      and (${access.allStores} or h.store_id::text = any(${access.storeIds}::text[]))
   `;
-  const target = targetRows[0];
   if (!target || !canManageTargetRole(access, String(target.role ?? ""))) {
     return Response.json({ error: "給与変更履歴が見つかりません。" }, { status: 404 });
   }
-  const today = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Tokyo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(new Date());
-  if (String(target.wageValidFrom ?? "").slice(0, 10) <= today && String(target.commuteValidFrom ?? "").slice(0, 10) <= today) {
-    return Response.json({ error: "適用済みの給与履歴は削除できません。訂正内容を新しい履歴として保存してください。" }, { status: 409 });
+
+  const expectedVersion = request.headers.get("x-staff-updated-at");
+  if (expectedVersion && expectedVersion !== target.employeeVersion) {
+    return Response.json({ error: "取消できる給与変更予定がありません。最新の履歴を確認してください。" }, { status: 409 });
   }
 
-  await sql`
-    delete from employee_work_store_payroll_history
-    where employee_id = ${id}
-      and store_id = ${target.storeId}
-      and wage_valid_from = ${String(target.wageValidFrom ?? "").slice(0, 10)}
-      and commute_valid_from = ${String(target.commuteValidFrom ?? "").slice(0, 10)}
-  `;
-  await refreshCurrentWorkStore(id, String(target.storeId));
+  const [, result] = await sql.transaction([
+    sql`select id from employees where id = ${id} for update`,
+    sql`
+      with target as (
+        select h.*,
+          h.wage_valid_from > (now() at time zone 'Asia/Tokyo')::date
+            and h.wage_superseded_by is null and h.id = (
+              select w.id from employee_work_store_payroll_history w
+              where w.employee_id = h.employee_id and w.store_id = h.store_id
+                and w.wage_valid_from = h.wage_valid_from and w.wage_superseded_by is null
+              order by w.updated_at desc, w.created_at desc, w.id desc limit 1
+            ) as cancel_wage,
+          h.commute_valid_from > (now() at time zone 'Asia/Tokyo')::date
+            and h.commute_superseded_by is null and h.id = (
+              select c.id from employee_work_store_payroll_history c
+              where c.employee_id = h.employee_id and c.store_id = h.store_id
+                and c.commute_valid_from = h.commute_valid_from and c.commute_superseded_by is null
+              order by c.updated_at desc, c.created_at desc, c.id desc limit 1
+            ) as cancel_commute
+        from employee_work_store_payroll_history h
+        join employees e on e.id = h.employee_id
+        where h.id = ${historyId} and h.employee_id = ${id} and h.store_id = ${target.storeId}
+          and e.updated_at = ${target.employeeVersion}::timestamptz and e.role = ${target.role}
+      ), cancelled as (
+        update employee_work_store_payroll_history h
+        set wage_superseded_by = case
+              when t.cancel_wage and h.wage_valid_from = t.wage_valid_from and h.wage_superseded_by is null
+              then h.id else h.wage_superseded_by end,
+            commute_superseded_by = case
+              when t.cancel_commute and h.commute_valid_from = t.commute_valid_from and h.commute_superseded_by is null
+              then h.id else h.commute_superseded_by end
+        from target t
+        where h.employee_id = t.employee_id and h.store_id = t.store_id and (
+          (t.cancel_wage and h.wage_valid_from = t.wage_valid_from and h.wage_superseded_by is null)
+          or (t.cancel_commute and h.commute_valid_from = t.commute_valid_from and h.commute_superseded_by is null)
+        )
+        returning h.id
+      )
+      update employees set updated_at = clock_timestamp()
+      where id = ${id} and exists (select 1 from cancelled)
+      returning (select wage_valid_from::text from target where cancel_wage) as "wageValidFrom",
+        (select commute_valid_from::text from target where cancel_commute) as "commuteValidFrom"
+    `
+  ]);
+  if (!result.length) {
+    return Response.json({ error: "取消できる給与変更予定がありません。最新の履歴を確認してください。" }, { status: 409 });
+  }
+
   await writeAuditLog({
-    actorEmployeeId: session.id,
+    actorEmployeeId: access.session.id,
     action: "staff.payroll_history.future_change.cancelled",
     targetType: "employee",
     targetId: id,
-    metadata: { historyId, storeId: target.storeId, wageValidFrom: target.wageValidFrom, commuteValidFrom: target.commuteValidFrom },
+    metadata: { historyId, storeId: target.storeId, ...result[0] },
     request
   });
-
   return Response.json({ ok: true });
 }

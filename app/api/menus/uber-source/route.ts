@@ -1,21 +1,126 @@
 import { requireMasterOsSession } from '../../../../lib/api-auth';
 import { sql } from '../../../../lib/db';
+import { demaeManualOnlyError, isDemaeManualOnly } from '../../../../lib/bridge-manual-platform';
+import { demaeVpsScope, hasDemaeVpsFullPolicy } from '../../../../lib/demae-vps-execution';
+import { demaeMenuOrderCommand, demaeMenuOrderScope, tokyoDemaeOrderDeviceId } from '../../../../lib/demae-menu-order-command';
 import { scheduleUberSourceScans } from '../../../../lib/uber-menu-source-sync';
 import { nextMenuCheck, menuSyncIssue, menuSyncIssueContext } from '../../../../lib/menu-sync-status';
 import { reconcileUberPublications } from '../../../../lib/uber-menu-publication-reconcile';
 import { projectMenuSyncProgress } from '../../../../lib/menu-sync-progress';
 import { publishBridgeCommandAvailable } from '../../../../lib/local-bridge-realtime';
+import { annotateBrowserTraffic, annotateTraffic, withTrafficDiagnostics } from '../../../../lib/foundr1-traffic-diagnostics';
+const demaeOrderKinds = ['categories', 'category_items', 'item_groups', 'options'] as const;
+type DemaeOrderKind = typeof demaeOrderKinds[number];
+type OrderPlanRow = {
+  kind: DemaeOrderKind;
+  planned: number;
+  blocked: number;
+  partial?: number;
+  blockedScopes?: Array<{sourceKey?: string; name?: string; partial?: boolean}>;
+  targets?: Array<{id: string; sourceKey: string; orderFingerprint: string}>;
+};
+
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 // A manual retry may prepare bounded name candidates before normal reconciliation.
 export const maxDuration = 60;
-export async function GET(request: Request) {
-  if (!await requireMasterOsSession()) return Response.json({error:'権限がありません。'},{status:403});
+export const GET = withTrafficDiagnostics('menu_source_status',async function getMenuSourceStatus(request: Request) {
+  annotateBrowserTraffic(request);
+  const session=await requireMasterOsSession();
+  if (!session) return Response.json({error:'権限がありません。'},{status:403});
+  annotateBrowserTraffic(request,session);
+  annotateTraffic({action:'status'});
   const brandId = new URL(request.url).searchParams.get('brandId') ?? '';
   const sources = await sql`select id::text,brand_id::text,store_id::text,uber_store_uuid,enabled,auto_publish,revision,last_checked_at,last_error,
+    coalesce(publish_config->'demae_can'->'manualOnly'='true'::jsonb,false) as "demaeManualOnly",
+    publish_config->'demae_can' as "demaeOrderConfig",
     publish_config->'removalReview' as "removalReview" from menu_uber_sources where brand_id::text=${brandId}`;
-  const runs = sources.length ? await sql`select r.id::text,r.revision,r.summary,r.created_at,coalesce(c.payload->>'trigger','unknown') as trigger from menu_uber_sync_runs r left join local_bridge_commands c on c.id=r.command_id where r.source_id=${sources[0].id} order by r.created_at desc limit 20` : [];
+  const [sourceRow]=sources;
+  const demaeVpsAvailable=Boolean(sourceRow?.enabled&&sourceRow.id===demaeVpsScope.sourceId&&sourceRow.store_id===demaeVpsScope.storeId);
+  const demaeVpsFull=demaeVpsAvailable&&sourceRow.demaeOrderConfig&&hasDemaeVpsFullPolicy(sourceRow.demaeOrderConfig);
+  const orderScope=sourceRow?.enabled===true ? demaeMenuOrderScope({demae_can:sourceRow.demaeOrderConfig},
+    {sourceId:sourceRow.id,storeId:sourceRow.store_id,uberStoreId:sourceRow.uber_store_uuid}) : null;
+  const demaeOrderScope=orderScope ? ('scope' in orderScope&&orderScope.scope==='full_menu' ? 'full_menu' : 'option_group') : null;
+  const demaeAutoOrder=demaeOrderScope!==null;
+  const orderJob = demaeOrderScope==='option_group' ? (await sql`select id::text,status,updated_at,last_error,payload->>'revision' as revision,
+    payload->>'revision'=${String(sourceRow.revision)} as current
+    from local_bridge_commands where store_id=${sourceRow.store_id} and platform='demae_can' and command_type=${demaeMenuOrderCommand}
+      and payload->>'sourceId'=${String(sourceRow.id)} and payload->>'deviceId'=${tokyoDemaeOrderDeviceId}
+      and payload->'version'='1'::jsonb
+    order by created_at desc,id desc limit 1`)[0]??null : null;
+  const runRows = sources.length ? await sql`select r.id::text,r.revision,r.summary,r.created_at,r.command_id::text as "captureCommandId",coalesce(c.payload->>'trigger','unknown') as trigger from menu_uber_sync_runs r left join local_bridge_commands c on c.id=r.command_id where r.source_id=${sources[0].id} order by r.created_at desc,r.id desc limit 20` : [];
+  const latestRun=runRows[0];
+  const plan=latestRun?.summary?.demaeOrderPlan;
+  const runs=runRows.map(({captureCommandId: _captureCommandId,...run})=>{
+    const plan=run.summary?.demaeOrderPlan;
+    if (!Array.isArray(plan)) return run;
+    return {...run,summary:{...run.summary,demaeOrderPlan:(plan as OrderPlanRow[]).filter(row=>row&&demaeOrderKinds.includes(row.kind))
+      .map(({kind,planned,blocked,partial})=>({kind,planned,blocked,partial}))}};
+  });
+  let demaeOrderCoverage=null;
+  if (demaeOrderScope==='full_menu' && latestRun?.captureCommandId && Number(latestRun.revision)===Number(sourceRow.revision) && Array.isArray(plan)) {
+    const plannedTargets=(plan as OrderPlanRow[]).flatMap(row=>row&&demaeOrderKinds.includes(row.kind)&&Array.isArray(row.targets)
+      ? row.targets.filter(target=>typeof target?.id==='string'&&typeof target.sourceKey==='string'&&/^[a-f0-9]{64}$/.test(target.orderFingerprint))
+        .map(({id,sourceKey,orderFingerprint})=>({kind:row.kind,id,sourceKey,orderFingerprint,
+          partial:Array.isArray(row.blockedScopes)&&row.blockedScopes.some(scope=>scope?.sourceKey===sourceKey&&scope.partial===true)}))
+      : []);
+    // A later read of the same revision can reuse a target already waiting or running.
+    // Keep unresolved saves visible while only counting verified work for the current plan.
+    const rows=plannedTargets.length ? await sql`with latest as (
+      select distinct on (expected.kind,expected.id) expected.kind,expected.partial,c.status,c.last_error,c.updated_at
+      from jsonb_to_recordset(${JSON.stringify(plannedTargets)}::jsonb) expected(kind text,id text,"sourceKey" text,"orderFingerprint" text,partial boolean)
+      join local_bridge_commands c on c.payload->'target'->>'kind'=expected.kind
+        and c.payload->'target'->>'id'=expected.id
+      where c.store_id=${sourceRow.store_id} and c.platform='demae_can' and c.command_type=${demaeMenuOrderCommand}
+        and c.payload->>'sourceId'=${String(sourceRow.id)} and c.payload->>'deviceId'=${tokyoDemaeOrderDeviceId}
+        and c.payload->'version'='2'::jsonb and c.payload->>'revision'=${String(latestRun.revision)}
+        and ((c.status='failed' and c.last_error='demae_order_result_unknown') or (
+          c.payload->'target'->>'sourceKey'=expected."sourceKey" and c.payload->>'orderFingerprint'=expected."orderFingerprint" and (
+            c.payload->>'captureCommandId'=${String(latestRun.captureCommandId)}
+            or c.status in ('pending','processing') or c.updated_at>=${latestRun.created_at}
+          )))
+      order by expected.kind,expected.id,coalesce(c.status='failed' and c.last_error='demae_order_result_unknown',false) desc,c.updated_at desc,c.id desc
+    ) select kind,
+      count(*) filter (where status='succeeded' and not partial)::int as verified,
+      count(*) filter (where status='succeeded' and partial)::int as "partialVerified",
+      count(*) filter (where status='pending')::int as pending,
+      count(*) filter (where status='processing')::int as processing,
+      count(*) filter (where status='failed' and last_error='demae_order_result_unknown')::int as "needsReadback",
+      count(*) filter (where status='failed' and last_error is distinct from 'demae_order_result_unknown')::int as failed,
+      max(max(updated_at)) over() as "updatedAt"
+      from latest group by kind` : [];
+    const updatedAt=Date.parse(String(rows[0]?.updatedAt))>Date.parse(String(latestRun.created_at))
+      ? rows[0].updatedAt : latestRun.created_at;
+    demaeOrderCoverage={revision:Number(latestRun.revision), updatedAt,
+      kinds:demaeOrderKinds.flatMap(kind=>{
+        const matching=(plan as OrderPlanRow[]).filter(row=>row?.kind===kind);
+        if (matching.length!==1) return [];
+        const [scope]=matching;
+        if (!Number.isSafeInteger(scope.planned)||scope.planned<0||!Number.isSafeInteger(scope.blocked)||scope.blocked<0) return [];
+        const job=rows.find(row=>row.kind===kind);
+        const verified=Number(job?.verified??0),partialVerified=Number(job?.partialVerified??0);
+        const pending=Number(job?.pending??0),processing=Number(job?.processing??0);
+        const needsReadback=Number(job?.needsReadback??0),failed=Number(job?.failed??0);
+        const unqueued=Math.max(0,scope.planned-verified-partialVerified-pending-processing-needsReadback-failed);
+        const blockedScopes=Array.isArray(scope.blockedScopes) ? scope.blockedScopes.filter(row=>typeof row?.name==='string'&&typeof row?.sourceKey==='string')
+          .slice(0,20).map(({name})=>({name:name?.slice(0,200)})) : [];
+        return [{kind,total:scope.planned+scope.blocked,verified,partialVerified,pending,processing,needsReadback,failed,blocked:scope.blocked,unqueued,blockedScopes}];
+      })};
+  }
   const history = sources.length ? await sql`select id::text,platform,status,created_at,updated_at,last_error,attempts,available_at,payload->>'revision' as revision,result->'progress'->>'phase' as phase,result->'progress' as progress,payload->'manualRetryHistory' as retries,
+    case when platform='demae_can' and status='succeeded' then (
+      select jsonb_agg(jsonb_build_object('sourceKey',held.key,'reason',held.reason,'name',target->>'name') order by target->>'name',held.key)
+      from (
+        select entry->>'sourceKey' as key, entry->>'reason' as reason from jsonb_array_elements(
+          case when jsonb_typeof(result->'blocked')='array' then result->'blocked' else '[]'::jsonb end) entry
+        union
+        select entry->>'sourceKey',entry->>'reason' from jsonb_array_elements(
+          case when jsonb_typeof(result->'demaeVpsPublicPriceEvidence'->'entries')='array'
+            then result->'demaeVpsPublicPriceEvidence'->'entries' else '[]'::jsonb end) entry
+          where entry->>'status'='held'
+      ) held join lateral jsonb_array_elements(coalesce(payload->'targets','[]'::jsonb)) target
+        on target->>'sourceKey'=held.key
+    ) end as "heldTargets",
     case when last_error<>'' then (select jsonb_object_agg(target->>'sourceKey',coalesce(target->>'sourceName',target->>'name'))
       from jsonb_array_elements(coalesce(payload->'targets','[]'::jsonb)) target where target->>'sourceKey' is not null) else '{}'::jsonb end as "targetNames",
     coalesce((select jsonb_object_agg(target->>'sourceKey',jsonb_build_object(
@@ -35,20 +140,37 @@ export async function GET(request: Request) {
       and ((platform='uber_eats' and command_type='capture_menu_snapshot' and payload->'authoritativeSource'='true'::jsonb)
         or (platform in ('rocket_now','demae_can') and command_type='publish_menu_changes' and payload->'authoritativePublication'='true'::jsonb))
     order by created_at desc,id desc limit 80` : [];
+  if (sources[0]?.store_id) annotateTraffic({storeId:String(sources[0].store_id)});
   const jobHistory=history.map(({targetNames,progressTargets,...job})=>Object.assign(job,{progress:projectMenuSyncProgress(job.progress,progressTargets)},menuSyncIssueContext(String(job.last_error??''),(targetNames??{}) as Record<string,string>)));
-  const jobs=jobHistory.filter((row,index)=>jobHistory.findIndex(other=>other.platform===row.platform)===index);
+  const currentJobHistory=sources[0]?.demaeManualOnly===true
+    ? jobHistory.filter(row=>row.platform!=='demae_can')
+    : jobHistory;
+  const jobs=currentJobHistory.filter((row,index)=>currentJobHistory.findIndex(other=>other.platform===row.platform)===index);
+  const activeJobs=jobs.filter(job=>job.status==='pending'||job.status==='processing').length
+    + Number(orderJob?.current===true&&orderJob.status==='processing')
+    +(demaeOrderCoverage?.kinds.reduce((count,row)=>count+row.pending+row.processing,0)??0);
+  annotateTraffic({jobs:activeJobs,result:activeJobs?'work':'empty'});
   // Inventory/audit commands also carry sourceId. Their successful read or
   // stock change is not a full menu publication, nor an authoritative capture.
   const successes=sources.length?await sql`select distinct on(platform) platform,payload->>'revision' as revision,completed_at
     from local_bridge_commands where store_id=${sources[0].store_id} and payload->>'sourceId'=${sources[0].id}::text
       and status='succeeded' and completed_at is not null
+      and (platform<>'demae_can' or (
+        result->>'outcome' is distinct from 'partial'
+        and not exists(select 1 from jsonb_array_elements(
+          case when jsonb_typeof(result->'demaeVpsPublicPriceEvidence'->'entries')='array'
+            then result->'demaeVpsPublicPriceEvidence'->'entries' else '[]'::jsonb end) quote
+          where quote->>'status'='held')
+      ))
       and ((platform='uber_eats' and command_type='capture_menu_snapshot' and payload->'authoritativeSource'='true'::jsonb)
         or (platform in ('rocket_now','demae_can') and command_type='publish_menu_changes' and payload->'authoritativePublication'='true'::jsonb))
     order by platform,completed_at desc,created_at desc,id desc`:[];
   const devices=sources.length?await sql`select platform,max(last_seen_at) as last_seen_at from local_bridge_devices where store_id=${sources[0].store_id} and is_enabled=true group by platform`:[];
   const prices = sources.length ? await sql`select o.target_id::text as id,o.kind,o.price_mode as mode,o.last_uber_price::float as "uberPrice",coalesce(i.name,p.name) as name,case when o.kind='item' then i.base_price else p.price_delta end::float as price from menu_uber_objects o left join menu_catalog_items i on o.kind='item' and i.id=o.target_id left join menu_options p on o.kind='option' and p.id=o.target_id where o.source_id=${sources[0].id} and o.kind in ('item','option') and not o.archived order by o.kind,name` : [];
-  return Response.json({source:sources[0]??null,runs,jobs,jobHistory,successes,devices,prices,nextCheck:nextMenuCheck()},{headers:{'Cache-Control':'no-store'}});
-}
+  const source=sourceRow?Object.fromEntries(Object.entries(sourceRow).filter(([key])=>key!=='demaeOrderConfig')):null;
+  return Response.json({source,runs,jobs,jobHistory,successes,devices,prices,demaeAutoOrder,demaeOrderScope,orderJob,demaeOrderCoverage,
+    demaeVpsAvailable,demaeVpsFull:Boolean(demaeVpsFull),nextCheck:nextMenuCheck()},{headers:{'Cache-Control':'no-store'}});
+});
 export async function POST(request: Request) {
   const session=await requireMasterOsSession();
   if (!session) return Response.json({error:'権限がありません。'},{status:403});
@@ -98,6 +220,9 @@ export async function POST(request: Request) {
           and ((newer.platform=c.platform and newer.command_type='publish_menu_changes' and (newer.created_at>c.created_at
             or (newer.created_at=c.created_at and newer.id>c.id))) or newer.status in ('pending','processing')))`;
     const failure=failures[0];
+    if (failure?.platform === 'demae_can' && await isDemaeManualOnly(String(source.store_id))) {
+      return Response.json({error:demaeManualOnlyError},{status:409});
+    }
     const nativeFailure=failure&&/^uber_authority_(?:content_failed|preflight_blocked):/.test(String(failure.last_error??''));
     if(failure&&(failure.hasNameDiagnostic===true||nativeFailure)) {
       const {adaptRejectedUberMenuName,MenuNameAdaptationConflict}=await import('../../../../lib/uber-menu-name-adaptation-store');

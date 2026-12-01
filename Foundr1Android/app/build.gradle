@@ -55,7 +55,7 @@ android {
         }
         os {
             dimension "surface"
-            applicationId "jp.foundr1.os"
+            applicationId "jp.foundr1.os.mobile"
         }
         member {
             dimension "surface"
@@ -74,6 +74,10 @@ android {
     kotlinOptions {
         jvmTarget = "1.8"
     }
+    sourceSets {
+        getByName("os").java.srcDir "src/supply/java"
+        getByName("store").java.srcDir "src/supply/java"
+    }
     testOptions {
         unitTests.includeAndroidResources = true
     }
@@ -86,6 +90,8 @@ dependencies {
     storeImplementation "com.google.android.gms:play-services-location:21.3.0"
     storeImplementation "androidx.work:work-runtime:2.9.1"
     storeImplementation "androidx.webkit:webkit:1.12.1"
+    osImplementation "com.google.firebase:firebase-messaging:24.1.2"
+    osImplementation "androidx.webkit:webkit:1.12.1"
     implementation "com.pusher:pusher-java-client:2.4.4"
     implementation "com.starmicronics:stario10:1.12.1"
     implementation "com.google.zxing:core:3.5.3"

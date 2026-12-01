@@ -70,6 +70,7 @@ export function normalizeDisplayState(value: unknown, fallbackStoreName = "") {
     memberMessage: normalizeText(state.memberMessage).slice(0, 120),
     discountName: normalizeText(state.discountName).slice(0, 80),
     discountAmount: Math.max(0, toAmount(state.discountAmount)),
+    paymentRoundingAmount: Math.max(0, Math.min(4, toAmount(state.paymentRoundingAmount))),
     couponName: normalizeText(state.couponName).slice(0, 80),
     couponDiscountAmount: Math.max(0, toAmount(state.couponDiscountAmount)),
     subtotal: Math.max(0, toAmount(state.subtotal)),
@@ -87,6 +88,7 @@ export function normalizeDisplayState(value: unknown, fallbackStoreName = "") {
             name: normalizeText(row.name),
             optionLabel: normalizeText(row.optionLabel),
             weightLabel: normalizeText(row.weightLabel),
+            ...(row.isPackagingFee === true ? { isPackagingFee: true as const } : {}),
             quantity: Math.max(1, Math.min(99, toAmount(row.quantity || 1))),
             unitPrice: Math.max(0, toAmount(row.unitPrice)),
             amount: Math.max(0, toAmount(row.amount))

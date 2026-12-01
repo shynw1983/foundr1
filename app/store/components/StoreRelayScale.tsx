@@ -2,10 +2,23 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useOsTranslation } from '../../os/components/OsTranslationProvider';
-import { usableScaleReading } from '../../../lib/store-relay-policy';
+import { relayReadingSeconds, usableScaleReading } from '../../../lib/store-relay-policy';
 import type { PosScaleTarePresetId, PosScaleTareSettings, PosWeightMeasurement } from '../../../lib/pos-scale-tare';
 import { normalizePosScaleFilterSettings } from '../../../lib/pos-scale-filter';
-import type { RelayStation, useStoreRelay } from './useStoreRelay';
+import { diagnoseMissingScaleReading, type ScaleWaitIssue } from '../../../lib/store-relay-scale-diagnostics-policy';
+import type { RelayDiagnosticCode, RelayStation, useStoreRelay } from './useStoreRelay';
+
+const scaleWaitMessages: Record<ScaleWaitIssue, string> = {
+  pos_relay_offline: "中継スマホがオフラインです。スマホの通信と Store App を確認してください。",
+  pos_ble_unavailable: "電子はかりに接続できません。電源と中継スマホの Bluetooth を確認してください。",
+  pos_scale_no_sample: "中継スマホが重量を受信していません。はかりの表示を確認し、ボウルを載せ直してください。",
+  pos_scale_clock_wait: "中継スマホが計量時刻を確認できません。通信を確認するか、正味重量を手入力してください。",
+  pos_scale_upload_failed: "重量をサーバーへ送れません。中継スマホの通信を確認するか、正味重量を手入力してください。",
+  pos_scale_upload_rejected: "重量を受け付けられません。計量画面を開き直してください。",
+  pos_no_fresh_reading: "新しい重量を確認できません。計量画面を開き直すか、正味重量を手入力してください。",
+  pos_unstable: "重量が安定しません。ボウルを動かさず、安定するまでお待ちください。",
+  pos_adopt_rejected: "重量を確定できません。計量画面を開き直すか、正味重量を手入力してください。",
+};
 
 export type ReturnTypeRelay = ReturnType<typeof useStoreRelay>;
 export type ScaleConfirmationValidity = { ready: boolean; scopeKey: string; stationId: string; ownerToken: string; epoch: number; recoveryVersion: number };
@@ -89,6 +102,32 @@ export function StoreRelayScale(props: Props) {
   const stationId = s?.id;
   const enabled = Boolean(s?.enabled && s.scale_enabled);
   const owner = relay.owner;
+  const diagnosticScope = `${scopeKey}:${stationId || ''}:${owner?.token || ''}:${owner?.epoch ?? -1}`;
+  const diagnosticsRef = useRef<{scope:string;waiting:RelayDiagnosticCode|null;since:number;reported:Set<RelayDiagnosticCode>;sessionId:string|null}>({scope:diagnosticScope,waiting:null,since:0,reported:new Set(),sessionId:null});
+  const diagnosticState = () => {
+    // A temporary lease pause has no current owner; preserve its episode until
+    // the same credential resumes, or a different valid scope replaces it.
+    if (owner && stationId && diagnosticsRef.current.scope !== diagnosticScope) diagnosticsRef.current = {scope:diagnosticScope,waiting:null,since:0,reported:new Set(),sessionId:null};
+    return diagnosticsRef.current;
+  };
+  const diagnose = (code: RelayDiagnosticCode, detail?: number, sessionId?: string | null) => {
+    const diagnostic = diagnosticState();
+    if (diagnostic.reported.has(code)) return;
+    diagnostic.reported.add(code);
+    latest.current.relay.reportDiagnostic(code, detail, sessionId || diagnostic.sessionId);
+  };
+  const recovered = (sessionId: string | null) => {
+    const diagnostic = diagnosticState();
+    latest.current.relay.reportDiagnostic('pos_recovered', undefined, sessionId || diagnostic.sessionId);
+    setWaitIssue(null);
+    diagnostic.reported.clear();diagnostic.waiting = null;diagnostic.since = 0;
+  };
+  const [waitIssue, setWaitIssue] = useState<ScaleWaitIssue | null>(null);
+  const previousManualRef = useRef(manualMode);
+  useEffect(() => {
+    if (manualMode && !previousManualRef.current && enabled && owner) diagnose('pos_manual_fallback');
+    previousManualRef.current = manualMode;
+  }, [manualMode, enabled, diagnosticScope]);
 
   useEffect(() => {
     const update = () => setVisible(document.visibilityState === 'visible');
@@ -98,6 +137,26 @@ export function StoreRelayScale(props: Props) {
   }, []);
 
   useEffect(() => {
+    // Hidden/manual/recovery gaps are not continuous active observation.
+    const observation = diagnosticState();
+    observation.waiting = null;observation.since = 0;
+    observation.reported.clear();
+    observation.sessionId = null;
+    setWaitIssue(null);
+    const observeIssue = (issue: ScaleWaitIssue | null, sessionId: string | null) => {
+      const diagnostic = diagnosticState();
+      const now = performance.now();
+      const changed = diagnostic.waiting !== issue;
+      if (changed) {
+        diagnostic.since = now;
+        setWaitIssue(null);
+      }
+      diagnostic.waiting = issue;
+      if (!issue) return;
+      if (now - diagnostic.since < 15000) return;
+      setWaitIssue(issue);
+      diagnose(issue, Math.min(3600000, Math.floor(now - diagnostic.since)), sessionId);
+    };
     setError('');
     setCapturing(false);
     pendingAdoptionRef.current = null;
@@ -139,7 +198,7 @@ export function StoreRelayScale(props: Props) {
       if (freshnessRefreshPending || performance.now() - freshnessRefreshAt < 1000) return;
       freshnessRefreshAt = performance.now();
       freshnessRefreshPending = true;
-      void latest.current.relay.refresh().catch(() => {}).finally(() => { freshnessRefreshPending = false; });
+      void latest.current.relay.refresh('scale_freshness').catch(() => {}).finally(() => { freshnessRefreshPending = false; });
     };
     const tick = async () => {
       let adoptionAttempt: { grams: number; windowId: string | null; unsafe: boolean } | null = null;
@@ -147,6 +206,7 @@ export function StoreRelayScale(props: Props) {
         if (!isCurrent() || blocked) return;
         const currentTime = latest.current.relay.now();
         if (!Number.isFinite(currentTime)) {
+          observeIssue(null, scaleSession);
           if (readinessRef.current) reportReady(false);
           refreshFreshness();
           return;
@@ -154,10 +214,12 @@ export function StoreRelayScale(props: Props) {
         const station = latest.current.relay.station;
         if (!station || station.id !== stationId || !station.enabled || !station.scale_enabled
           || station.epoch !== originalOwner.epoch || !(Date.parse(station.owner_until || '') > currentTime)) {
+          observeIssue(null, scaleSession);
           if (readinessRef.current) reportReady(false);
           return;
         }
         if (!station.device_online || station.device_status?.scale !== 'connected') {
+          observeIssue(station.device_online ? 'pos_ble_unavailable' : 'pos_relay_offline', scaleSession);
           if (readinessRef.current) reportReady(false);
           return;
         }
@@ -165,6 +227,8 @@ export function StoreRelayScale(props: Props) {
         if (!scaleSession) {
           const id = window.crypto.randomUUID();
           scaleSession = id;
+          diagnosticState().sessionId = id;
+          diagnosticState().waiting = null;
           sessionObserved = false;
           startedAt = performance.now();
           phase = 'start';
@@ -174,7 +238,7 @@ export function StoreRelayScale(props: Props) {
             // The previous window's guarded cleanup may finish between our GET
             // and POST. Retry only that old-session -> empty transition, once.
             if ((cause as { status?: number }).status !== 409 || !station.scale_session) throw cause;
-            const refreshed = await latest.current.relay.refresh();
+            const refreshed = await latest.current.relay.refresh('scale_freshness');
             const current = refreshed?.find(candidate => candidate.id === stationId);
             if (!isCurrent() || !current || current.epoch !== originalOwner.epoch || current.scale_session !== null) throw cause;
             await action('scaleStart', { scaleSession: id, expectedScaleSession: null, owner: originalOwner, ...(tareEnabled ? {tarePresetId} : {}) });
@@ -191,6 +255,15 @@ export function StoreRelayScale(props: Props) {
           return;
         }
         sessionObserved = true;
+        // These are local observations only. No additional status request or
+        // relaxed freshness/stability rule is introduced for diagnostics.
+        const receivedAt = Date.parse(station.scale_received_at || '');
+        const fresh = Number.isFinite(receivedAt) && currentTime >= receivedAt && currentTime - receivedAt <= relayReadingSeconds * 1000;
+        const observed = station.scale_reading;
+        const issue = !fresh || !observed ? diagnoseMissingScaleReading(scaleSession, station.device_status?.scaleProgress)
+          : Number.isFinite(observed.grams) && observed.grams > 0 && observed.grams <= 3000 && !observed.overload
+            && (!observed.stable || !filterAcceptsReading(station)) ? 'pos_unstable' : null;
+        observeIssue(issue, scaleSession);
         const safety = scaleSnapshotSafety(station, lastGrams, currentTime, confirmedRef.current?.windowId);
         if (monitoringConfirmed && safety === 'refresh') {
           if (readinessRef.current) reportReady(false);
@@ -230,6 +303,7 @@ export function StoreRelayScale(props: Props) {
         if (reading.grams === lastGrams && confirmedRef.current && confirmedRef.current.windowId === observedWindowId) {
           monitoringConfirmed = filterSettings.enabled;
           if (!readinessRef.current) reportReady(true);
+          recovered(scaleSession);
           return;
         }
         const fingerprint = `${scaleSession}:${sequence}`;
@@ -252,6 +326,8 @@ export function StoreRelayScale(props: Props) {
         }
         const responseSafety = scaleSnapshotSafety(latest.current.relay.station, adoptionAttempt.grams, latest.current.relay.now(), adoptionAttempt.windowId);
         if (adoptionAttempt.unsafe || responseSafety === 'unsafe') {
+          observeIssue('pos_adopt_rejected', id);
+          diagnose('pos_adopt_rejected', 0, id);
           // A changed load followed by zero must not make a delayed earlier
           // capture ready again. Requalify under a fresh guarded session.
           reportReady(false);
@@ -280,14 +356,18 @@ export function StoreRelayScale(props: Props) {
         setError('');
         latest.current.onAdopt(result.capture.id, grams, adoptedMeasurement);
         reportReady(responseSafety === 'safe');
+        if (responseSafety === 'safe') recovered(id);
         if (responseSafety === 'refresh') refreshFreshness();
       } catch (cause) {
         if (!isCurrent()) return;
         reportReady(false);
+        const status = Number((cause as { status?: number }).status);
+        if (adoptionAttempt || phase === 'start') diagnose(adoptionAttempt ? 'pos_adopt_rejected' : 'pos_start_rejected', Number.isInteger(status) && status >= 0 && status <= 3600000 ? status : undefined, scaleSession);
         if (phase === 'adopt' && (cause as { status?: number }).status === 409) {
+          setWaitIssue('pos_adopt_rejected');
           // The 1 Hz scale may have advanced while the POST was travelling. Read
           // again and try only a different sequence; never accept a different value.
-          await latest.current.relay.refresh().catch(() => {});
+          await latest.current.relay.refresh('scale_freshness').catch(() => {});
           return;
         }
         setError(cause instanceof Error ? cause.message : '重量を確認できません。もう一度試してください。');
@@ -349,7 +429,7 @@ export function StoreRelayScale(props: Props) {
         {t(p.id === 'small' ? '小' : '大')}{p.grams ? ` · ${p.grams} g` : ` · ${t('未設定')}`}
       </button>)}
     </fieldset> : null}
-    <p role="status">{t(status)}</p>
+    <p role="status">{t(!manualMode && visible && !error && waitIssue ? scaleWaitMessages[waitIssue] : status)}</p>
     {s?.scale_reading ? <>
       <span>{s.scale_reading.grams} g · {t(s.scale_reading.overload ? '計量範囲を超えています。' : s.scale_reading.stable ? '安定' : '安定待ち')}</span>
       {s.scale_reading.filter?.source === 'software_window' ? <>
@@ -367,7 +447,7 @@ export function StoreRelayScale(props: Props) {
     </small> : null}
     {error ? <p role="alert">{error}</p> : null}
     <div className="store-relay-scale-actions">
-      <button type="button" className="secondary-button" onClick={() => onManualModeChange(!manualMode)}>{manualMode ? '自動読取に戻す' : '手入力に切り替える'}</button>
+      <button type="button" className="secondary-button" onClick={() => { if (!manualMode && enabled && owner) diagnose('pos_manual_fallback'); onManualModeChange(!manualMode); }}>{manualMode ? '自動読取に戻す' : '手入力に切り替える'}</button>
       {error ? <button type="button" className="secondary-button" onClick={() => setRetry(value => value + 1)}>もう一度試す</button> : null}
     </div>
     <small>{tareEnabled ? t('ボウルの重さはシステムで差し引きます。はかりの風袋キーと自動風袋引きは使用しないでください。') : t('はかりで風袋引きした正味重量を使用します。手入力も利用できます。')}</small>

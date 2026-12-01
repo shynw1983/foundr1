@@ -7,7 +7,7 @@ import { normalizePosItemPricing, type PosItemPricingMode } from './pos-item-pri
 /** OS-owned, store-scoped sales definitions. Source IDs are lineage and stock identities,
  * never permission to publish or change the shared brand catalog. */
 export type StoreDineInProductionType = 'bowl' | 'drink' | 'item';
-export type StoreDineInCategory = { id: string; brandId: string; name: string; sortOrder: number; fulfillmentMode?: PosItemFulfillmentMode };
+export type StoreDineInCategory = { id: string; brandId: string; name: string; sortOrder: number; fulfillmentMode?: PosItemFulfillmentMode; posProductGroup?: 'noodles' | 'seasonings' };
 export type StoreDineInOption = {
   id: string; sourceOptionId: string; sourceName: string; optionKey: string;
   /** Native store choice: no canonical SKU. Origin survives local copies. */

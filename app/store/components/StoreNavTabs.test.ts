@@ -4,7 +4,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 
-function render(active = "replenishment", role = "staff", canUseInventory = true, storeCount = 2, canManageTheme = false) {
+function render(active = "replenishment", role = "staff", canUseInventory = true, storeCount = 2, canManageTheme = false, urlStoreId?: string) {
   const exports: Record<string, any> = {};
   const settings = { header: { showClock: false, userDisplay: "name", showNotifications: false, showLanguagePicker: true } };
   const stores = [{ id: "store-a", name: "A" }, { id: "store-b", name: "B" }].slice(0, storeCount);
@@ -24,16 +24,17 @@ function render(active = "replenishment", role = "staff", canUseInventory = true
     "../../../lib/inventory-sync-alert-client": { getScopedInventorySyncNotificationStore: async () => "" },
     "../../../lib/store-polling-client": { rememberStoreBusinessHours() {}, storeOrderAlertEventName: "order-alert" },
     "./StoreThemeProvider": { useStoreTheme: () => ({ context: { canManageTheme } }) },
+    "../../../lib/store-inventory-policy": { canUseFullStoreWorkbench: () => false },
     "./store-navigation": { getVisibleStoreNavigation: () => [], storeNavigationGroups: [] }
   };
   runInNewContext(ts.transpileModule(readFileSync(new URL("./StoreNavTabs.tsx", import.meta.url), "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 }
   }).outputText, {
     exports, URL,
-    window: { location: { href: `https://example.test/store/${active}?storeId=store-a&productId=sku-a`, assign: (url: string) => assigned.push(url), reload: () => reloads++ } },
+    window: { location: { href: `https://example.test/store/${active}?storeId=${urlStoreId ?? "store-a"}&productId=sku-a`, assign: (url: string) => assigned.push(url), reload: () => reloads++ } },
     require: (name: string) => { if (name in modules) return modules[name]; throw new Error(`Unmocked ${name}`); }
   });
-  const tree = exports.StoreNavTabs({ active, storeId: "store-a" });
+  const tree = exports.StoreNavTabs({ active, storeId: "store-a", urlStoreContext: urlStoreId ? { ...context, selectedStoreId: urlStoreId } : undefined });
   const elements = (node: any): any[] => node && typeof node === "object"
     ? Array.isArray(node) ? node.flatMap(elements) : [node, ...elements(node.props?.children)] : [];
   const select = elements(tree).find(node => node.type === "select" && node.props["aria-label"] === "店舗切替");
@@ -81,6 +82,21 @@ test("existing inventory and receiving switch URLs, and a same-store selection p
     assert.deepEqual(view.assigned, []);
     view.select.props.onChange({ target: { value: "store-b" } });
     assert.equal(new URL(view.assigned[0]).searchParams.get("storeId"), "store-b");
+    assert.equal(view.reloads(), 0);
+  }
+});
+
+test("manually switching stores exits a widget link and saves the chosen app store", () => {
+  for (const active of ["orders", "devices"]) {
+    const view = render(active, "manager", true, 2, false, "store-b");
+    assert.equal(view.select.props.value, "store-b");
+    assert.deepEqual(view.stored, []);
+    view.select.props.onChange({ target: { value: "store-a" } });
+    assert.deepEqual(view.stored, ["store-a"]);
+    const destination = new URL(view.assigned[0]);
+    assert.equal(destination.pathname, `/store/${active}`);
+    assert.equal(destination.searchParams.has("storeId"), false);
+    assert.equal(destination.searchParams.get("productId"), "sku-a");
     assert.equal(view.reloads(), 0);
   }
 });

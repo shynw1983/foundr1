@@ -257,22 +257,24 @@ export default function OsTableOrderPage() {
         {message ? <div className="action-notice">{message}</div> : null}
 
         <section className="panel pos-admin-toolbar">
-          <label className="store-context-selector is-os">
-            <span>管理対象店舗</span>
-            <strong>{selectedStoreName}</strong>
-            <select
-              value={selectedStoreId}
-              onChange={(event) => {
-                const storeId = event.target.value;
-                setSelectedStoreId(storeId);
-                setForm(emptyForm());
-                void load(storeId);
-              }}
-            >
-              {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
-            </select>
-            <small>この店舗のテーブルQRを管理</small>
-          </label>
+          {stores.length > 1 ? (
+            <label className="store-context-selector is-os">
+              <span>管理対象店舗</span>
+              <strong>{selectedStoreName}</strong>
+              <select
+                value={selectedStoreId}
+                onChange={(event) => {
+                  const storeId = event.target.value;
+                  setSelectedStoreId(storeId);
+                  setForm(emptyForm());
+                  void load(storeId);
+                }}
+              >
+                {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
+              </select>
+              <small>この店舗のテーブルQRを管理</small>
+            </label>
+          ) : null}
           <div className="pos-admin-actions">
             <a href="/os/pos"><ShoppingCart size={16} />POS 設定</a>
             <a href="/os/pos/reconciliation"><WalletCards size={16} />日次レジ締め</a>

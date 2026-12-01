@@ -1,10 +1,11 @@
 import { requireOsSession } from "../../../../../lib/api-auth";
 import { sql } from "../../../../../lib/db";
+import { annotateTraffic, withTrafficDiagnostics } from "../../../../../lib/foundr1-traffic-diagnostics";
 import { getScopedStoreFilter, getStoreOrderAccess } from "../../../../../lib/store-order-access";
 
 export const dynamic = "force-dynamic";
 
-export async function GET(request: Request) {
+async function handleGet(request: Request) {
   const session = await requireOsSession();
   if (!session) return Response.json({ error: "ログインしてください。" }, { status: 401 });
 
@@ -12,6 +13,10 @@ export async function GET(request: Request) {
   const access = await getStoreOrderAccess(session);
   const storeFilter = getScopedStoreFilter(access, params.get("storeId"));
   if (storeFilter === "__forbidden__") return Response.json({ error: "権限がありません。" }, { status: 403 });
+  const diagnosticStoreId = storeFilter
+    ? access.stores.find(store => store.id === storeFilter)?.id
+    : !access.allStores && access.storeIds.length === 1 ? access.stores[0]?.id : undefined;
+  annotateTraffic({ storeId: diagnosticStoreId, shared: !diagnosticStoreId, action: "fetch_orders" });
 
   const orders = await sql`
     select
@@ -49,8 +54,11 @@ export async function GET(request: Request) {
     limit 100
   `;
 
+  annotateTraffic({ result: orders.length ? "work" : "empty", jobs: orders.length });
   return Response.json({
     orders,
     stores: access.stores.map((store) => ({ id: store.id, businessHours: store.businessHours }))
   }, { headers: { "Cache-Control": "private, no-store" } });
 }
+
+export const GET = withTrafficDiagnostics("online_orders_watch", handleGet);

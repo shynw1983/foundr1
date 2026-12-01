@@ -68,4 +68,5 @@
 
 .contentRules { display: grid; gap: 10px; margin: 12px 0; }
 .contentRules details > label { margin-top: 8px; }
+.emphasisSelect { display: grid; gap: 5px; min-width: 0; }
 .groupActions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }

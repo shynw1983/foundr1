@@ -48,7 +48,7 @@ export function PosMenuSettings({brandId,stores,initialStoreId}:Props){
     <p>独立メニューを使用中の店内飲食は「店舗の店内飲食メニュー」で編集してください。店頭持ち帰りと、独立メニュー未使用の店内飲食には、この設定を使用します。</p>
     <p>Web予約・外部デリバリーの公開設定や価格、欠品状態は変更しません。既存の50g規格はそのまま使用します。</p>
     <div className={styles.filters}>
-      <label>対象店舗<select value={effectiveStoreId} disabled={saving} onChange={e=>setStoreId(e.target.value)}><option value="">店舗を選択</option>{eligible.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label>
+      {eligible.length > 1 ? <label>対象店舗<select value={effectiveStoreId} disabled={saving} onChange={e=>setStoreId(e.target.value)}><option value="">店舗を選択</option>{eligible.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></label> : null}
       <label>対象の種類<select value={kind} disabled={saving} onChange={e=>{setKind(e.target.value as PosMenuKind);setSelected('');}}>{Object.entries(kindNames).map(([key,name])=><option key={key} value={key}>{name}</option>)}</select></label>
       <label>検索<input value={query} onChange={e=>setQuery(e.target.value)}/></label>
       <button type="button" className="secondary-button" disabled={loading||saving||!effectiveStoreId} onClick={()=>setReload(n=>n+1)}>再読込</button>

@@ -2,7 +2,7 @@
 
 import { ArrowLeftRight, ChevronDown, ChevronRight, Download, ExternalLink, Eye, EyeOff, Layers3, PackageSearch, Plus, Radar, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Store, Trash2, X } from "lucide-react";
 import type { CSSProperties, FormEvent } from "react";
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ActionNotice, useActionNotice } from "../../components/ActionNotice";
 import { AnalyticsShell } from "../components/AnalyticsShell";
 import styles from "./page.module.css";
@@ -145,6 +145,7 @@ type OwnStore = {
 };
 
 type MonitorData = {
+  bridgeScheduleEnabled: boolean | null;
   sources: Source[];
   items: CompetitorItem[];
   ownStore: OwnStore;
@@ -154,6 +155,7 @@ type MonitorData = {
 };
 
 const emptyData: MonitorData = {
+  bridgeScheduleEnabled: null,
   sources: [],
   items: [],
   ownStore: { name: "まぁ麻", platform: "Uber Eats", lastSyncedAt: null, items: [] },
@@ -535,6 +537,8 @@ function DifferenceList({ title, items, emptyText }: { title: string; items: Arr
 
 export default function CompetitorMenuMonitorPage() {
   const [data, setData] = useState<MonitorData>(emptyData);
+  const [savingBridgeSchedule, setSavingBridgeSchedule] = useState(false);
+  const bridgeScheduleRevision = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [scanningId, setScanningId] = useState("");
@@ -557,10 +561,16 @@ export default function CompetitorMenuMonitorPage() {
   const { notice, showNotice, clearNotice } = useActionNotice();
 
   async function loadData() {
+    const revision = bridgeScheduleRevision.current;
     const response = await fetch("/api/competitor-menus", { cache: "no-store" });
     const body = await response.json().catch(() => ({})) as MonitorData & { error?: string };
     if (!response.ok) throw new Error(body.error || "競合メニュー監視を読み込めませんでした。");
-    setData(body);
+    setData((current) => ({
+      ...body,
+      bridgeScheduleEnabled: revision === bridgeScheduleRevision.current
+        ? body.bridgeScheduleEnabled ?? null
+        : current.bridgeScheduleEnabled
+    }));
   }
 
   useEffect(() => {
@@ -737,6 +747,30 @@ export default function CompetitorMenuMonitorPage() {
     }
   }
 
+  async function toggleBridgeSchedule() {
+    if (data.bridgeScheduleEnabled === null || savingBridgeSchedule) return;
+    const enabled = !data.bridgeScheduleEnabled;
+    setSavingBridgeSchedule(true);
+    try {
+      const response = await fetch("/api/competitor-menus", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "setBridgeSchedule", bridgeScheduleEnabled: enabled })
+      });
+      const body = await response.json().catch(() => ({})) as { bridgeScheduleEnabled?: boolean; error?: string };
+      if (!response.ok || body.bridgeScheduleEnabled !== enabled) {
+        throw new Error(body.error || "Bridgeの定期確認設定を保存できませんでした。");
+      }
+      bridgeScheduleRevision.current += 1;
+      setData((current) => ({ ...current, bridgeScheduleEnabled: enabled }));
+      showNotice(enabled ? "Bridgeの定期確認を再開しました。" : "Bridgeの定期確認を停止しました。");
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Bridgeの定期確認設定を保存できませんでした。", "info");
+    } finally {
+      setSavingBridgeSchedule(false);
+    }
+  }
+
   async function toggleSource(source: Source) {
     const response = await fetch("/api/competitor-menus", {
       method: "PATCH",
@@ -763,7 +797,7 @@ export default function CompetitorMenuMonitorPage() {
     <AnalyticsShell
       eyebrow="Market intelligence"
       title="競合メニュー監視"
-      sourceLabel="毎時 00分（日本時間）に全店を自動確認"
+      sourceLabel="監視先を毎時00分（日本時間）にサーバーで自動確認"
       workspaceClassName="competitor-monitor-workspace"
     >
       <ActionNotice notice={notice} onClose={clearNotice} />
@@ -780,7 +814,20 @@ export default function CompetitorMenuMonitorPage() {
           <section className="panel competitor-monitor-panel">
             <div className="panel-heading competitor-monitor-heading">
               <div><p className="eyebrow">Watch list</p><h3>監視先</h3></div>
-              <span>{isLoading ? "読込中" : `${data.sources.length}件`}</span>
+              <div className={styles.scheduleControl}>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  role="switch"
+                  aria-label="Bridgeの毎時確認"
+                  aria-checked={data.bridgeScheduleEnabled === true}
+                  disabled={data.bridgeScheduleEnabled == null || savingBridgeSchedule}
+                  onClick={() => void toggleBridgeSchedule()}
+                >
+                  Bridgeの毎時確認 {data.bridgeScheduleEnabled === null ? "—" : data.bridgeScheduleEnabled ? "オン" : "オフ"}
+                </button>
+                <span>{isLoading ? "読込中" : `${data.sources.length}件`}</span>
+              </div>
             </div>
             {!data.sources.length && !isLoading ? (
               <div className="competitor-monitor-empty"><Radar size={28} /><strong>監視先を追加してください</strong><span>右のフォームに競合店名と公開メニューURLを入力します。</span></div>

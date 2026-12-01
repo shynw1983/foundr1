@@ -19,12 +19,13 @@ import {
   WalletCards
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { MobileNavMenu } from "../../components/MobileNavMenu";
 import { OsNavList } from "../../components/OsNavList";
 import { UserBadge } from "../../components/UserBadge";
 import { yenDenominations, type CashBreakdown } from "../../../../lib/pos-cash-denominations";
 import { useOsTranslation } from "../../components/OsTranslationProvider";
+import { CashSessionCorrection, type CashSessionCorrectionInput, type CashSessionCorrectionRecord } from "./CashSessionCorrection";
 
 const navItems: Array<{ label: string; href: string; icon: LucideIcon }> = [
   { label: "OS ホーム", href: "/os", icon: ClipboardList },
@@ -51,6 +52,7 @@ type StoreOption = {
 type PosCashAccess = {
   stores: StoreOption[];
   canManageCashReconciliation: boolean;
+  canCorrectCashSession: boolean;
 };
 
 type PosCashSession = {
@@ -163,6 +165,7 @@ function getBreakdownItems(value: CashBreakdown | null | undefined) {
 }
 
 function getPaymentLabel(value: string) {
+  if (value === "qr") return "QRコード決済";
   if (value === "cash") return "現金";
   if (value === "card") return "カード";
   if (value === "other") return "その他";
@@ -201,6 +204,7 @@ export default function PosReconciliationPage() {
   const [movements, setMovements] = useState<PosCashMovement[]>([]);
   const [orders, setOrders] = useState<PosOrder[]>([]);
   const [orderCorrections, setOrderCorrections] = useState<PosOrderCorrection[]>([]);
+  const [cashSessionCorrections, setCashSessionCorrections] = useState<CashSessionCorrectionRecord[]>([]);
   const [paymentTotals, setPaymentTotals] = useState<PaymentTotal[]>([]);
   const [totals, setTotals] = useState<PosCashTotals>({ openingAmount: 0, expectedCashAmount: 0, countedCashAmount: 0, differenceAmount: 0, cashSales: 0, cashIn: 0, cashOut: 0 });
   const [loading, setLoading] = useState(true);
@@ -208,32 +212,89 @@ export default function PosReconciliationPage() {
   const [message, setMessage] = useState("");
   const [selectedOrderId, setSelectedOrderId] = useState("");
   const [orderCorrectionReason, setOrderCorrectionReason] = useState("");
+  const loadVersion = useRef(0);
+  const cashCorrectionSaving = useRef(false);
 
   async function load(storeId = selectedStoreId, date = businessDate) {
+    const version = ++loadVersion.current;
     setLoading(true);
     const params = new URLSearchParams();
     if (storeId) params.set("storeId", storeId);
     if (date) params.set("date", date);
-    const response = await fetch(`/api/store/pos/reconciliation?${params.toString()}`, { cache: "no-store" });
-    if (!response.ok) {
+    try {
+      const response = await fetch(`/api/store/pos/reconciliation?${params.toString()}`, { cache: "no-store" });
+      if (version !== loadVersion.current) return false;
+      if (!response.ok) throw new Error("日次レジ締めを読み込めませんでした。");
+      const body = await response.json();
+      if (version !== loadVersion.current) return false;
+      setAccess(body.access ?? null);
+      setStores(body.access?.stores ?? []);
+      setSelectedStoreId(body.selectedStoreId ?? "");
+      setBusinessDate(body.businessDate ?? date);
+      setSessions(body.sessions ?? []);
+      setPreviousClosedSession(body.previousClosedSession ?? null);
+      setMovements(body.movements ?? []);
+      setOrders(body.orders ?? []);
+      setOrderCorrections(body.orderCorrections ?? []);
+      setCashSessionCorrections(body.cashSessionCorrections ?? []);
+      setPaymentTotals(body.paymentTotals ?? []);
+      setTotals(body.totals ?? { openingAmount: 0, expectedCashAmount: 0, countedCashAmount: 0, differenceAmount: 0, cashSales: 0, cashIn: 0, cashOut: 0 });
+      setMessage("");
+      return true;
+    } catch {
+      if (version !== loadVersion.current) return false;
+      setAccess(null);
       setMessage("日次レジ締めを読み込めませんでした。");
-      setLoading(false);
-      return;
+      return false;
+    } finally {
+      if (version === loadVersion.current) setLoading(false);
     }
-    const body = await response.json();
-    setAccess(body.access ?? null);
-    setStores(body.access?.stores ?? []);
-    setSelectedStoreId(body.selectedStoreId ?? "");
-    setBusinessDate(body.businessDate ?? date);
-    setSessions(body.sessions ?? []);
-    setPreviousClosedSession(body.previousClosedSession ?? null);
-    setMovements(body.movements ?? []);
-    setOrders(body.orders ?? []);
-    setOrderCorrections(body.orderCorrections ?? []);
-    setPaymentTotals(body.paymentTotals ?? []);
-    setTotals(body.totals ?? { openingAmount: 0, expectedCashAmount: 0, countedCashAmount: 0, differenceAmount: 0, cashSales: 0, cashIn: 0, cashOut: 0 });
+  }
+
+  async function correctCountedCash(input: CashSessionCorrectionInput) {
+    if (!selectedStoreId || loading || saving || cashCorrectionSaving.current || !access?.canCorrectCashSession) {
+      throw new Error("点検金額を訂正する権限を確認してください。");
+    }
+    cashCorrectionSaving.current = true;
+    setSaving(true);
     setMessage("");
-    setLoading(false);
+    try {
+      const response = await fetch("/api/store/pos/reconciliation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "correct_counted_cash", storeId: selectedStoreId, businessDate, ...input })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (response.status === 409) {
+        const refreshed = await load(selectedStoreId, businessDate);
+        throw new Error(refreshed
+          ? "記録が更新されました。最新の金額と入力内容を確認し、もう一度保存してください。"
+          : "最新の記録を読み込めませんでした。日付を選び直してから訂正してください。");
+      }
+      if (response.status === 401 || response.status === 403) {
+        setAccess(current => current ? { ...current, canCorrectCashSession: false } : null);
+        throw new Error("点検金額を訂正する権限を確認してください。");
+      }
+      if (!response.ok) throw new Error(body.error || "点検金額の訂正を保存できませんでした。");
+      setAccess(body.access ?? access);
+      setSessions(body.sessions ?? []);
+      setPreviousClosedSession(body.previousClosedSession ?? null);
+      setMovements(body.movements ?? []);
+      setOrders(body.orders ?? []);
+      setOrderCorrections(body.orderCorrections ?? []);
+      setCashSessionCorrections(body.cashSessionCorrections ?? []);
+      setPaymentTotals(body.paymentTotals ?? []);
+      setTotals(body.totals ?? totals);
+      setMessage("点検金額の訂正を保存しました。");
+    } catch (failure) {
+      const text = failure instanceof Error && !(failure instanceof TypeError)
+        ? failure.message : "点検金額の訂正を保存できませんでした。";
+      setMessage(text);
+      throw new Error(text);
+    } finally {
+      cashCorrectionSaving.current = false;
+      setSaving(false);
+    }
   }
 
   async function runCorrection(payload: { action: "delete_movement" | "delete_session" | "clear_date" | "recalculate"; movementId?: string; sessionId?: string }, confirmMessage: string, successMessage: string) {
@@ -258,6 +319,7 @@ export default function PosReconciliationPage() {
       setMovements(body.movements ?? []);
       setOrders(body.orders ?? []);
       setOrderCorrections(body.orderCorrections ?? []);
+      setCashSessionCorrections(body.cashSessionCorrections ?? []);
       setPaymentTotals(body.paymentTotals ?? []);
       setTotals(body.totals ?? totals);
       setMessage(successMessage);
@@ -299,6 +361,7 @@ export default function PosReconciliationPage() {
       setMovements(body.movements ?? []);
       setOrders(body.orders ?? []);
       setOrderCorrections(body.orderCorrections ?? []);
+      setCashSessionCorrections(body.cashSessionCorrections ?? []);
       setPaymentTotals(body.paymentTotals ?? []);
       setTotals(body.totals ?? totals);
       setSelectedOrderId("");
@@ -313,7 +376,10 @@ export default function PosReconciliationPage() {
   }
 
   useEffect(() => {
-    void load("", getToday());
+    const query = new URLSearchParams(window.location.search);
+    const date = query.get("date") ?? "";
+    void load(query.get("storeId") ?? "", /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : getToday());
+    return () => { loadVersion.current += 1; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -354,22 +420,24 @@ export default function PosReconciliationPage() {
           </div>
         </header>
 
-        {message ? <div className="action-notice">{message}</div> : null}
+        {message ? <div className="action-notice" role="status">{t(message)}</div> : null}
 
         <section className="panel pos-admin-toolbar">
-          <label>
-            <span>店舗</span>
-            <select
-              value={selectedStoreId}
-              onChange={(event) => {
-                const storeId = event.target.value;
-                setSelectedStoreId(storeId);
-                void load(storeId, businessDate);
-              }}
-            >
-              {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
-            </select>
-          </label>
+          {stores.length > 1 ? (
+            <label>
+              <span>店舗</span>
+              <select
+                value={selectedStoreId}
+                onChange={(event) => {
+                  const storeId = event.target.value;
+                  setSelectedStoreId(storeId);
+                  void load(storeId, businessDate);
+                }}
+              >
+                {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
+              </select>
+            </label>
+          ) : null}
           <label>
             <span>日付</span>
             <input
@@ -498,14 +566,6 @@ export default function PosReconciliationPage() {
               </div>
             ) : (
               <div className="pos-reconciliation-table">
-                <div className="pos-reconciliation-head">
-                  <span>状態</span>
-                  <span>開始</span>
-                  <span>現金売上</span>
-                  <span>システム</span>
-                  <span>実際</span>
-                  <span>差額</span>
-                </div>
                 {sessions.map((session) => (
                   <div className="pos-reconciliation-row" key={session.id}>
                     <div>
@@ -523,11 +583,28 @@ export default function PosReconciliationPage() {
                         </button>
                       ) : null}
                     </div>
-                    <span>{formatYen(session.openingAmount)}</span>
-                    <span>{formatYen(session.cashSales)}</span>
-                    <span>{formatYen(session.expectedCashAmount)}</span>
-                    <span>{session.countedCashAmount === null ? "-" : formatYen(session.countedCashAmount)}</span>
-                    <b>{session.differenceAmount === null ? "-" : formatYen(session.differenceAmount)}</b>
+                    <dl className="pos-reconciliation-amounts">
+                      <div>
+                        <dt>{t("レジ内の予定額")}</dt>
+                        <dd>{formatYen(session.expectedCashAmount)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t("実際の現金")}</dt>
+                        <dd>{session.countedCashAmount === null ? "—" : formatYen(session.countedCashAmount)}</dd>
+                      </div>
+                      <div className="pos-reconciliation-difference" data-variance={Boolean(session.differenceAmount)}>
+                        <dt>{t("差額")}</dt>
+                        <dd>{session.differenceAmount === null ? "—" : formatYen(session.differenceAmount)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t("開始金額")}</dt>
+                        <dd>{formatYen(session.openingAmount)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t("現金売上（返金後）")}</dt>
+                        <dd>{formatYen(session.cashSales)}</dd>
+                      </div>
+                    </dl>
                     <div className="pos-reconciliation-detail">
                       <div>
                         <span>開店面額</span>
@@ -543,7 +620,8 @@ export default function PosReconciliationPage() {
                         <p>
                           {getBreakdownItems(session.countedCashBreakdown).length
                             ? getBreakdownItems(session.countedCashBreakdown).map((item) => `${formatDenomination(item.denomination)} x ${item.count}`).join(" / ")
-                            : session.status === "open" ? "未締め" : "明細なし"}
+                            : session.status === "open" ? "未締め" : cashSessionCorrections.some(record => record.sessionId === session.id)
+                              ? t("合計額で訂正（面額明細なし）") : "明細なし"}
                         </p>
                         {session.closingNote ? <small>差額理由: {session.closingNote}</small> : null}
                       </div>
@@ -553,6 +631,14 @@ export default function PosReconciliationPage() {
                         <small>{getTime(session.openedAt)} - {getTime(session.closedAt)}</small>
                       </div>
                     </div>
+                    <CashSessionCorrection
+                      key={`${selectedStoreId}:${session.id}`}
+                      session={session}
+                      allowed={Boolean(access?.canCorrectCashSession)}
+                      busy={saving || loading}
+                      records={cashSessionCorrections.filter(record => record.sessionId === session.id)}
+                      onSave={correctCountedCash}
+                    />
                   </div>
                 ))}
               </div>

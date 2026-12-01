@@ -1,3 +1,5 @@
+import { getSocialInsurancePrefecture } from "./social-insurance-prefectures.ts";
+
 export const timecardPunchTypes = ["clock_in", "clock_out", "break_start", "break_end"] as const;
 
 export type TimecardPunchType = typeof timecardPunchTypes[number];
@@ -26,6 +28,9 @@ export type TimecardEmployee = {
 
 export type TimecardStorePayrollSetting = {
   storeId: string;
+  revisionOrder?: number;
+  wageApplicable?: boolean;
+  commuteApplicable?: boolean;
   payrollEnabled: boolean;
   employmentType: "hourly" | "monthly";
   hourlyWage: number | null;
@@ -284,13 +289,23 @@ function uniqueStrings(values: string[]) {
   return Array.from(new Set(values.filter(Boolean)));
 }
 
-function getEffectivePayrollSetting(employee: TimecardEmployee | undefined, storeId: string, workDate: string) {
-  const settings = (employee?.storePayrollSettings ?? [])
-    .filter((setting) => setting.storeId === storeId && setting.wageValidFrom <= workDate)
-    .sort((a, b) => b.wageValidFrom.localeCompare(a.wageValidFrom)
-      || b.validFrom.localeCompare(a.validFrom)
-      || b.commuteValidFrom.localeCompare(a.commuteValidFrom));
-  return settings[0] ?? employee?.storePayrollSettings.find((setting) => setting.storeId === storeId);
+export function getEffectivePayrollSetting(
+  employee: { storePayrollSettings?: TimecardStorePayrollSetting[] } | undefined,
+  storeId: string,
+  workDate: string,
+  effectiveField: "wageValidFrom" | "commuteValidFrom" = "wageValidFrom"
+) {
+  let selected: TimecardStorePayrollSetting | undefined;
+  for (const setting of employee?.storePayrollSettings ?? []) {
+    const effectiveDate = setting[effectiveField];
+    const applicable = effectiveField === "wageValidFrom" ? setting.wageApplicable : setting.commuteApplicable;
+    if (applicable === false || setting.storeId !== storeId || effectiveDate > workDate) continue;
+    if (!selected || effectiveDate > selected[effectiveField]
+      || (effectiveDate === selected[effectiveField] && (setting.revisionOrder ?? 0) > (selected.revisionOrder ?? 0))) {
+      selected = setting;
+    }
+  }
+  return selected;
 }
 
 function getPayrollPeriodReferenceDate(month: string, periodEndExclusive?: string) {
@@ -303,13 +318,6 @@ function getPayrollPeriodReferenceDate(month: string, periodEndExclusive?: strin
   if (!match) return `${month}-31`;
   const end = new Date(Date.UTC(Number(match[1]), Number(match[2]), 0));
   return `${end.getUTCFullYear()}-${String(end.getUTCMonth() + 1).padStart(2, "0")}-${String(end.getUTCDate()).padStart(2, "0")}`;
-}
-
-function getEffectiveCommuteSetting(employee: TimecardEmployee | undefined, storeId: string, workDate: string) {
-  const settings = (employee?.storePayrollSettings ?? [])
-    .filter((setting) => setting.storeId === storeId && setting.commuteValidFrom <= workDate)
-    .sort((a, b) => b.commuteValidFrom.localeCompare(a.commuteValidFrom));
-  return settings[0] ?? employee?.storePayrollSettings.find((setting) => setting.storeId === storeId);
 }
 
 function getWithholdingTax(amount: number, setting: TimecardStorePayrollSetting, taxRows: WithholdingTaxRow[]) {
@@ -442,12 +450,12 @@ function getSocialInsuranceDeduction(
   if (!setting.applySocialInsurance || !isSameOrAfterMonth(month, getSocialInsuranceFirstDeductionMonth(setting))) return { amount: 0, alerts: [] as string[] };
   const alerts: string[] = [];
   const standardMonthlyAmount = Math.round(Number(setting.socialInsuranceStandardMonthlyAmount ?? 0) || 0);
-  const prefecture = String(setting.socialInsurancePrefecture ?? "").trim();
+  const prefecture = getSocialInsurancePrefecture(String(setting.socialInsurancePrefecture ?? "").trim());
   if (!prefecture) alerts.push("社会保険所在地未設定");
   if (!standardMonthlyAmount) alerts.push("標準報酬月額未設定");
   if (!employee?.birthDate) alerts.push("生年月日未設定");
   if (!prefecture || !standardMonthlyAmount) return { amount: 0, alerts };
-  const row = socialInsuranceRows.find((item) => item.prefecture === prefecture && item.standardMonthlyAmount === standardMonthlyAmount);
+  const row = socialInsuranceRows.find((item) => item.standardMonthlyAmount === standardMonthlyAmount && getSocialInsurancePrefecture(item.prefecture) === prefecture);
   if (!row) {
     alerts.push("社会保険料表未設定");
     return { amount: 0, alerts };
@@ -725,17 +733,30 @@ export function summarizePayroll(
     let commuteAllowance = 0;
     const appliedPerShiftAllowanceKeys = new Set<string>();
     const monthlyDeductionSettingByStore = new Map<string, TimecardStorePayrollSetting>();
+    const commuteByWageSetting = new Map<TimecardStorePayrollSetting, number>();
     for (const storeId of new Set((employee?.storePayrollSettings ?? []).map((setting) => setting.storeId))) {
       const setting = getEffectivePayrollSetting(employee, storeId, payrollPeriodReferenceDate);
       if (setting) monthlyDeductionSettingByStore.set(storeId, setting);
+      const days = daysByEmployeeAndStore.get(`${row.employeeId}:${storeId}`) ?? [];
+      const countByCommute = new Map<TimecardStorePayrollSetting, number>();
+      for (const day of [...days].sort((a, b) => a.workDate.localeCompare(b.workDate))) {
+        if (day.workMinutes <= 0) continue;
+        const wage = getEffectivePayrollSetting(employee, storeId, day.workDate);
+        const commute = getEffectivePayrollSetting(employee, storeId, day.workDate, "commuteValidFrom");
+        if (!wage || !commute) continue;
+        const count = countByCommute.get(commute) ?? 0;
+        const cap = commute.commuteAllowanceMonthlyCap === null ? Infinity : Math.ceil(commute.commuteAllowanceMonthlyCap);
+        const allowanceThrough = (workdays: number) => Math.min(cap, Math.ceil(workdays * commute.commuteAllowancePerWorkday));
+        const dailyAllowance = allowanceThrough(count + 1) - allowanceThrough(count);
+        commuteByWageSetting.set(wage, (commuteByWageSetting.get(wage) ?? 0) + dailyAllowance);
+        countByCommute.set(commute, count + 1);
+      }
     }
     for (const setting of employee?.storePayrollSettings ?? []) {
       if (!setting.payrollEnabled) continue;
       const allStoreDays = daysByEmployeeAndStore.get(`${row.employeeId}:${setting.storeId}`) ?? [];
       const storeDays = allStoreDays
         .filter((day) => getEffectivePayrollSetting(employee, day.storeId, day.workDate) === setting);
-      const commuteDays = allStoreDays
-        .filter((day) => getEffectiveCommuteSetting(employee, day.storeId, day.workDate) === setting);
       const workDays = storeDays.filter((day) => day.workMinutes > 0).length;
       const workMinutes = storeDays.reduce((sum, day) => sum + day.workMinutes, 0);
       const prescribedMonthlyWorkMinutes = getPrescribedMonthlyWorkMinutes(setting);
@@ -756,9 +777,8 @@ export function summarizePayroll(
       }
       const storeOvertimeMinutes = Array.from(overtimeMinutesByDay.values()).reduce((sum, minutes) => sum + minutes.size, 0);
       const storeRegularMinutes = Math.max(0, workMinutes - storeOvertimeMinutes);
-      const commuteWorkDays = commuteDays.filter((day) => day.workMinutes > 0).length;
       let storeTaxablePay = 0;
-      let storeCommuteAllowance = 0;
+      const storeCommuteAllowance = commuteByWageSetting.get(setting) ?? 0;
       if (workDays > 0 || workMinutes > 0) {
         if (setting.employmentType === "monthly") {
           const storeOvertimePay = (storeOvertimeMinutes / 60) * hourlyBase * overtimePremiumRate;
@@ -915,13 +935,7 @@ export function summarizePayroll(
           }
         }
       }
-      if (commuteWorkDays > 0) {
-        const uncappedCommuteAllowance = Math.ceil(commuteWorkDays * setting.commuteAllowancePerWorkday);
-        storeCommuteAllowance = setting.commuteAllowanceMonthlyCap === null
-          ? uncappedCommuteAllowance
-          : Math.min(uncappedCommuteAllowance, Math.ceil(setting.commuteAllowanceMonthlyCap));
-        commuteAllowance += storeCommuteAllowance;
-      }
+      commuteAllowance += storeCommuteAllowance;
       const isMonthlyDeductionSetting = allStoreDays.length > 0
         && monthlyDeductionSettingByStore.get(setting.storeId) === setting;
       const socialResult = isMonthlyDeductionSetting

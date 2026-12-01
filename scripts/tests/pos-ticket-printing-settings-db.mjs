@@ -14,7 +14,7 @@ const uuid=n=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const store=uuid(1),otherStore=uuid(2),employee=uuid(3),brand=uuid(4),otherBrand=uuid(5);
 let session={id:employee,role:'store_manager'},permitted=true,omitScope=false;
 const sql=Object.assign((parts,...values)=>({text:parts.reduce((s,p,i)=>s+p+(i<values.length?'$'+(i+1):''),''),values,
-  then(yes,no){return db.query(this.text,this.values).then(r=>r.rows).then(yes,no);}}),{transaction:statements=>db.transaction(async connection=>{const results=[];for(const statement of statements)results.push((await connection.query(statement.text,statement.values)).rows);return results;})});
+  then(yes,no){return db.query(this.text,this.values).then(r=>r.rows).then(yes,no);}}),{query:(statement,values)=>db.query(statement,values).then(r=>r.rows),transaction:statements=>db.transaction(async connection=>{const results=[];for(const statement of statements)results.push((await connection.query(statement.text,statement.values)).rows);return results;})});
 const overrides={
   'lib/db.ts':{sql},'lib/api-auth.ts':{requireOsSession:async()=>session},
   'lib/role-permissions.ts':{roleHasPermission:async role=>permitted&&['owner','manager','store_manager'].includes(role)},
@@ -34,7 +34,7 @@ async function noWrite(body,status=400){const before=clone(await read());await p
 function withoutAudit(row){const next=clone(row);delete next.updated_at;delete next.updated_by;return next;}
 try{
  const schema=readFileSync(resolve(source,'db/schema.sql'),'utf8'),strip=text=>text.replace(/references\s+[\w.]+\s*\([^)]*\)(?:\s+on\s+delete\s+(?:cascade|set\s+null|restrict|no\s+action))?/gi,'');
- for(const table of ['stores','employees','brands','store_brands','pos_store_settings']){const create=schema.match(new RegExp('create table if not exists '+table+' \\([\\s\\S]*?\\n\\);'));assert.ok(create,table);await db.exec(strip(create[0]));for(const alter of schema.matchAll(new RegExp('alter table '+table+' add column[^;]*;','g')))await db.exec(strip(alter[0]));}
+ for(const table of ['stores','employees','brands','store_brands','pos_store_settings','menu_option_groups','menu_options','store_dine_in_menus']){const create=schema.match(new RegExp('create table if not exists '+table+' \\([\\s\\S]*?\\n\\);'));assert.ok(create,table);await db.exec(strip(create[0]));for(const alter of schema.matchAll(new RegExp('alter table '+table+' add column[^;]*;','g')))await db.exec(strip(alter[0]));}
  await db.exec("alter table pos_store_settings add column if not exists operator_settings jsonb not null default '{}'::jsonb");
  await db.query('insert into stores(id,name)values($1,$2),($3,$4)',[store,'Test',otherStore,'Other']);await db.query('insert into employees(id,name,role)values($1,$2,$3)',[employee,'Manager','store_manager']);await db.query("insert into brands(id,name,brand_type)values($1,$2,'restaurant'),($3,$4,'restaurant')",[brand,'One',otherBrand,'Other']);await db.query('insert into store_brands(store_id,brand_id)values($1,$2)',[store,brand]);
  await db.query('insert into pos_store_settings(store_id,printer_settings,discount_presets,customer_display_media_settings,scale_tare_settings,scale_filter_settings,operator_settings,dine_in_tax_rate,takeout_tax_rate,external_payment_terminal_brand)values($1,$2,$3,$4,$5,$6,$7,9,7,$8)',[store,{enabled:false,receiptEnabled:false,receiptCopies:5,receiptPrinter:{host:'192.0.2.1',port:9200},kitchenPrinter:{host:'192.0.2.2'},kitchenEnabled:true,kitchenCopies:4,showPrintQueue:false,customerDisplay:{enabled:true,deviceType:'scd222u',standbyLine1:'Keep'},fulfillmentWorkspace:{enabled:true,overdueMinutes:22},unknown:{keep:['future']}},[{key:'keep',name:'Keep',discountType:'amount',discountValue:90}],{mode:'slideshow',assets:[{id:'keep',url:'/keep.png'}],standby:{keep:'standby'},weighing:{keep:'weighing'},unknown:'media'},{enabled:true,revision:'tare-keep',presets:[{id:'small',grams:100},{id:'large',grams:150}]},{enabled:true,revision:'filter-keep',settleMs:500,toleranceGrams:3},{enabled:true,idleMinutes:11},'KEEP']);
@@ -61,6 +61,49 @@ try{
  await check('ticket-content-visibility-roundtrips-per-role-without-changing-other-settings',async()=>{const value=patch();value.bowlTickets.kitchen.template={blockStyles:{pickup:{textSize:"jumbo"}},orderTypePosition:"number_right",showTitle:false,showPickupCode:false,showWeight:false,showOptions:true,showOptionGroupNames:false,showNote:false,optionGroupVisibility:{noodles:true,heat:false}};const before=withoutAudit(await read());await save(value);const saved=(await read()).printer_settings.bowlTickets.kitchen.template;assert.equal(saved.blockStyles.pickup.textSize,"jumbo");assert.equal(saved.orderTypePosition,"number_right");assert.equal(saved.showTitle,false);assert.equal(saved.showPickupCode,false);assert.equal(saved.showWeight,false);assert.equal(saved.showNote,false);assert.deepEqual(saved.optionGroupVisibility,{noodles:true,heat:false});const after=withoutAudit(await read());delete before.printer_settings;delete after.printer_settings;assert.deepEqual(after,before);});
  await check('first-printing-save-creates-only-owned-json-and-no-other-store-record',async()=>{await db.query('delete from pos_store_settings where store_id=$1',[store]);const{result}=await save(patch());const row=await read();assert.deepEqual(row.printer_settings,{enabled:true,receiptEnabled:true,receiptCopies:2,bowlTickets:result.settings.printerSettings.bowlTickets});assert.equal(Number((await db.query('select count(*)::int n from pos_store_settings where store_id=$1',[otherStore])).rows[0].n),0);});
  await check('first-connection-save-persists-only-hardware-keys-and-ignores-stale-printing-data',async()=>{await db.query('delete from pos_store_settings where store_id=$1',[store]);await post({section:'receiptConnection',printerSettings:{...patch(),receiptTemplate:{receiptTitle:'Must not save'},receiptTemplateVariants:[],receiptPrinter:{host:'192.0.2.45'}}});const row=await read(),keys=['showPrintQueue','receiptPrinter','customerDisplay','deviceType','connectionType','identifier','host','port','paperWidth','characterEncoding','cutPaper','openCashDrawer'];assert.deepEqual(Object.keys(row.printer_settings).sort(),keys.sort());assert.equal(row.printer_settings.receiptPrinter.host,'192.0.2.45');assert.equal(Number((await db.query('select count(*)::int n from pos_store_settings where store_id=$1',[otherStore])).rows[0].n),0);});
+ const soupGroup=uuid(980),standardSoup=uuid(981),noodles=uuid(982),toppings=uuid(983),otherSoup=uuid(984),otherOption=uuid(985),hiddenSoup=uuid(986);
+ const soupRule={groupId:soupGroup,optionId:standardSoup};
+ const emphasis={standardSoup:soupRule,quantityHighlightGroupIds:[noodles,toppings]};
+ const menuGroup=(id,key,selectionType,options=[])=>({id,brandId:brand,groupKey:key,selectionType,visible:true,options});
+ await db.query("insert into store_dine_in_menus(store_id,brand_id,enabled,catalog) values($1,$2,true,$3),($4,$5,true,$6)",
+   [store,brand,{version:1,items:[],categories:[],optionGroups:[
+     menuGroup(soupGroup,'soup-selection','single',[{id:standardSoup,visible:true},{id:hiddenSoup,visible:false}]),
+     menuGroup(noodles,'noodles','quantity'),menuGroup(toppings,'dine-in-choice','quantity')
+   ]},otherStore,otherBrand,{version:1,items:[],categories:[],optionGroups:[{...menuGroup(otherSoup,'soup','single',[{id:otherOption,visible:true}]),brandId:otherBrand}]}]);
+ const emphasisPatch=(template=emphasis)=>{const value=patch();value.bowlTickets.kitchen.template=template;return value;};
+ const emphasisBody=(printerSettings)=>({section:'printing',kitchenEmphasisVersion:1,printerSettings});
+ await check('kitchen-emphasis-requires-current-store-option-and-quantity-group-and-only-applies-to-kitchen',async()=>{
+   for(const template of [
+     {standardSoup:{...soupRule,optionId:otherOption}},
+     {standardSoup:{groupId:otherSoup,optionId:otherOption}},
+     {standardSoup:{...soupRule,optionId:hiddenSoup}},
+     {standardSoup:{groupId:noodles,optionId:standardSoup}},
+     {standardSoup:{...soupRule,unknown:true}},
+     {quantityHighlightGroupIds:[otherSoup]},
+     {quantityHighlightGroupIds:[soupGroup]},
+     {quantityHighlightGroupIds:[noodles,noodles]}
+   ]) await noWrite(emphasisBody(emphasisPatch(template)));
+   const mismatchedBrand=patch();mismatchedBrand.bowlTickets.kitchen.templateVariants=[{brandId:otherBrand,template:emphasis}];
+   await noWrite(emphasisBody(mismatchedBrand));
+   for(const role of ['pickup','finishing']){
+     const wrongRole=patch();wrongRole.bowlTickets[role].template=emphasis;await noWrite(emphasisBody(wrongRole));
+   }
+ });
+ await check('authorized-store-kitchen-emphasis-round-trips-and-is-isolated-from-stale-print-or-device-saves',async()=>{
+   await noWrite({section:'printing',printerSettings:emphasisPatch()},409);
+   const {result}=await post(emphasisBody(emphasisPatch()));
+   const saved=result.settings.printerSettings.bowlTickets.kitchen.template;
+   assert.deepEqual({standardSoup:saved.standardSoup,quantityHighlightGroupIds:saved.quantityHighlightGroupIds},emphasis);
+   await noWrite({section:'printing',printerSettings:patch()},409);
+   await post(legacy({printerSettings:{...patch(),receiptPrinter:{host:'192.0.2.81'}}}));
+   const current=(await read()).printer_settings;
+   assert.equal(current.receiptPrinter.host,'192.0.2.81');
+   assert.deepEqual(current.bowlTickets.kitchen.template,saved);
+   await post(emphasisBody(emphasisPatch({standardSoup:null,quantityHighlightGroupIds:[]})));
+   const cleared=(await read()).printer_settings.bowlTickets.kitchen.template;
+   assert.equal(cleared.standardSoup,null);assert.deepEqual(cleared.quantityHighlightGroupIds,[]);
+   await save(patch());
+ });
  for(const[file,before]of Object.entries(sourceHashes))assert.equal(hash(resolve(source,file)),before,'Source changed during focused printing settings test');
  sourceHashes['scripts/tests/pos-ticket-printing-settings-db.mjs']=hash(resolve(source,'scripts/tests/pos-ticket-printing-settings-db.mjs'));
  writeFileSync(resolve(output,'report.json'),JSON.stringify({passed:results.length,results,source,sourceHashes,actualOsSettingsApi:true,isolatedPostgreSQL:true,productionWrites:0,printerOperations:0,liveOrders:0},null,2)+'\n');

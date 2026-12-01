@@ -707,21 +707,23 @@ export default function ExpensesPage() {
               }}
             />
           </label>
-          <label>
-            <span>店舗</span>
-            <select
-              value={selectedStoreId}
-              onChange={(event) => {
-                setSelectedStoreId(event.target.value);
-                storeAnalyticsSelection(month, event.target.value);
-                void loadExpenses(month, event.target.value);
-              }}
-            >
-              {stores.map((store) => (
-                <option value={store.id} key={store.id}>{store.name}</option>
-              ))}
-            </select>
-          </label>
+          {stores.length > 1 ? (
+            <label>
+              <span>店舗</span>
+              <select
+                value={selectedStoreId}
+                onChange={(event) => {
+                  setSelectedStoreId(event.target.value);
+                  storeAnalyticsSelection(month, event.target.value);
+                  void loadExpenses(month, event.target.value);
+                }}
+              >
+                {stores.map((store) => (
+                  <option value={store.id} key={store.id}>{store.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
         </div>
       </section>
 

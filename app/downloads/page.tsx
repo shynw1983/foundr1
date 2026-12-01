@@ -21,7 +21,7 @@ type ApkVersion = {
   gitSubject?: string;
 };
 
-const appOrder = ["studio", "store", "bridge", "os", "member", "staff"];
+const appOrder = ["studio", "store", "bridge", "os-mobile", "os", "member", "staff"];
 
 export const metadata: Metadata = {
   title: "Foundr1 APK Downloads",
@@ -67,8 +67,8 @@ export default function DownloadsPage() {
         {versions.map((apk) => (
           <article className="apk-download-card" key={apk.app}>
             <div>
-              <h2>{apk.title}</h2>
-              <p>{apk.packageName}</p>
+              <h2>{apk.app === "os" ? `${apk.title}（旧版）` : apk.title}</h2>
+              {apk.app !== "os-mobile" ? <p>{apk.packageName}</p> : null}
               {apk.description ? <p data-i18n-ignore>{apk.description}</p> : null}
             </div>
             <dl>

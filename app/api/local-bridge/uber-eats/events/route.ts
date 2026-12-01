@@ -1,6 +1,7 @@
 import { findCustomerOrderById } from "../../../../../lib/customer-orders";
 import { sql } from "../../../../../lib/db";
 import { authorizeLocalBridge } from "../../../../../lib/local-bridge-auth";
+import { annotateTraffic, withTrafficDiagnostics } from "../../../../../lib/foundr1-traffic-diagnostics";
 import { ensureProductionTasksForOrder } from "../../../../../lib/order-production";
 import { publishCustomerOrderEvent } from "../../../../../lib/order-realtime";
 import { scheduleBridgeOrderPush } from "../../../../../lib/store-order-push-scheduler";
@@ -401,7 +402,7 @@ async function upsertOperationalOrder(input: {
 }
 
 
-export async function POST(request: Request) {
+async function handlePost(request: Request) {
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object") {
     return Response.json({ error: "Invalid JSON body." }, { status: 400 });
@@ -426,6 +427,12 @@ export async function POST(request: Request) {
   if (!authorization.authorized) {
     return Response.json({ error: "Unauthorized bridge token." }, { status: 401 });
   }
+  annotateTraffic({
+    storeId: authorization.deviceId ? storeId : undefined,
+    action: kind === "accessibility_order" ? "delivery_order"
+      : kind === "accessibility_inventory" ? "inventory_observation" : "delivery_event",
+    platform,
+  });
 
   const rows = await sql`
     insert into local_bridge_events (
@@ -464,9 +471,11 @@ export async function POST(request: Request) {
   }
   if (kind === "accessibility_inventory") {
     // Availability is changed only by explicit Store actions, never observations.
+    annotateTraffic({ result: "ignored" });
     return Response.json({ ok: true, status: "inventory_observation_ignored_manual_only" });
   }
   if (kind !== "accessibility_order") {
+    annotateTraffic({ result: "raw" });
     return Response.json({ ok: true, event: rows[0], parseStatus: "raw" });
   }
 
@@ -500,6 +509,7 @@ export async function POST(request: Request) {
     where id::text = ${eventId}
   `;
 
+  annotateTraffic({ result: result.status });
   return Response.json({
     ok: result.status !== "error",
     event: rows[0],
@@ -509,3 +519,5 @@ export async function POST(request: Request) {
     error: parseError || undefined
   }, { status: result.status === "error" ? 500 : 200 });
 }
+
+export const POST = withTrafficDiagnostics("bridge_events", handlePost);

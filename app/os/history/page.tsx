@@ -1266,15 +1266,17 @@ export default function ProcurementHistoryPage() {
               </div>
             ) : null}
           </div>
-          <label>
-            <span>店舗</span>
-            <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
-              <option value="すべて">すべて</option>
-              {stores.map((store) => (
-                <option value={store} key={store}>{store}</option>
-              ))}
-            </select>
-          </label>
+          {stores.length > 1 ? (
+            <label>
+              <span>店舗</span>
+              <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
+                <option value="すべて">すべて</option>
+                {stores.map((store) => (
+                  <option value={store} key={store}>{store}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label>
             <span>{historyView === "receipts" ? "レシート状態" : "状態"}</span>
             {historyView === "receipts" ? (

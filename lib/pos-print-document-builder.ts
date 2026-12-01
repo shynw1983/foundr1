@@ -1,17 +1,19 @@
+import { posPackagingFeeLine, type PosPackagingFee } from "./pos-packaging-fee";
 import { invoiceRecipientStem } from './pos-invoice';
-import { isPosImmediateItem, type PosItemFulfillmentMode } from './pos-item-fulfillment';
+import { isPosImmediateItem, isPosKitchenOnlyItem, type PosItemFulfillmentMode, type PosItemTicketMode } from './pos-item-fulfillment';
 import {
   applyPosReceiptTaxBreakdown, getKitchenPrinterForBrand, getReceiptPrinter, getPosBowlTicketSettings,
   normalizePosDocumentCopies, posBowlTicketKinds, prefixPosReducedTaxMarker, resolvePosBowlTicketTemplate,
   resolvePosKitchenTicketTemplate, resolvePosReceiptTemplate,
-  type PosPrintPayload, type PosPrinterSettings, type PosKitchenTicketTemplateSettings
+  type PosPrintPayload, type PosPrintOptionRow, type PosPrinterSettings, type PosKitchenTicketTemplateSettings
 } from "./pos-printer";
 import type { PosServingTicket } from "./pos-serving-policy";
-import type { PosPrintDocumentKind, PosPrintMode } from "./pos-print-document-contract";
+import { POS_STANDALONE_KITCHEN_KEY_PREFIX, type PosPrintDocumentKind, type PosPrintMode } from "./pos-print-document-contract";
 import type { PosCounterTaxBucket } from './pos-counter-tax';
 
 export type PosPrintSnapshotItem = {
   fulfillmentMode?: PosItemFulfillmentMode;
+  posTicketMode?: PosItemTicketMode;
   productionType?: string;
   itemKind?: string;
   orderItemId?: string;
@@ -27,7 +29,7 @@ export type PosPrintSnapshotItem = {
   measuredUnitPrice?: number | null;
   preparationNote: string;
   selectedOptions: Array<{
-    id?: string; groupId?: string; groupName?: string; complimentary?: boolean;
+    id?: string; groupId?: string; groupName?: string; complimentary?: boolean; finishingTicketOnly?: true;
     groupDisplayNames?: Record<string, string>;
     name: string; displayNames?: Record<string, string>; priceDelta?: number | null; counterStandardTax?: boolean;
   }>;
@@ -40,6 +42,8 @@ export type PosPrintSnapshotSale = {
   amount: number;
   subtotalAmount: number;
   discountAmount: number;
+  paymentRoundingAmount?: number;
+  packagingFee?: PosPackagingFee;
   couponDiscountAmount: number;
   taxAmount: number;
   taxRate: number;
@@ -78,6 +82,15 @@ function localized(name: string, names: Record<string, string> | undefined, lang
   return key === "ja" ? name : String(names?.[key] || names?.[language] || names?.en || name).trim();
 }
 
+function resolveCounterTicketTemplate(settings: PosPrinterSettings, kind: typeof posBowlTicketKinds[number], brandId: string, language: string) {
+  const template = resolvePosBowlTicketTemplate(settings, kind, brandId, language);
+  if (template.blockStyles.pickup.textSize !== 'jumbo') return template;
+  return {
+    ...template, pickupNumberScale: 'jumbo' as const,
+    blockStyles: { ...template.blockStyles, pickup: { ...template.blockStyles.pickup, textSize: 'xlarge' as const } }
+  };
+}
+
 /** Build immutable content without checking or contacting a physical printer. */
 export function buildPosPrintDocumentSnapshots(
   settings: PosPrinterSettings,
@@ -91,33 +104,58 @@ export function buildPosPrintDocumentSnapshots(
   const language = ["en", "zh", "zh-Hans", "zh-Hant", "ko", "vi", "ne"].includes(sale.memberLanguage) ? sale.memberLanguage : "ja";
   const receiptPrinter = getReceiptPrinter(settings);
   const documents: PosPrintDocumentSnapshot[] = [];
-  const line = (item: PosPrintSnapshotItem, lang = "ja", hideAmount = false, markReducedRate = false, template?: PosKitchenTicketTemplateSettings) => {
-    const choices = new Map<string, { text: string; count: number }>();
+  const line = (item: PosPrintSnapshotItem, lang = "ja", hideAmount = false, markReducedRate = false, template?: PosKitchenTicketTemplateSettings, role?: "kitchen" | "finishing" | "pickup") => {
+    const emphasizeKitchenOptions = role === "kitchen";
+    const prefixQuantity = role === "kitchen" || role === "finishing";
+    const choices = new Map<string, { label: string; groupLabel: string; count: number; emphasis?: PosPrintOptionRow["emphasis"]; highlightQuantity: boolean }>();
     for (const option of item.selectedOptions) {
-      if (template && (!template.showOptions || template.optionGroupVisibility[option.groupId || ""] === false)) continue;
+      if (role === "kitchen" && option.finishingTicketOnly) continue;
+      const mustPrintOnFinishingTicket = role === "finishing" && option.finishingTicketOnly;
+      if (template && !mustPrintOnFinishingTicket && (!template.showOptions || template.optionGroupVisibility[option.groupId || ""] === false)) continue;
       const key = `${option.groupId || option.groupName || ""}:${option.id || option.name}:${option.complimentary ? "gift" : "paid"}`;
       const group = localized(option.groupName || "", option.groupDisplayNames, lang);
       const optionName = prefixPosReducedTaxMarker(localized(option.name, option.displayNames, lang),
         markReducedRate && !(option.counterStandardTax ?? item.counterStandardTax) && !option.complimentary && Number(option.priceDelta) > 0);
-      const text = [template?.showOptionGroupNames === false ? "" : group, optionName].filter(Boolean).join(": ");
+      const groupLabel = template?.showOptionGroupNames !== false && group ? group + ": " : "";
       const entry = choices.get(key);
       if (entry) entry.count += 1;
-      else choices.set(key, { text, count: 1 });
+      else {
+        const standardSoup = emphasizeKitchenOptions ? template?.standardSoup : null;
+        const changedSoup = Boolean(standardSoup && option.id && !option.complimentary &&
+          option.groupId === standardSoup.groupId && option.id !== standardSoup.optionId);
+        const highlightQuantity = Boolean(prefixQuantity && option.groupId && !option.complimentary &&
+          template?.quantityHighlightGroupIds?.includes(option.groupId));
+        const bold = emphasizeKitchenOptions && option.groupId && template?.boldOptionGroupIds?.includes(option.groupId);
+        const emphasis = changedSoup ? "soup" : bold ? "bold" : undefined;
+        choices.set(key, { label: optionName, groupLabel: changedSoup ? "スープ変更：" : groupLabel, count: 1, emphasis, highlightQuantity });
+      }
     }
     const weight = template?.showWeight !== false && item.measuredQuantity
       ? `${item.measuredQuantity.toLocaleString("ja-JP", { maximumFractionDigits: 3 })}${item.measuredUnit}`
       : "";
+    const rows: PosPrintOptionRow[] = weight ? [{ text: weight }] : [];
+    const options = weight ? [weight] : [];
+    for (const { label, groupLabel, count, emphasis, highlightQuantity } of choices.values()) {
+      const countPrefix = prefixQuantity && count > 1 ? `${count}x ` : "";
+      const printedText = groupLabel + countPrefix + label + (!prefixQuantity && count > 1 ? ` x${count}` : "");
+      const quantityPrefix = highlightQuantity && emphasis !== "soup" && count > 1 ? count : undefined;
+      rows.push({ text: quantityPrefix ? label : printedText, ...(emphasis ? { emphasis } : {}),
+        ...(quantityPrefix ? { quantityPrefix, ...(groupLabel ? { quantityLabelPrefix: groupLabel } : {}) } : {}) });
+      options.push(`${emphasis === "soup" ? "■ " : ""}${printedText}`);
+    }
     return {
       name: prefixPosReducedTaxMarker(localized(item.name, item.displayNames, lang), markReducedRate && !item.counterStandardTax),
       quantity: item.quantity,
+      ...(prefixQuantity && isPosKitchenOnlyItem(item) ? { quantityAtStart: true as const } : {}),
       unitPrice: hideAmount ? 0 : item.amount / item.quantity,
       amount: hideAmount ? 0 : item.amount,
-      options: [weight, ...Array.from(choices.values(), option => `${option.text}${option.count > 1 ? ` x${option.count}` : ""}`)].filter(Boolean)
+      options: options.filter(Boolean),
+      ...(rows.some(row => row.emphasis || row.quantityPrefix) ? { optionRows: rows } : {})
     };
   };
   const base = {
     pickupCode: sale.pickupCode, orderType: sale.orderType, paymentMethod: sale.paymentMethod,
-    paymentLabel: ({ cash: "現金", card: "カード", other: "その他" } as Record<string, string>)[sale.paymentMethod] || sale.paymentMethod,
+    paymentLabel: ({ cash: "現金", card: "カード", qr: "QRコード決済", other: "その他" } as Record<string, string>)[sale.paymentMethod] || sale.paymentMethod,
     cashierName: sale.cashierName, note: sale.note,
     subtotalAmount: sale.subtotalAmount, discountAmount: sale.discountAmount,
     couponDiscountAmount: sale.couponDiscountAmount, taxAmount: sale.taxAmount,
@@ -147,34 +185,51 @@ export function buildPosPrintDocumentSnapshots(
   for (const ticket of tickets) {
     const item = items[ticket.itemIndex];
     if (!item || ticketIndexes.has(ticket.itemIndex)) throw new Error("料理と伝票の対応を確認してください。");
-    if (isPosImmediateItem(item)) continue;
+    if (isPosImmediateItem(item) || isPosKitchenOnlyItem(item)) continue;
     ticketIndexes.add(ticket.itemIndex);
     for (const kind of posBowlTicketKinds) {
       const config = getPosBowlTicketSettings(settings, kind);
       const customer = kind === "pickup";
-      const resolvedTemplate = resolvePosBowlTicketTemplate(settings, kind, item.brandId, language);
-      const template = resolvedTemplate.blockStyles.pickup.textSize === 'jumbo' ? {
-        ...resolvedTemplate, pickupNumberScale: 'jumbo' as const,
-        blockStyles: { ...resolvedTemplate.blockStyles, pickup: { ...resolvedTemplate.blockStyles.pickup, textSize: 'xlarge' as const } }
-      } : resolvedTemplate;
+      const template = resolveCounterTicketTemplate(settings, kind, item.brandId, language);
       add(kind, config.copies, config.enabled, `item:${ticket.itemIndex}`, ticket.pickupCode,
         ticket.itemId || item.orderItemId || null, item.brandId || null, "receipt", {
           version: 1, jobType: "kitchen", printer: { ...receiptPrinter, openCashDrawer: false },
           storeName: `${storeName} / ${item.brandName}`, printedAt,
-          kitchenTicketTemplate: { ...template, showOptions: template.showOptions || template.showWeight },
+          kitchenTicketTemplate: { ...template, showOptions: template.showOptions || template.showWeight ||
+            (kind === "finishing" && item.selectedOptions.some(option => option.finishingTicketOnly)) },
           order: {
             ...base, pickupCode: ticket.pickupCode, paymentMethod: "kitchen", paymentLabel: "厨房",
             subtotalAmount: customer && !template.showAmounts ? 0 : item.amount, totalAmount: customer && !template.showAmounts ? 0 : item.amount,
             discountAmount: 0, couponDiscountAmount: 0, taxAmount: 0, taxRate: 0,
             cashTenderedAmount: null, cashChangeAmount: null,
             note: template.showNote ? [item.preparationNote, sale.note].filter(Boolean).join(" / ") : "",
-            items: [line(item, customer ? language : "ja", customer && !template.showAmounts, false, template)]
+            items: [line(item, customer ? language : "ja", customer && !template.showAmounts, false, template, kind)]
           }
         });
     }
   }
 
-  const other = items.filter((item, index) => !ticketIndexes.has(index) && !isPosImmediateItem(item));
+  // Standalone prepared sides use the counter's kitchen role and a single
+  // grouped ticket so the checkout number matches their grouped kitchen task.
+  const kitchenOnlyItems = items.filter(isPosKitchenOnlyItem);
+  const kitchenConfig = getPosBowlTicketSettings(settings, 'kitchen');
+  for (const brandId of new Set(kitchenOnlyItems.map(item => item.brandId))) {
+    const group = kitchenOnlyItems.filter(item => item.brandId === brandId);
+    const amount = group.reduce((total, item) => total + item.amount, 0);
+    const template = resolveCounterTicketTemplate(settings, 'kitchen', brandId, language);
+    add('kitchen', kitchenConfig.copies, kitchenConfig.enabled, `${POS_STANDALONE_KITCHEN_KEY_PREFIX}${brandId}`,
+      sale.pickupCode, null, brandId || null, 'receipt', {
+        version: 1, jobType: 'kitchen', printer: { ...receiptPrinter, openCashDrawer: false },
+        storeName: `${storeName} / ${group[0].brandName}`, printedAt,
+        kitchenTicketTemplate: { ...template, showOptions: template.showOptions || template.showWeight },
+        order: { ...base, paymentMethod: 'kitchen', paymentLabel: '厨房', subtotalAmount: amount, totalAmount: amount,
+          discountAmount: 0, couponDiscountAmount: 0, taxAmount: 0, taxRate: 0,
+          cashTenderedAmount: null, cashChangeAmount: null, note: template.showNote ? sale.note : '',
+          items: group.map(item => line(item, 'ja', false, false, template, 'kitchen')) }
+      });
+  }
+
+  const other = items.filter((item, index) => !ticketIndexes.has(index) && !isPosImmediateItem(item) && !isPosKitchenOnlyItem(item));
   for (const brandId of new Set(other.map(item => item.brandId))) {
     const group = other.filter(item => item.brandId === brandId);
     const amount = group.reduce((total, item) => total + item.amount, 0);
@@ -185,7 +240,7 @@ export function buildPosPrintDocumentSnapshots(
         kitchenTicketTemplate: resolvePosKitchenTicketTemplate(settings, brandId),
         order: { ...base, paymentMethod: "kitchen", paymentLabel: "厨房", subtotalAmount: amount, totalAmount: amount,
           discountAmount: 0, couponDiscountAmount: 0, taxAmount: 0, taxRate: 0,
-          cashTenderedAmount: null, cashChangeAmount: null, items: group.map(item => line(item)) }
+          cashTenderedAmount: null, cashChangeAmount: null, items: group.map(item => line(item, "ja", false, false, undefined, "kitchen")) }
       });
   }
 
@@ -197,15 +252,15 @@ export function buildPosPrintDocumentSnapshots(
   }
   const markReducedRate = sale.taxBreakdown?.some(bucket => bucket.rate === 8) ?? false;
   const receipt = applyPosReceiptTaxBreakdown(template, {
-    ...base, receiptRequested: sale.receiptRequested,
+    ...base, receiptRequested: sale.receiptRequested, paymentRoundingAmount: sale.paymentRoundingAmount,
     receiptTitle: sale.receiptRequested ? template.invoiceTitle : template.receiptTitle,
     receiptRecipientName: sale.receiptRequested ? invoiceRecipientStem(sale.receiptRecipientName ?? template.invoiceRecipientName) : "",
     receiptPurposeText: sale.receiptRequested ? (sale.receiptPurposeText ?? template.invoicePurposeText) : "",
-    items: items.map((item, index) => {
+    items: [...items.map((item, index) => {
       const printedLine = line(item, language, false, markReducedRate);
       const pickupCode = ticketIndexes.has(index) ? tickets.find(ticket => ticket.itemIndex === index)?.pickupCode : undefined;
       return { ...printedLine, name: [pickupCode, printedLine.name].filter(Boolean).join(" ") };
-    })
+    }), ...(sale.packagingFee ? [posPackagingFeeLine(sale.packagingFee, language)] : [])]
   }, sale.taxBreakdown);
   add("receipt", normalizePosDocumentCopies(settings.receiptCopies), settings.receiptEnabled,
     "order", sale.pickupCode, null, brands.length === 1 ? brands[0] : null, "receipt", {

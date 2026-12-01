@@ -2,6 +2,7 @@ import type { PosPrintPayload } from "./pos-printer";
 import type { RelayOwner } from "./store-relay-policy";
 
 export const POS_PRINT_DOCUMENT_VERSION = 1 as const;
+export const POS_STANDALONE_KITCHEN_KEY_PREFIX = 'standalone-kitchen:';
 export type PosPrintMode = "auto" | "deferred" | "none";
 export type PosPrintDocumentKind = "kitchen" | "finishing" | "pickup" | "receipt";
 export type PosPrintDocumentState = "not_requested" | "pending" | "sending" | "sent" | "uncertain" | "cancelled";

@@ -1,6 +1,6 @@
 "use client";
 
-import {useCallback,useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {useOsTranslation} from '../components/OsTranslationProvider';
 import styles from './UberSourcePanel.module.css';
 import {canRetryMenuJob,menuSyncIssue} from '../../../lib/menu-sync-status';
@@ -11,22 +11,51 @@ import {BridgeExecutionSwitch} from '../components/BridgeExecutionSwitch';
 import {MenuJobProgress,type MenuProgress} from './MenuJobProgress';
 import {MenuSyncRecovery} from './MenuSyncRecovery';
 import {PlatformConnectionRecovery} from '../components/PlatformConnectionRecovery';
+import {createStoreRefreshCoordinator} from '../../../lib/store-polling-client';
+import {createReadError} from '../../../components/useReadRequest';
+import {browserTrafficHeaders,getBrowserTrafficIdentity,type BrowserTrafficIdentity} from '../../../lib/browser-traffic-identity';
 
-type Job={id:string;platform:string;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>};
+type RefreshTrigger='initial'|'periodic'|'manual'|'after_write'|'resume';
+
+type Job={id:string;platform:string;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
+
+type OrderScopeResult={
+  kind:'categories'|'category_items'|'item_groups'|'options';
+  total:number;verified:number;partialVerified:number;pending:number;processing:number;failed:number;needsReadback:number;blocked:number;unqueued:number;
+  blockedScopes?:Array<{name:string}>;
+};
 
 type SourceData={
-  source:null|{store_id:string;enabled:boolean;auto_publish:boolean;revision:number;last_checked_at:string|null;last_error:string;removalReview?:UberRemovalReview|null};
-  runs:Array<{id:string;revision:number;created_at:string;trigger:string;summary:{added:number;observed:number;archived:number;pendingRemoval:number;moved?:number;renamed?:number;repriced?:number;noChanges?:boolean;changes?:MenuChange[];reconciliation?:{queued:number;blocked:Array<{platform?:string;code:string}>}}}>;
+  source:null|{store_id:string;enabled:boolean;auto_publish:boolean;revision:number;last_checked_at:string|null;last_error:string;demaeManualOnly:boolean;removalReview?:UberRemovalReview|null};
+  runs:Array<{id:string;revision:number;created_at:string;trigger:string;summary:{added:number;observed:number;archived:number;pendingRemoval:number;moved?:number;renamed?:number;repriced?:number;noChanges?:boolean;changes?:MenuChange[];demaeMenuOrder?:'eligible'|'scope_unverified';demaeOrderPlan?:unknown[];reconciliation?:{queued:number;blocked:Array<{platform?:string;code:string}>}}}>;
   jobs:Job[];jobHistory:Job[];
   successes:Array<{platform:string;revision:string|null;completed_at:string}>;
   devices:Array<{platform:string;last_seen_at:string|null}>;
   nextCheck:string;
   prices:Array<{id:string;kind:string;name:string;mode:'manual'|'automatic';price:number;uberPrice:number}>;
+  demaeVpsAvailable?:boolean;
+  demaeVpsFull?:boolean;
+  demaeAutoOrder?:boolean;
+  demaeOrderScope?:'option_group'|'full_menu'|null;
+  demaeOrderCoverage?:{revision:number;updatedAt:string;kinds:OrderScopeResult[]}|null;
+  orderJob?:{status:string;updated_at:string;last_error:string;revision:string|null;current:boolean}|null;
 };
 const platformNames:Record<string,string>={uber_eats:'Uber → OS',rocket_now:'Rocket Now',demae_can:'出前館'};
 const statusNames:Record<string,string>={pending:'待機中',processing:'処理中',succeeded:'検証済み',failed:'失敗'};
 const phaseNames:Record<string,string>={capturing:'Uber 読取中',locating:'接続確認中',preflight:'事前確認中',content:'商品名・価格を同期中',creating:'非公開の商品を作成中',received:'作成結果を確認中',identified:'商品を識別済み',migrating:'選択グループを移行中',relationships:'分類・グループを同期中',retiring:'削除・非公開を反映中',verifying:'保存結果を確認中',blocked:'確認が必要です'};
 const platformUrls:Record<string,string>={uber_eats:'https://merchants.ubereats.com',rocket_now:'https://store.rocketnow.co.jp',demae_can:'https://partner.demae-can.com/merchant-admin/'};
+
+const orderScopeLabels:Record<OrderScopeResult['kind'],[string,string,string]>={
+  categories:['カテゴリの順序','分类顺序','分類順序'],
+  category_items:['カテゴリ内の商品順','分类内商品顺序','分類內商品順序'],
+  item_groups:['商品内の選択グループ順','商品内选项组顺序','商品內選項組順序'],
+  options:['グループ内の選択肢順','组内选项顺序','組內選項順序']
+};
+
+function demaeOrderRunning(data:SourceData|null) {
+  return (data?.orderJob?.current===true&&data.orderJob.status==='processing')
+    || data?.demaeOrderCoverage?.kinds.some(scope=>scope.processing>0)===true;
+}
 
 export function UberSourcePanel({brandId}:{brandId:string}) {
   const {t,language}=useOsTranslation();
@@ -37,54 +66,162 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
   const [notice,setNotice]=useState('');
   const [busy,setBusy]=useState(false);
   const [showAll,setShowAll]=useState(false);
-  const load=useCallback(async(signal?:AbortSignal)=>{
-    const response=await fetch(`/api/menus/uber-source?brandId=${encodeURIComponent(brandId)}`,{signal,cache:'no-store'});
-    if(response.status===403){setData(null);return;}
-    const value=await response.json();
-    if(!response.ok)throw new Error(value.error??'連携状態を取得できませんでした。');
-    if(!signal?.aborted){setData(value);setError('');}
-  },[brandId]);
+  const [identity,setIdentity]=useState<BrowserTrafficIdentity|null>(null);
+  const panelRef=useRef<HTMLElement|null>(null);
+  const readerRef=useRef<ReturnType<typeof createStoreRefreshCoordinator>|null>(null);
+  const requestRefreshRef=useRef<((trigger:RefreshTrigger)=>Promise<void>)|null>(null);
+  const refresh=()=>requestRefreshRef.current?.('manual')??Promise.resolve();
   useEffect(()=>{
-    setData(null);setNotice('');setError('');
+    setData(null);setNotice('');setError('');setBusy(false);
     if(!brandId)return;
-    const controller=new AbortController();
-    let timer:ReturnType<typeof setTimeout>;
-    const refresh=async()=>{
-      try{await load(controller.signal);}catch(failure){if(!controller.signal.aborted)setError(failure instanceof Error?failure.message:'連携状態を取得できませんでした。');}
-      finally{if(!controller.signal.aborted)timer=setTimeout(()=>void refresh(),5000);}
+    try{setIdentity(getBrowserTrafficIdentity());}catch{setIdentity(null);}
+    const disclosures:HTMLDetailsElement[]=[];
+    for(let parent=panelRef.current?.parentElement;parent;parent=parent.parentElement){
+      if(parent.tagName==='DETAILS')disclosures.push(parent as HTMLDetailsElement);
+    }
+    const expanded=()=>disclosures.every(disclosure=>disclosure.open);
+    let running=false;
+    let nextTrigger:RefreshTrigger='initial';
+    const triggerPriority:Record<RefreshTrigger,number>={periodic:0,initial:1,resume:2,manual:3,after_write:4};
+    const markTrigger=(trigger:RefreshTrigger)=>{
+      if(triggerPriority[trigger]>triggerPriority[nextTrigger])nextTrigger=trigger;
     };
-    void refresh();
-    return()=>{controller.abort();clearTimeout(timer);};
-  },[brandId,load]);
+    // This read model has no complete push stream. Only visible active jobs
+    // need five-second confirmation; idle state retains minute reconciliation.
+    const interval=()=>expanded()&&running?5000:60000;
+    const reader=createStoreRefreshCoordinator(async signal=>{
+      if(!expanded())return;
+      const headers:Record<string,string>={
+        'x-foundr1-refresh-trigger':nextTrigger,
+        'x-foundr1-page-visibility':document.visibilityState==='hidden'?'hidden':'visible',
+        'x-foundr1-active-job':String(running)
+      };
+      nextTrigger='periodic';
+      try{
+        const identitySnapshot=getBrowserTrafficIdentity();
+        setIdentity(identitySnapshot);
+        Object.assign(headers,browserTrafficHeaders(identitySnapshot));
+      }catch{setIdentity(null);/* Diagnostics must never block the read. */}
+      const response=await fetch(`/api/menus/uber-source?brandId=${encodeURIComponent(brandId)}`,{signal,cache:'no-store',headers});
+      if(!response.ok){
+        const failure=createReadError(response);
+        const value=await response.json().catch(()=>null);
+        if(value?.error)failure.message=String(value.error);
+        throw failure;
+      }
+      const value=await response.json() as SourceData;
+      if(signal.aborted||readerRef.current!==reader)return;
+      running=value.jobs.some(job=>['pending','processing'].includes(job.status))||demaeOrderRunning(value);
+      setData(value);setError('');
+    },{
+      healthyIntervalMs:interval,fallbackIntervalMs:interval,maxFailureIntervalMs:300000,
+      onUnauthorized:()=>{setData(null);setNotice('');},
+      onError:failure=>setError(failure.message||'連携状態を取得できませんでした。')
+    });
+    readerRef.current=reader;
+    const requestRefresh=(trigger:RefreshTrigger)=>{markTrigger(trigger);return reader.refresh({force:true});};
+    requestRefreshRef.current=requestRefresh;
+    const resume=()=>{
+      if(expanded()&&document.visibilityState!=='hidden'&&navigator.onLine!==false)markTrigger('resume');
+    };
+    let wasExpanded=expanded();
+    const toggle=()=>{
+      const isExpanded=expanded();
+      if(isExpanded&&!wasExpanded)void requestRefresh('resume');
+      else reader.reschedule();
+      wasExpanded=isExpanded;
+    };
+    disclosures.forEach(disclosure=>disclosure.addEventListener('toggle',toggle));
+    reader.start({immediate:true});
+    for(const event of ['online','focus','pageshow'])window.addEventListener(event,resume);
+    document.addEventListener('visibilitychange',resume);
+    return()=>{
+      disclosures.forEach(disclosure=>disclosure.removeEventListener('toggle',toggle));
+      for(const event of ['online','focus','pageshow'])window.removeEventListener(event,resume);
+      document.removeEventListener('visibilitychange',resume);
+      reader.stop();
+      if(readerRef.current===reader){readerRef.current=null;requestRefreshRef.current=null;}
+    };
+  },[brandId]);
   const submit=async(action:'scan'|'retry'|'approve-removal',jobId?:string)=>{
+    const reader=readerRef.current;
     setBusy(true);setNotice('');setError('');
     try {
       const response=await fetch('/api/menus/uber-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brandId,action,jobId,language,reviewToken:action==='approve-removal'?jobId:undefined})});
       const value=await response.json();
-      if(!response.ok)throw new Error(value.error??'保存できませんでした。');
+      if(readerRef.current!==reader)return;
+      if(!response.ok){
+        if(response.status===401||response.status===403){reader?.stop();setData(null);}
+        throw new Error(value.error??'保存できませんでした。');
+      }
       setNotice(action==='approve-removal'?label('承認しました。次回の読み取りで同じ変更を確認して反映します。','已批准。下次读取确认变更仍一致后才会应用。','已批准。下次讀取確認變更仍一致後才會套用。'):action==='retry'?'このプラットフォームだけ再試行を予約しました。':(value.queued?'Uber の読み取りを予約しました。':'読み取りはすでに待機・処理中です。'));
-      await load();
-    }catch(failure){setError(failure instanceof Error?failure.message:'保存できませんでした。');}
-    finally{setBusy(false);}
+      await requestRefreshRef.current?.('after_write');
+    }catch(failure){if(readerRef.current===reader)setError(failure instanceof Error?failure.message:'保存できませんでした。');}
+    finally{if(readerRef.current===reader)setBusy(false);}
   };
-  if(!data?.source && !error)return null;
+  if(!data?.source && !error)return <span ref={panelRef} hidden/>;
   const source=data?.source;
+  const demaeManualOnly=source?.demaeManualOnly===true;
+  const demaeAutoOrder=data?.demaeAutoOrder===true;
+  const fullOrder=demaeAutoOrder&&data?.demaeOrderScope==='full_menu';
+  const coverage=fullOrder?data?.demaeOrderCoverage:null;
+  const orderJob=data?.orderJob;
+  const orderUnknown=orderJob?.last_error==='demae_order_result_unknown'||coverage?.kinds.some(scope=>scope.needsReadback>0)===true;
+  const orderScopeUnverified=data?.runs[0]?.summary.demaeMenuOrder==='scope_unverified';
+  const orderWorking=demaeOrderRunning(data);
+  const orderFailed=coverage?.kinds.some(scope=>scope.failed>0||scope.needsReadback>0)===true;
+  const orderWaiting=coverage?.kinds.some(scope=>scope.pending>0)===true;
+  const orderComplete=coverage?.kinds.length===Object.keys(orderScopeLabels).length
+    && coverage.kinds.some(scope=>scope.total>0) && coverage.kinds.every(scope=>scope.total===scope.verified);
+  const orderState=fullOrder
+    ? orderWorking?'processing':orderFailed?'failed':orderWaiting?'pending':orderComplete?'succeeded':'manual'
+    : demaeAutoOrder&&!orderScopeUnverified&&orderJob?.current?orderJob.status:'manual';
   const review=source?.removalReview;
-  const active=data?.jobs.some(job=>['pending','processing'].includes(job.status));
+  const active=data?.jobs.some(job=>['pending','processing'].includes(job.status))||orderWorking;
   const failed=data?.jobs.filter(job=>job.status==='failed')??[];
   const jobLabel=(job:Job)=>{
+    if (job.status==='succeeded'&&job.heldTargets?.length) return label('一部確認・保留あり','部分完成 · 有待核对项','部分完成 · 有待核對項');
     if(job.status==='processing'&&job.phase==='content')return job.progress?.telemetryVersion===2
       ?label('内容の差分を処理中','正在处理内容差异','正在處理內容差異')
       :label('内容を確認・処理中','正在核对并处理内容','正在核對並處理內容');
     return job.status==='processing'&&job.phase==='ordering'?label('並び順を同期中','正在同步顺序','正在同步順序'):t(job.status==='processing'&&job.phase?phaseNames[job.phase]??statusNames.processing:job.status==='pending'&&job.attempts>0?'自動再試行を待機中':statusNames[job.status]??job.status);
   };
+  const noChangeOrderLabel=label('Uber の変更なし・出前館の並び順を確認','Uber 无变更 · 核对出前館顺序','Uber 無變更 · 核對出前館順序');
   const problem=menuSyncIssue(failed[0]?.last_error||source?.last_error,language,{issues:failed[0]?.issues});
   const retryButton=(job:Job)=>canRetryMenuJob(job,data?.jobs.find(row=>row.platform===job.platform)?.id,source?.revision??0)?<button type="button" className="secondary-button compact-button" disabled={busy||active||!source?.enabled} onClick={()=>void submit('retry',job.id)}>{t('接続・保存結果を確認して再試行')}</button>:null;
-  return <section id="uber-menu-sync" className={`menu-publish-preview ${styles.panel}`} data-i18n-ignore aria-label={t('メニュー同期センター')}>
+  const demaeOrderingInformation=<>{demaeAutoOrder?<>
+              {fullOrder?<>
+                <p>{label('東京 VPS が Uber のメニューと並び順を照合します。','东京 VPS 按 Uber 菜单核对顺序。','東京 VPS 按 Uber 菜單核對順序。')}</p>
+                {coverage?<>
+                  <small>{t('取込版')} {coverage.revision} · {dateLabel(coverage.updatedAt)}</small>
+                  <ul className={styles.orderCoverage}>{coverage.kinds.map(scope=><li key={scope.kind}>
+                    <strong>{label(...orderScopeLabels[scope.kind])}</strong>
+                    <small>{label(`確認済み ${scope.verified} / ${scope.total}`,`已核对 ${scope.verified} / ${scope.total}`,`已核對 ${scope.verified} / ${scope.total}`)}
+                      {scope.partialVerified>0&&<> · {label(`一部確認 ${scope.partialVerified}`,`部分核对 ${scope.partialVerified}`,`部分核對 ${scope.partialVerified}`)}</>}
+                      {scope.pending>0&&<> · {label(`待機 ${scope.pending}`,`等待 ${scope.pending}`,`等候 ${scope.pending}`)}</>}
+                      {scope.processing>0&&<> · {label(`処理中 ${scope.processing}`,`处理中 ${scope.processing}`,`處理中 ${scope.processing}`)}</>}
+                      {scope.failed>0&&<> · {label(`失敗 ${scope.failed}`,`失败 ${scope.failed}`,`失敗 ${scope.failed}`)}</>}
+                      {scope.needsReadback>0&&<> · {label(`保存結果未確認 ${scope.needsReadback}`,`保存结果待核实 ${scope.needsReadback}`,`儲存結果待核實 ${scope.needsReadback}`)}</>}
+                      {scope.blocked>0&&<> · {label(`並び替え保留 ${scope.blocked}`,`暂缓排序 ${scope.blocked}`,`暫緩排序 ${scope.blocked}`)}</>}
+                      {scope.unqueued>0&&<> · {label(`未予約 ${scope.unqueued}`,`未入队 ${scope.unqueued}`,`未排程 ${scope.unqueued}`)}</>}
+                    </small>
+                    {Boolean(scope.blockedScopes?.length)&&<details><summary>{label('確認が必要な対象','查看待核对项目','查看待核對項目')}</summary>
+                      <small>{scope.blockedScopes?.map(row=>row.name).join('、')}</small>
+                    </details>}
+                  </li>)}</ul>
+                </>:!orderScopeUnverified&&<small>{label('次回の Uber 読み取り後に、今回の並び順を表示します。','下一次读取 Uber 后会显示排序进度。','下一次讀取 Uber 後會顯示排序進度。')}</small>}
+              </>:<p>{label('ベーシックトッピングの並び順を東京 VPS で確認・反映します。名称・価格・販売状態は手動で確認してください。','东京 VPS 自动核对基础配料顺序。名称、价格和销售状态仍由人工核对。','東京 VPS 自動核對基礎配料順序。名稱、價格與銷售狀態仍由人工核對。')}</p>}
+              {orderScopeUnverified&&<p>{label('今回の読み取りでは並び替え対象の対応を確認できませんでした。','本次读取未能核实排序对象的对应关系。','本次讀取未能核實排序對象的對應關係。')}</p>}
+              {orderJob&&<small>{(!orderJob.current||orderScopeUnverified)&&<>{label('前回の並び替え','上次排序','上次排序')} · </>}{orderUnknown?label('保存結果が未確認','保存结果待核实','儲存結果待核實'):t(statusNames[orderJob.status]??orderJob.status)} · {t('取込版')} {orderJob.revision} · {dateLabel(orderJob.updated_at)}</small>}
+              {orderUnknown&&<p>{label('出前館の管理画面で、この実行後の並び順を確認してください。','请到出前館后台核对这次执行后的顺序。','請到出前館後台核對這次執行後的順序。')}</p>}
+              {orderJob?.last_error==='demae_order_worker_unavailable'&&<p>{label('東京 VPS は 10 分以内に並び替えを受け取れませんでした。','东京 VPS 未在 10 分钟内领取排序任务。','東京 VPS 未在 10 分鐘內領取排序任務。')}</p>}
+            </>:<p>{label('出前館の価格反映は手動です。Uber の読み取り後、Android Bridge の「既存メニューの変更を確認」か出前館の管理画面で商品・選択肢の価格を Uber と照合してください。','出前館的价格需要手动更新。读取 Uber 后，请在 Android Bridge 点「既存メニューの変更を確認」，或打开出前館商户后台，逐项对照 Uber 核对商品和选项的价格。','出前館的價格需要手動更新。讀取 Uber 後，請在 Android Bridge 點「既存メニューの変更を確認」，或開啟出前館商戶後台，逐項對照 Uber 核對商品和選項的價格。')}</p>}</>;
+  return <section ref={panelRef} id="uber-menu-sync" className={`menu-publish-preview ${styles.panel}`} data-i18n-ignore aria-label={t('メニュー同期センター')}>
     <div className="menu-publish-preview-head">
       <div><strong>{t('メニュー同期センター')}</strong><span>{t('Uber → OS → Rocket Now・出前館')}</span></div>
-      <button type="button" className="secondary-button compact-button" disabled={busy} onClick={()=>void load().catch(failure=>setError(failure.message))}>{t('状態を更新')}</button>
+      <button type="button" className="secondary-button compact-button" disabled={busy} onClick={()=>void refresh()}>{t('状態を更新')}</button>
     </div>
+    {identity&&<p className={styles.meta} title={label('ブラウザIDはこのブラウザ内で保持します。ページIDは再読み込みで変わります。','浏览器编号保存在此浏览器中，页面编号每次刷新都会改变。','瀏覽器編號保存在此瀏覽器中，頁面編號每次重新整理都會改變。')}>{label('ブラウザ','浏览器','瀏覽器')}{!identity.persistent&&label('（一時）','（临时）','（暫時）')} {identity.browserLabel} · {label('ページ','页面','頁面')} {identity.pageLabel} · {identity.clientLabel}</p>}
     <p>{language==='ja'?'メニュー更新で既存商品の売切を解除することはありません。販売状態は Store で操作します。':language==='zh-Hant'?'更新菜單不會恢復現有缺貨商品的銷售。銷售狀態請在 Store 操作。':'更新菜单不会恢复现有缺货商品的销售。销售状态请在 Store 操作。'} <a href="/store/menu">{language==='ja'?'Store の販売状態へ':language==='zh-Hant'?'前往 Store 銷售狀態':'前往 Store 销售状态'}</a></p>
     {source&&<>
       {review&&<div className={styles.overview} data-tone="warning">
@@ -109,29 +246,54 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
       </div>
       <p className={styles.meta}>{t('次回確認')}：{source.enabled?dateLabel(data!.nextCheck):t('無効')} · {t('最終読み取り')}：{source.last_checked_at?dateLabel(source.last_checked_at):t('未実行')}</p>
       <ul className={styles.jobs} aria-live="polite">{['uber_eats','rocket_now','demae_can'].map(platform=>{
+        const success=data?.successes.find(row=>row.platform===platform);
+        if(platform==='demae_can'&&demaeManualOnly) {
+          const previousJob=data?.jobHistory.find(row=>row.platform===platform);
+          return <li key={platform} data-state={orderState}>
+            <div className={styles.platformHead}><strong>{platformNames[platform]}</strong><span className={styles.badge}>{demaeAutoOrder
+              ?label('並び順の自動同期','排序自动','排序自動'):label('手動確認','手动核对','手動核對')}</span></div>
+            {demaeOrderingInformation}
+            {data?.demaeVpsAvailable&&<BridgeExecutionSwitch storeId={source.store_id} platform={platform} onExecutionChanged={()=>void refresh()}/>}
+            <a href={platformUrls[platform]} target="_blank" rel="noreferrer">{t('管理画面を開く')} ↗</a>
+            {(previousJob||success)&&<details>
+              <summary>{label('過去の自動配信記録','历史自动同步记录','歷史自動同步紀錄')}</summary>
+              {previousJob&&<small>{jobLabel(previousJob)} · {previousJob.revision&&<>{t('取込版')} {previousJob.revision} · </>}{dateLabel(previousJob.updated_at)}</small>}
+              {previousJob?.last_error&&<code>{previousJob.last_error}</code>}
+              {success&&previousJob?.status!=='succeeded'&&<small>{t('最終成功')}：{success.revision&&<>{t('取込版')} {success.revision} · </>}{dateLabel(success.completed_at)}</small>}
+            </details>}
+          </li>;
+        }
         const job=data?.jobs.find(row=>row.platform===platform);
-        const issue=menuSyncIssue(job?.last_error,language,{issues:job?.issues}),success=data?.successes.find(row=>row.platform===platform);
-        const device=data?.devices.filter(row=>row.platform===platform||row.platform==='desktop').sort((a,b)=>Date.parse(b.last_seen_at??'')-Date.parse(a.last_seen_at??''))[0];
+        const issue=menuSyncIssue(job?.last_error,language,{issues:job?.issues});
+        const fullDemae=platform==='demae_can'&&data?.demaeVpsFull===true;
+        const device=data?.devices.filter(row=>fullDemae?row.platform==='desktop_vps':row.platform===platform||row.platform==='desktop').sort((a,b)=>Date.parse(b.last_seen_at??'')-Date.parse(a.last_seen_at??''))[0];
         const offline=!device?.last_seen_at||Date.now()-Date.parse(device.last_seen_at)>120000;
         return <li key={platform} data-state={job?.status}><div className={styles.platformHead}><strong>{platformNames[platform]}</strong><span className={styles.badge}>{job?jobLabel(job):t('未実行')}</span></div>
           {job&&<><small>{job.revision&&<>{t('取込版')} {job.revision} · </>}{dateLabel(job.updated_at)}</small>
             {job.status==='processing'&&<ol className={styles.steps}>{['接続確認','差分確認','書き込み','回読確認'].map((step,index)=><li key={step} data-current={index===(['locating','capturing'].includes(job.phase??'')?0:job.phase==='preflight'?1:job.phase==='verifying'?3:2)}>{t(step)}</li>)}</ol>}
             {job.status==='processing'&&<MenuJobProgress progress={job.progress} updatedAt={job.updated_at} language={language}/>}
+            {Boolean(job.heldTargets?.length)&&<details><summary>{label('確認が必要な商品','查看待核对项目','查看待核對項目')}</summary>
+              <ul>{job.heldTargets?.map(held=><li key={held.sourceKey+held.reason}>{held.name} · {held.reason.startsWith('public_delivery_')
+                ?label('公開配達価格を確認できません','公开配送价待核实','公開外送價待核實')
+                :label('商品や所属の対応を確認してください','请核对商户商品及所属','請核對商戶商品及所屬')}</li>)}</ul>
+            </details>}
             {job.status==='pending'&&job.attempts>0&&<small>{t('次の再試行')}：{dateLabel(job.available_at)} · {job.attempts} / 3</small>}
             {issue&&<><div className={styles.failure}><strong>{job.status==='pending'?label('現在の状況','当前情况','目前情況'):label('失敗理由','失败原因','失敗原因')}</strong><p>{t(issue.title)}</p><strong>{label('次の対応','下一步','下一步')}</strong><p>{t(issue.action)}</p></div><details><summary>{label('技術情報（調査用）','技术信息（排查用）','技術資訊（排查用）')}</summary><code>{job.last_error}</code></details></>}
-            {job.status==='failed'&&platform!=='uber_eats'&&<MenuSyncRecovery key={`${brandId}:${job.id}`} brandId={brandId} jobId={job.id} language={language}/>}
+            {job.status==='failed'&&platform!=='uber_eats'&&!fullDemae&&<MenuSyncRecovery key={`${brandId}:${job.id}`} brandId={brandId} jobId={job.id} language={language}/>}
             {job.status==='failed'&&platform!=='uber_eats'&&issue?.retry!==false&&<details><summary>{label('接続確認後の再試行','连接检查后重试','連線檢查後重試')}</summary>{retryButton(job)}</details>}
           </>}
           <small>{t('最終成功')}：{success?`${success.revision?`${t('取込版')} ${success.revision} · `:''}${dateLabel(success.completed_at)}`:t('未実行')}</small>
           {offline&&<small>{t('Bridge の接続を確認してください')} · {device?.last_seen_at?dateLabel(device.last_seen_at):t('接続記録なし')}</small>}
-          <PlatformConnectionRecovery key={`${source.store_id}:${platform}`} storeId={source.store_id} platform={platform}/>
+          {!fullDemae&&<PlatformConnectionRecovery key={`${source.store_id}:${platform}`} storeId={source.store_id} platform={platform}/>}
           <a href={platformUrls[platform]} target="_blank" rel="noreferrer">{t('管理画面を開く')} ↗</a>
-          {platform==='rocket_now'&&<BridgeExecutionSwitch storeId={source.store_id}/>}
-          {platform==='demae_can'&&<small>{t('普通のブラウザと Bridge のログインは別です。Bridge の専用画面を確認してください。')}</small>}
+          {(platform==='rocket_now'||platform==='uber_eats'||(platform==='demae_can'&&data?.demaeVpsAvailable))
+            &&<BridgeExecutionSwitch storeId={source.store_id} platform={platform} onExecutionChanged={()=>void refresh()}/>}
+          {fullDemae&&demaeAutoOrder&&<details open={orderWorking||orderFailed}><summary>{label('並び順の確認','排序核对','排序核對')}</summary>{demaeOrderingInformation}</details>}
+          {platform==='demae_can'&&!fullDemae&&<small>{t('普通のブラウザと Bridge のログインは別です。Bridge の専用画面を確認してください。')}</small>}
         </li>;
       })}</ul>
       <div className={styles.history}><strong>{t('同期履歴')}</strong>
-        {data?.runs.length?data.runs.slice(0,showAll?20:5).map(run=><details key={run.id} className={styles.run}><summary><span>{dateLabel(run.created_at)} · {t('取込版')} {run.revision} · {t(run.trigger==='manual'?'手動':run.trigger==='scheduled'?'自動':'過去の記録')}</span><small>{run.summary.noChanges?(run.summary.reconciliation?.queued?label('Uber は変更なし・各社の確認を予約','Uber 无变化·已安排平台核对','Uber 無變化·已安排平台核對'):t('確認済み・変更なし（配信なし）')):`${t('新規')} ${run.summary.added} · ${t('名称変更')} ${run.summary.renamed??'—'} · ${t('価格変更')} ${run.summary.repriced??'—'} · ${t('移動')} ${run.summary.moved??'—'} · ${t('削除')} ${run.summary.archived}`}</small></summary>
+        {data?.runs.length?data.runs.slice(0,showAll?20:5).map(run=><details key={run.id} className={styles.run}><summary><span>{dateLabel(run.created_at)} · {t('取込版')} {run.revision} · {t(run.trigger==='manual'?'手動':run.trigger==='scheduled'?'自動':'過去の記録')}</span><small>{run.summary.noChanges?(run.summary.reconciliation?.queued?label('Uber は変更なし・各社の確認を予約','Uber 无变化·已安排平台核对','Uber 無變化·已安排平台核對'):run.summary.demaeMenuOrder==='eligible'||run.summary.demaeOrderPlan?.length ? noChangeOrderLabel : t('確認済み・変更なし（配信なし）')):`${t('新規')} ${run.summary.added} · ${t('名称変更')} ${run.summary.renamed??'—'} · ${t('価格変更')} ${run.summary.repriced??'—'} · ${t('移動')} ${run.summary.moved??'—'} · ${t('削除')} ${run.summary.archived}`}</small></summary>
           {(!run.summary.noChanges||Boolean(run.summary.reconciliation?.queued))&&<div className={styles.runJobs}>{data.jobHistory.filter(job=>job.revision===String(run.revision)).map(job=>{
             const issue=menuSyncIssue(job.last_error,language,{issues:job.issues});
             return <div key={job.id}><span>{platformNames[job.platform]}：{jobLabel(job)}</span>{issue&&<p>{t(issue.title)} · {t(issue.action)}</p>}{job.retries?.map((retry,index)=><small key={`${retry.at}-${index}`}>{dateLabel(retry.at)} · {t('手動再試行')} · {t(menuSyncIssue(retry.error,language)?.title??'同期を完了できませんでした')}</small>)}{job.status==='failed'&&data.jobs.some(row=>row.id===job.id)&&issue?.retry!==false&&retryButton(job)}</div>;
@@ -144,7 +306,7 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
         {(data?.runs.length??0)>5&&<button type="button" className="secondary-button compact-button" onClick={()=>setShowAll(!showAll)}>{t(showAll?'最近5件に戻す':'過去の履歴を表示')}</button>}
       </div>
       <details><summary>{t('同期設定')}</summary><div className={styles.settings}>
-        <p>{t(source.enabled?'Uber 原本の読み取り：有効':'Uber 原本の読み取り：未有効化')} / {t(source.auto_publish?'他社への自動配信：有効':'他社への自動配信：未有効化')}</p>
+        <p>{t(source.enabled?'Uber 原本の読み取り：有効':'Uber 原本の読み取り：未有効化')} / {demaeManualOnly&&source.auto_publish?label('自動配信：Rocket Now','自动同步：Rocket Now','自動同步：Rocket Now'):t(source.auto_publish?'他社への自動配信：有効':'他社への自動配信：未有効化')}</p>
         <p>{label('価格は Uber と統一します。OS・Web予約・POS・Rocket Now・出前館も同じ価格です。価格変更は Uber で行ってください。','价格统一跟随 Uber，OS、网站预约、POS、火箭和出前馆使用相同价格。请在 Uber 修改价格。','價格統一跟隨 Uber，OS、網站預約、POS、火箭和出前館使用相同價格。請在 Uber 修改價格。')}</p><p>{t('新規商品は非公開')}</p>
         <p>{t('画像は読み取りのみです。画像の登録・変更・削除は各配達サービスの管理画面で行ってください。')}</p>
       </div></details>

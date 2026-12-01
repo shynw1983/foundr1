@@ -36,8 +36,11 @@ export function PosPrintContentPreview({ content }: { content: PosSavedPrintCont
   const order = content.order;
   if (!order) return <p>{t('保存された注文内容がありません。')}</p>;
   const items = (showOptions: boolean, showAmounts: boolean) => <>{(order.items || []).map((item, index) => <div className={styles.item} key={index}>
-    <div className={styles.pair}><span>{item.name} x{item.quantity}</span>{showAmounts ? <span>{yen(item.amount)}</span> : null}</div>
-    {showOptions ? item.options?.map((option, n) => <div className={styles.option} key={n}>{option}</div>) : null}
+    <div className={styles.pair}><span>{item.quantityAtStart ? <>{item.quantity > 1 && !showAmounts ? <strong className={styles.optionQuantity}>{item.quantity}x</strong> : `${item.quantity}x`}{' '}{item.name}</> : <>{item.name} x{item.quantity}</>}</span>{showAmounts ? <span>{yen(item.amount)}</span> : null}</div>
+    {showOptions ? (item.optionRows?.map((option, n) => <div className={`${styles.option} ${option.quantity ? styles.optionQuantityRow : ""} ${option.emphasis === "soup" ? styles.optionSoup : ""}`} key={n}>
+      <span>{option.quantityLabelPrefix}{option.quantityPrefix ? <><strong className={styles.optionQuantity}>{option.quantityPrefix}x</strong>{' '}</> : null}{option.emphasis === "soup" ? "■ " : ""}{option.emphasis === "bold" ? <strong>{option.text}</strong> : option.text}</span>
+      {option.quantity ? <strong className={styles.optionQuantity}>×{option.quantity}</strong> : null}
+    </div>) ?? item.options?.map((option, n) => <div className={styles.option} key={n}>{option}</div>)) : null}
   </div>)}</>;
   const blocks: Array<{ key: string; node: ReactNode; style?: CSSProperties }> = [];
   if (content.jobType === 'kitchen') {

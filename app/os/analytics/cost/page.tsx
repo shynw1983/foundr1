@@ -228,23 +228,25 @@ export default function CostAnalyticsPage() {
               }}
             />
           </label>
-          <label>
-            <span>店舗</span>
-            <select
-              value={selectedStoreId}
-              onChange={(event) => {
-                const nextStoreId = event.target.value;
-                setSelectedStoreId(nextStoreId);
-                storeAnalyticsSelection(month, nextStoreId);
-                void loadPurchaseAnalytics(month, nextStoreId);
-              }}
-            >
-              <option value="all">全店舗</option>
-              {(data?.stores ?? []).map((store) => (
-                <option value={store.id} key={store.id}>{store.name}</option>
-              ))}
-            </select>
-          </label>
+          {(data?.stores.length ?? 0) > 1 ? (
+            <label>
+              <span>店舗</span>
+              <select
+                value={selectedStoreId}
+                onChange={(event) => {
+                  const nextStoreId = event.target.value;
+                  setSelectedStoreId(nextStoreId);
+                  storeAnalyticsSelection(month, nextStoreId);
+                  void loadPurchaseAnalytics(month, nextStoreId);
+                }}
+              >
+                <option value="all">全店舗</option>
+                {(data?.stores ?? []).map((store) => (
+                  <option value={store.id} key={store.id}>{store.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label>
             <span>カテゴリ</span>
             <select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}>

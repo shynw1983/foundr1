@@ -3,6 +3,11 @@
 const storeSelectionStorageKey = "foundr1:store:selectedStoreId";
 export const storeSelectionEventName = "foundr1-store-selection-change";
 
+export function getExplicitStoreSelection() {
+  if (typeof window === "undefined") return null;
+  return new URLSearchParams(window.location.search).get("storeId")?.trim() ?? null;
+}
+
 export function getStoredStoreSelection() {
   if (typeof window === "undefined") return "";
   return window.localStorage.getItem(storeSelectionStorageKey) || "";

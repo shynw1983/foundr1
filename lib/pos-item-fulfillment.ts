@@ -1,8 +1,10 @@
 import { isPosBowl } from './pos-serving-policy';
 
 export type PosItemFulfillmentMode = 'prepare' | 'immediate';
+export type PosItemTicketMode = 'kitchen_only';
 export type PosFulfillmentItem = {
   fulfillmentMode?: string; productionType?: string; itemKind?: string; brandName?: string; posPricingMode?: string;
+  posTicketMode?: PosItemTicketMode;
 };
 export type PosItemFulfillmentSnapshot = {
   version: 1;
@@ -15,6 +17,9 @@ export function getPosItemFulfillmentMode(item: PosFulfillmentItem): PosItemFulf
   return !isPosBowl(item) && item.fulfillmentMode === 'immediate' ? 'immediate' : 'prepare';
 }
 export function isPosImmediateItem(item: PosFulfillmentItem): boolean { return getPosItemFulfillmentMode(item) === 'immediate'; }
+export function isPosKitchenOnlyItem(item: PosFulfillmentItem): boolean {
+  return item.posTicketMode === 'kitchen_only' && !isPosBowl(item) && !isPosImmediateItem(item);
+}
 
 export function createPosItemFulfillmentSnapshot(items: Array<PosFulfillmentItem & { orderItemId: string }>, handedOffAt: string): PosItemFulfillmentSnapshot {
   if (!Number.isFinite(Date.parse(handedOffAt))) throw new Error('Invalid handoff time');

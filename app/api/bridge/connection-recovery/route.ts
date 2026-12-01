@@ -2,6 +2,7 @@ import {requireMasterOsSession} from '../../../../lib/api-auth';
 import {getScopedStoreFilter,getStoreOrderAccess} from '../../../../lib/store-order-access';
 import {withInventoryOperationLock} from '../../../../lib/inventory-operation-lock';
 import {sql} from '../../../../lib/db';
+import {demaeManualOnlyError, isDemaeManualOnly} from '../../../../lib/bridge-manual-platform';
 import {publishBridgeCommandAvailable} from '../../../../lib/local-bridge-realtime';
 
 export const runtime='nodejs';
@@ -39,6 +40,9 @@ export async function POST(request:Request) {
   const storeId=clean(body.storeId),platform=clean(body.platform,30),requestId=clean(body.requestId),session=await permitted(storeId);
   if(!session)return Response.json({error:'forbidden'},{status:403});
   if(!platforms.includes(platform)||!validRequestId(requestId))return Response.json({error:'invalid_platform'},{status:400});
+  if (platform === 'demae_can' && await isDemaeManualOnly(storeId)) {
+    return Response.json({error:demaeManualOnlyError}, {status:409});
+  }
   try {
     const command=await withInventoryOperationLock(storeId,async()=>{
       const devices=await sql`select id::text,last_seen_at,health_status from local_bridge_devices

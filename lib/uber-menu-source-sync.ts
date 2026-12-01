@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto';
 import {UBER_PLACEMENT_RULE_VERSION} from './uber-option-placement.ts';
 import { uberMenuChanges } from './uber-menu-diff.ts';
 import { sql } from './db.ts';
+import { isDemaeManualOnlyConfig } from './bridge-manual-platform.ts';
+import { buildDemaeMenuOrderBatch, buildDemaeMenuOrderPayload, demaeMenuOrderCommand, demaeMenuOrderScope,
+  enqueueDemaeMenuOrder, enqueueDemaeMenuOrderBatch } from './demae-menu-order-command.ts';
+import { buildRocketMenuOrderPayload } from './rocket-menu-order-plan.ts';
+import { enqueueRocketMenuOrder, readRocketOrderMappings, rocketMenuOrderCommand, rocketScheduledOrderPolicy, sweepRocketMenuOrders } from './rocket-menu-order-command.ts';
 import { resolveUberOptionMove, missingUberSourceObjects, pendingUberRemovals } from './uber-menu-identity.ts';
 import { buildUberPublication, type UberPublicationMapping, type UberPublicationNode, type UberMenuNameAdaptation } from './uber-menu-publication.ts';
 import { splitUberName, uberContextPrice, resolveUberBasePrice, uberSourceContentHash, validateUberSourceCatalog, confirmedUberRemovals, uberStructuralRemovals, matchesUberRemovalReview, canApplyUberRemovalReview, UBER_PRICE_RULE_VERSION, type UberSourceCatalog, type UberRemovalReview } from './uber-menu-authority.ts';
@@ -179,18 +184,59 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
     ]);
     return held;
   }
+  const orderSource={sourceId:String(source.id),storeId:String(source.store_id),uberStoreId:String(source.uber_store_uuid)};
+  const prepareDemaeOrder = !input.verifyRollback && !input.bootstrap && demaeMenuOrderScope(source.publish_config,orderSource);
+  const demaeOrderMappings = prepareDemaeOrder ? await sql`
+    select m.target_type as kind,m.target_id::text as "targetId",m.external_id as "externalId",m.external_parent_id as "externalParentId"
+    from menu_platform_object_mappings m join menu_external_platforms p on p.id=m.external_platform_id
+    where m.brand_id=${source.brand_id} and p.is_active and p.store_id is null and p.platform_key='demae_can'
+      and (m.store_id is null or m.store_id=${source.store_id})
+  ` : [];
+  const prepareOrderCommand = (revision:number) => {
+    if (!prepareDemaeOrder) return null;
+    const planInput={config:source.publish_config,...orderSource,brandId:String(source.brand_id),
+      revision,missingKeys:pendingKeys,nodes,mappings:demaeOrderMappings as UberPublicationMapping[]};
+    if(prepareDemaeOrder.scope==='full_menu') {
+      const {payloads,summary:orderPlan}=buildDemaeMenuOrderBatch({...planInput,catalog,captureCommandId:input.commandId});
+      Object.assign(summary,{demaeMenuOrder:payloads.length?'eligible':'scope_unverified',demaeOrderPlan:orderPlan});
+      return payloads.length?enqueueDemaeMenuOrderBatch(payloads):null;
+    }
+    const payload=buildDemaeMenuOrderPayload(planInput);
+    Object.assign(summary,{demaeMenuOrder:payload?'eligible':'scope_unverified'});
+    return payload ? enqueueDemaeMenuOrder(payload,input.commandId) : null;
+  };
   if(!input.verifyRollback&&!input.bootstrap&&!pricePolicyChanged&&!priceDrift&&!placementPolicyChanged&&!summary.contentChanged&&!summary.added&&!summary.moved&&!missingObjects.length) {
     summary.noChanges=true;
-    await sql.transaction([
+    const orderCommand=prepareOrderCommand(revisionBefore);
+    const rocketPolicy=rocketScheduledOrderPolicy(source.publish_config,{...orderSource,autoPublish:source.auto_publish===true});
+    const rocketOrderCapture=rocketPolicy ? await sql`select 1 from local_bridge_commands
+      where id::text=${input.commandId} and store_id::text=${input.storeId} and platform='uber_eats'
+        and command_type='capture_menu_snapshot' and status='processing' and payload->>'sourceId'=${input.sourceId}
+        and payload->>'trigger'='scheduled' and payload->'authoritativeSource'='true'::jsonb` : [];
+    const [rocketMappings]=rocketOrderCapture.length
+      ? await readRocketOrderMappings(String(source.brand_id),String(source.store_id)) : [];
+    const rocketOrderPlan=rocketPolicy && rocketMappings ? buildRocketMenuOrderPayload({
+      ...orderSource,...rocketPolicy,revision:revisionBefore,captureCommandId:input.commandId,
+      nodes,catalog,mappings:rocketMappings.bindings as UberPublicationMapping[],
+    }) : null;
+    if (rocketOrderPlan) Object.assign(summary,{rocketOrderPlan:rocketOrderPlan.summary,
+      rocketOrderMappingFingerprint:rocketMappings.fingerprint});
+    const rocketOrderCommand=rocketOrderPlan?.payload && rocketPolicy
+      ? enqueueRocketMenuOrder(rocketOrderPlan.payload,rocketPolicy,String(rocketMappings.fingerprint)) : null;
+    const orderRows=await sql.transaction([
       sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
       checkReview(),
       sql`update menu_uber_sources set publish_config=publish_config-'removalReview',last_catalog=${JSON.stringify(catalog)}::jsonb,missing_keys=${pendingKeys},last_checked_at=now(),last_error='',updated_at=now() where id=${source.id}`,
-      sql`insert into menu_uber_sync_runs(source_id,command_id,revision,content_hash,summary) values(${source.id},${input.commandId},${source.revision},${hash},${JSON.stringify(summary)}::jsonb)`
+      sql`insert into menu_uber_sync_runs(source_id,command_id,revision,content_hash,summary) values(${source.id},${input.commandId},${source.revision},${hash},${JSON.stringify(summary)}::jsonb)`,
+      ...(orderCommand?[orderCommand]:[]),
+      ...(rocketOrderCommand?[rocketOrderCommand]:[]),
     ]);
+    if (orderRows.slice(4).some(rows=>rows.some(row=>row.status==='pending'))) await publishBridgeCommandAvailable(String(source.store_id)).catch(()=>undefined);
     const retired:UberPublicationNode[]=sourceObjects.filter(row=>row.archived&&!nodes.some(node=>node.sourceKey===row.sourceKey))
       .map(row=>({...row,name:'',displayNames:{},price:null,uberPrice:null,description:'',imageUrl:'',sortOrder:0,parentId:null,payload:{},archived:true}));
     return reconcileUnchangedSource(input,Number(source.revision),summary,[...nodes,...retired],catalog);
   }
+  const publicationIndexes: number[] = [];
   const statements = input.bootstrap?[sql`with locked as materialized(select id from menu_uber_sources where id=${source.id} and revision=0 and enabled=false and auto_publish=false for update) select 1/count(*)::int from locked`]:input.verifyRollback ? [sql`update menu_uber_sources set enabled=true where id=${source.id}`,sql`select lock_menu_uber_revision(${source.id},${source.revision})`] : [sql`select lock_menu_uber_revision(${source.id},${source.revision})`];
   statements.push(checkReview());
   if(targets.length && approved) Object.assign(summary,{removalApproval:{...review,targets}});
@@ -239,6 +285,8 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
   }
   const revision = Number(source.revision)+1;
   if(source.auto_publish && !input.verifyRollback) {
+    const manualDemae = isDemaeManualOnlyConfig(source.publish_config);
+    if (manualDemae) Object.assign(summary,{manualPlatforms:['demae_can']});
     const deliveryMappings=await sql`select p.platform_key as platform,m.target_type as kind,m.target_id::text as "targetId",m.external_id as "externalId",m.external_parent_id as "externalParentId" from menu_platform_object_mappings m join menu_external_platforms p on p.id=m.external_platform_id where p.brand_id=${source.brand_id} and p.store_id is null and (m.store_id is null or m.store_id=${source.store_id}) and p.platform_key in ('rocket_now','demae_can')`;
     const config=source.publish_config as Record<string,{merchantId?:string;menuPatternCode?:string;draftPatternCode?:string;draftCarrierItemCode?:string;selectionPolicy?:'strict'|'preserve_native';quarantinedSourceKeys?:string[];excludedSourceKeys?:string[];optionMigrationPolicy?:'preserve_stock';nameAdaptations?:Record<string,UberMenuNameAdaptation>;creationHoldReleases?:unknown}>;
     const [creationAttempts,migrations]=await Promise.all([
@@ -247,6 +295,7 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
     ]);
     const retired: UberPublicationNode[]=[...archived,...sourceObjects.filter(row=>row.archived && !nodes.some(node=>node.sourceKey===row.sourceKey || (node.kind===row.kind && node.targetId===row.targetId)))].map(row=>({...row,name:'',displayNames:{},price:null,uberPrice:null,description:'',imageUrl:'',sortOrder:0,parentId:null,payload:{},archived:true}));
     for(const platform of ['rocket_now','demae_can'] as const) {
+      if (platform === 'demae_can' && manualDemae) continue;
       if(!config?.[platform]?.merchantId || (platform==='demae_can' && !config[platform]?.menuPatternCode)) throw new Error(`uber_publish_store_not_configured:${platform}`);
       const platformMappings=deliveryMappings.filter(row=>row.platform===platform) as UberPublicationMapping[];
       const creationHoldReleases=await loadVerifiedCreationHoldReleases({sourceId:String(source.id),storeId:String(source.store_id),platform,merchantId:config[platform].merchantId!,
@@ -260,6 +309,7 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
         }));
       Object.assign(payload,{
         pendingRemovals,
+        ...(manualDemae ? {manualPlatforms:['demae_can']} : {}),
         ...(platform==='rocket_now'&&config[platform].optionMigrationPolicy?{optionMigrationPolicy:config[platform].optionMigrationPolicy}:{}),
         authorityState:Object.fromEntries(creationAttempts.filter(row=>row.platform===platform).map(row=>[row.sourceKey,row])),
         migrationState:Object.fromEntries(migrations.filter(row=>row.platform===platform).map(row=>[row.migration_key,row.state]))
@@ -268,10 +318,13 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
       // Keep the task/identities visible in history with an actionable reason.
       const pendingError=pendingRemovals.length
         ?`uber_source_pending_removal:${JSON.stringify(pendingRemovals.map(row=>({sourceKey:row.sourceKey,name:row.name})))}`:'';
-      statements.push(sql`insert into local_bridge_commands(store_id,platform,command_type,idempotency_key,payload,status,last_error) values(${source.store_id},${platform},'publish_menu_changes',${`uber-publish:${source.id}:${revision}:${platform}`},${JSON.stringify(payload)}::jsonb,${pendingError?'failed':'pending'},${pendingError}) on conflict(idempotency_key) do nothing`);
+      publicationIndexes.push(statements.length);
+      statements.push(sql`insert into local_bridge_commands(store_id,platform,command_type,idempotency_key,payload,status,last_error) values(${source.store_id},${platform},'publish_menu_changes',${`uber-publish:${source.id}:${revision}:${platform}`},${JSON.stringify(payload)}::jsonb,${pendingError?'failed':'pending'},${pendingError}) on conflict(idempotency_key) do nothing returning status`);
     }
   }
   statements.push(sql`update menu_uber_sources set publish_config=publish_config-'removalReview',revision=${revision},last_catalog=${JSON.stringify(catalog)}::jsonb,last_content_hash=${hash},missing_keys=${pendingKeys},last_checked_at=now(),last_error='',updated_at=now() where id=${source.id}`);
+  const orderCommand=prepareOrderCommand(revision);
+  if (orderCommand) { publicationIndexes.push(statements.length); statements.push(orderCommand); }
   statements.push(sql`insert into menu_uber_sync_runs(source_id,command_id,revision,content_hash,summary) values(${source.id},${input.commandId},${revision},${hash},${JSON.stringify(summary)}::jsonb)`);
   if(input.verifyRollback) {
     // Execute every real constraint/write, then deliberately fail the final
@@ -283,7 +336,11 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
     }
     throw new Error('Validation transaction unexpectedly committed');
   }
-  await sql.transaction(statements);
+  // Another executor may claim on wake, so the full import must commit first.
+  const results=await sql.transaction(statements);
+  if(publicationIndexes.some(index=>results[index].some(row=>row.status==='pending'))) {
+    await publishBridgeCommandAvailable(String(source.store_id)).catch(()=>undefined);
+  }
   return summary;
 }
 
@@ -304,6 +361,7 @@ async function reconcileUnchangedSource(input:{sourceId:string;commandId:string;
 }
 
 export async function scheduleUberSourceScans(storeId?: string) {
+  if (!storeId) await sweepRocketMenuOrders();
   const rows = await sql`select s.* from menu_uber_sources s where enabled=true and (${storeId??null}::text is null or store_id::text=${storeId??''}) and (${Boolean(storeId)} or last_checked_at is null or last_checked_at<now()-interval '10 minutes')`;
   let queued=0;
   for(const source of rows) {
@@ -312,9 +370,10 @@ export async function scheduleUberSourceScans(storeId?: string) {
     // can race a simultaneous manual retry and leave two active source batches.
     const result=await sql.transaction([
       sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
-      sql`insert into local_bridge_commands(store_id,platform,command_type,idempotency_key,payload) select ${source.store_id},'uber_eats','capture_menu_snapshot',${key},${JSON.stringify({brandId:source.brand_id,sourceId:source.id,trigger:storeId?'manual':'scheduled',authoritativeSource:true,expectedUberStoreUuid:source.uber_store_uuid,ruleVersion:'uber-authority-v1',targets:[]})}::jsonb where not exists(select 1 from local_bridge_commands where store_id=${source.store_id} and payload->>'sourceId'=${source.id}::text and status in ('pending','processing')) on conflict(idempotency_key) do nothing returning id`
+      sql`insert into local_bridge_commands(store_id,platform,command_type,idempotency_key,payload) select ${source.store_id},'uber_eats','capture_menu_snapshot',${key},${JSON.stringify({brandId:source.brand_id,sourceId:source.id,trigger:storeId?'manual':'scheduled',authoritativeSource:true,expectedUberStoreUuid:source.uber_store_uuid,ruleVersion:'uber-authority-v1',targets:[]})}::jsonb where not exists(select 1 from local_bridge_commands where store_id=${source.store_id} and payload->>'sourceId'=${source.id}::text and status in ('pending','processing') and (command_type<>all(${[demaeMenuOrderCommand,rocketMenuOrderCommand]}::text[]) or status='processing')) on conflict(idempotency_key) do nothing returning id`
     ]);
     queued+=result[1].length;
+    if (result[1].length) await publishBridgeCommandAvailable(String(source.store_id)).catch(()=>undefined);
   }
   return {queued};
 }

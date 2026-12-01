@@ -194,6 +194,7 @@ test("OS routing uses live grants, does not let /os authorize its descendants, a
     "next/server": { NextResponse: { next: () => ({ kind: "next" }), redirect: (url: URL) => ({ kind: "redirect", path: url.pathname }) } },
     "./lib/store-terminal-login-policy": load("./store-terminal-login-policy.ts", {}),
     "./lib/store-inventory-policy": workbench,
+    "./lib/store-supply-order-policy": load("./store-supply-order-policy.ts"),
     "./lib/role-permissions": { ...permissions, getPermissionsForRole: async () => granted }
   }).default as (request: unknown) => Promise<{ kind: string; path?: string }>;
   const payload = Buffer.from(JSON.stringify({ role: "store_owner", sessionId: id(10), expiresAt: Date.now() + 60000, permittedNavPaths: ["/os", "/os/settings"] })).toString("base64url");
@@ -205,7 +206,7 @@ test("OS routing uses live grants, does not let /os authorize its descendants, a
   }
   assert.equal((await visit("/os")).kind, "next");
   assert.equal((await visit("/os/orders")).kind, "next");
-  for (const path of ["/os/settings", "/os/stores", "/os/menus", "/os/orders-extra"]) assert.equal((await visit(path)).kind, "redirect", path);
+  for (const path of ["/os/settings", "/os/stores", "/os/menus", "/os/orders-extra", "/os/supply-orders"]) assert.equal((await visit(path)).kind, "redirect", path);
   granted = new Set(["module.storeSettings"]);
   assert.equal((await visit("/os/stores")).kind, "next", "new live grant works without a login refresh");
   assert.equal((await visit("/os/orders")).kind, "redirect", "revocation applies to the existing token");
@@ -214,8 +215,10 @@ test("OS routing uses live grants, does not let /os authorize its descendants, a
 test("scoped roles cannot enable headquarters master permissions even when saved, and migration changes only scoped staff management", async () => {
   const f = await fixture();
   try {
-    await f.db.exec("insert into role_permissions values ('store_owner','module.masterData',true,now()),('store_owner','staff.manage',false,now()),('store_owner','pos.refund',false,now())");
-    assert.equal((await f.permissions.getPermissionsForRole("store_owner", { fresh: true })).has("module.masterData"), false);
+    await f.db.exec("insert into role_permissions values ('store_owner','module.masterData',true,now()),('store_owner','module.hq_supply_orders',true,now()),('store_owner','staff.manage',false,now()),('store_owner','pos.refund',false,now())");
+    const scopedPermissions = await f.permissions.getPermissionsForRole("store_owner", { fresh: true });
+    assert.equal(scopedPermissions.has("module.masterData"), false);
+    assert.equal(scopedPermissions.has("module.hq_supply_orders"), false);
     for (const role of ["store_owner", "store_manager", "staff", "store_terminal"]) assert.equal(f.permissions.normalizePermissionKeys(role, ["stores.manageMasterData"]).includes("stores.manageMasterData"), false);
     await f.db.exec(readFileSync(new URL("../db/migrations/20261028_scoped_store_permissions.sql", import.meta.url), "utf8"));
     const rows = await f.db.query("select permission_key,is_enabled from role_permissions where role='store_owner' order by permission_key");

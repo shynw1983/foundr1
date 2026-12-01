@@ -204,3 +204,40 @@ test('jumbo pickup size survives normalization and snapshots without enlarging t
   const markup=renderPreview(doc);assert.match(markup,/font-size:56px/);assert.match(markup,/>001<\/span>/);assert.doesNotMatch(markup,/No\. 001/);
   assert.equal(doc.order.pickupCode,'001');
 });
+
+test('kitchen soup and quantity emphasis is per bowl and shared by relay, saved preview and older printers', () => {
+  const config = normalizePosPrinterSettings({ ...settings, bowlTickets: { kitchen: { template: {
+    standardSoup: { groupId: 'soup', optionId: 'standard' },
+    quantityHighlightGroupIds: ['noodle', 'topping', 'hidden'],
+    optionGroupVisibility: { hidden: false }
+  } } } });
+  const option = (id, groupId, name, groupName) => ({ id, groupId, name, groupName });
+  const tomato = option('tomato', 'soup', '濃厚トマトスープ', 'スープ');
+  const standard = option('standard', 'soup', '旨味麻辣湯スープ', 'スープ');
+  const noodle = option('noodle-1', 'noodle', '板春雨50g', '麺');
+  const topping = option('topping-1', 'topping', '牛筋約50g', '追加');
+  const onePortion = option('topping-2', 'topping', '豚軟骨', '追加');
+  const unconfigured = option('cola', 'drinks', 'コーラ', 'ドリンク');
+  const hidden = option('hidden-1', 'hidden', '非表示', '非表示');
+  const testItems = [
+    { ...bowl, selectedOptions: [tomato, noodle, noodle, topping, topping, topping, onePortion, unconfigured, unconfigured, hidden, hidden] },
+    { ...bowl, selectedOptions: [standard, noodle] }
+  ];
+  const testTickets = [...tickets, { itemIndex: 1, pickupCode: '002' }];
+  const direct = buildPosPrintDocumentSnapshots(config, '桜並木店', sale, testItems, testTickets, 'auto');
+  const relayDocs = buildRelayDocuments(config, '桜並木店', sale, testItems, testTickets);
+  const kitchen = direct[0].payload;
+  const first = kitchen.order.items[0];
+  assert.deepEqual(first.optionRows, [
+    { text: '250g' }, { text: 'スープ変更：濃厚トマトスープ', emphasis: 'soup' },
+    { text: '麺: 板春雨50g', quantity: 2 }, { text: '追加: 牛筋約50g', quantity: 3 },
+    { text: '追加: 豚軟骨' }, { text: 'ドリンク: コーラ x2' }
+  ]);
+  assert.deepEqual(first.options.slice(1, 4), ['■ スープ変更：濃厚トマトスープ', '麺: 板春雨50g ×2', '追加: 牛筋約50g ×3']);
+  assert.deepEqual(relayDocs[0].payload.order.items, kitchen.order.items);
+  for (const doc of direct.slice(1)) assert.ok(doc.payload.order.items.every(item => item.optionRows === undefined));
+  assert.match(direct.find(doc => doc.kind === 'kitchen' && doc.pickupCode === '002').payload.order.items[0].options[1], /旨味麻辣湯スープ/);
+  assert.match(renderPreview(kitchen), /■ スープ変更：濃厚トマトスープ/);
+  assert.match(renderPreview(kitchen), /<strong[^>]*>×3<\/strong>/);
+  assert.doesNotMatch(renderPreview(kitchen), /非表示|×1/);
+});

@@ -24,6 +24,15 @@
 .detailBody { display: grid; gap: 12px; padding-top: 14px; min-width: 0; }
 .field { display: grid; gap: 6px; font-size: 13px; font-weight: 500; min-width: 0; }
 .field input,.field select { width: 100%; min-width: 0; max-width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); font: inherit; box-sizing: border-box; }
+.diagnosticFilters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); align-items: end; gap: 10px; }
+.diagnosticResults { display: grid; gap: 0; list-style: none; margin: 0; padding: 0 4px; max-block-size: min(50dvh, 420px); overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; border-block: 1px solid var(--line); }
+.diagnosticEvent { display: grid; grid-template-columns: 110px minmax(0, 1fr); align-items: baseline; gap: 10px; padding-block: 8px; }
+.diagnosticEvent + .diagnosticEvent { border-top: 1px solid var(--line); }
+.diagnosticEvent time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.diagnosticEvent strong { font-size: 13px; font-weight: 600; }
+.diagnosticEvent small { display: block; color: var(--muted); line-height: 1.5; }
+.diagnosticSource { color: var(--muted); font-size: 12px; margin-inline-end: 8px; }
+@media(max-width:420px) { .diagnosticEvent { grid-template-columns: minmax(0, 1fr); gap: 3px; } }
 .code { display: grid; gap: 8px; padding: 12px; background: var(--surface-alt,#f5f6f5); border-radius: 8px; }
 .code code { display: block; white-space: nowrap; user-select: all; font-size: 24px; letter-spacing: .24em; font-variant-numeric: tabular-nums; line-height: 1.5; }
 .message,.error { margin-top: 12px; font-size: 13px; line-height: 1.65; }

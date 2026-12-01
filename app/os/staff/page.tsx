@@ -9,6 +9,9 @@ import { MobileNavMenu } from "../components/MobileNavMenu";
 import { OsNavList } from "../components/OsNavList";
 import { ActionNotice, useActionNotice } from "../components/ActionNotice";
 import { ModalHistoryScope } from "../components/useModalHistory";
+import { effectivePayrollRecord, payrollEffectiveDate, payrollPeriodHeads } from "../../../lib/staff-payroll-history";
+import { useOsTranslation } from "../components/OsTranslationProvider";
+import { getSocialInsuranceGradeOptions, getStaffSocialInsuranceGradeMonth, type SocialInsuranceGrade } from "../../../lib/social-insurance-grades";
 import { storeTerminalNameOptions, storeTerminalWorkstations } from "../../../lib/store-terminal-names";
 
 type StoreOption = {
@@ -17,7 +20,14 @@ type StoreOption = {
   companyName?: string | null;
   payrollCycleType?: string | null;
   payrollClosingDay?: number | null;
+  socialInsuranceGrades?: SocialInsuranceGrade[];
   prescribedMonthlyWorkMinutes?: number | string | null;
+};
+
+type InsuranceGradeDraft = {
+  amount: string;
+  wageMonth: string;
+  deductionMonth: string;
 };
 
 type WorkStoreOption = StoreOption & {
@@ -51,7 +61,15 @@ type WorkStoreOption = StoreOption & {
   payrollHistory?: PayrollHistoryEntry[];
 };
 
+type PayrollEditSource = {
+  mode: "current" | "history" | "new";
+  wageHistoryId?: string;
+  commuteHistoryId?: string;
+};
+
 type PayrollHistoryEntry = {
+  wageSupersededBy?: string | null;
+  commuteSupersededBy?: string | null;
   id?: string | null;
   validFrom?: string | null;
   payrollEnabled?: boolean | null;
@@ -81,6 +99,7 @@ type PayrollHistoryEntry = {
 };
 
 type StaffMember = {
+  updatedAt?: string;
   id: string;
   name: string;
   loginId: string;
@@ -317,6 +336,10 @@ function formatPayrollAmount(value?: number | string | null) {
   return `${numberValue.toLocaleString("ja-JP")}円`;
 }
 
+function insuranceAmountValue(amount?: number | string | null) {
+  return amount == null || amount === "" ? "" : String(Number(amount));
+}
+
 function formatMonthlyWorkHours(value?: number | string | null) {
   if (value === null || value === undefined || value === "") return "";
   const minutes = Number(value);
@@ -374,25 +397,43 @@ function formatPayrollUpdatedAt(value?: string | null) {
   }).format(date);
 }
 
-function getPayrollHistoryChanges(record: PayrollHistoryEntry, previous?: PayrollHistoryEntry) {
-  if (!previous) return ["初回設定"];
+function getPayrollHistoryChanges(history: PayrollHistoryEntry[], index: number) {
+  const record = history[index];
+  if (index === history.length - 1) return ["初回設定"];
+  const earlier = history.slice(index + 1);
+  const movedWage = record.id ? earlier.find(row => row.wageSupersededBy === record.id) : undefined;
+  const movedCommute = record.id ? earlier.find(row => row.commuteSupersededBy === record.id) : undefined;
+  const previous = movedWage ?? effectivePayrollRecord(history, "wageValidFrom", payrollEffectiveDate(record, "wageValidFrom"), index + 1);
+  const previousCommute = movedCommute ?? effectivePayrollRecord(history, "commuteValidFrom", payrollEffectiveDate(record, "commuteValidFrom"), index + 1);
+  if (!previous && !previousCommute) return ["適用月度を追加"];
   const changes: string[] = [];
   const money = (value: number | string | null | undefined) => formatPayrollAmount(value);
   const add = (label: string, before: unknown, after: unknown, format = (value: unknown) => String(value ?? "未設定")) => {
     if (String(before ?? "") !== String(after ?? "")) changes.push(`${label}: ${format(before)} → ${format(after)}`);
   };
-  add("給与形態", previous.employmentType, record.employmentType, (value) => value === "monthly" ? "月給" : "時給");
-  if (record.employmentType === "monthly") add("月給", previous.monthlySalary, record.monthlySalary, (value) => money(value as number | string | null));
-  else add("時給", previous.hourlyWage, record.hourlyWage, (value) => money(value as number | string | null));
-  add("月所定労働時間", previous.prescribedMonthlyWorkMinutes, record.prescribedMonthlyWorkMinutes, (value) => `${formatMonthlyWorkHours(value as number | string | null) || "店舗既定"}h`);
-  add("交通費/日", previous.commuteAllowancePerWorkday, record.commuteAllowancePerWorkday, (value) => money(value as number | string | null));
-  add("交通費上限", previous.commuteAllowanceMonthlyCap, record.commuteAllowanceMonthlyCap, (value) => money(value as number | string | null));
-  add("社会保険", previous.applySocialInsurance, record.applySocialInsurance, (value) => value ? "適用" : "対象外");
-  add("雇用保険", previous.applyEmploymentInsurance, record.applyEmploymentInsurance, (value) => value ? "適用" : "対象外");
-  add("労働保険", previous.applyLaborInsurance, record.applyLaborInsurance, (value) => value ? "適用" : "対象外");
-  add("源泉所得税", previous.applyIncomeTax, record.applyIncomeTax, (value) => value ? "適用" : "対象外");
-  add("住民税", previous.applyResidentTax, record.applyResidentTax, (value) => value ? "適用" : "対象外");
-  return changes.length ? changes : ["同じ適用月度の設定を訂正"];
+  if (movedWage) add("賃金適用開始日", payrollEffectiveDate(movedWage, "wageValidFrom"), payrollEffectiveDate(record, "wageValidFrom"));
+  if (movedCommute) add("交通費適用開始日", payrollEffectiveDate(movedCommute, "commuteValidFrom"), payrollEffectiveDate(record, "commuteValidFrom"));
+  if (previous) {
+    add("給与形態", previous.employmentType, record.employmentType, (value) => value === "monthly" ? "月給" : "時給");
+    if (record.employmentType === "monthly") add("月給", previous.monthlySalary, record.monthlySalary, (value) => money(value as number | string | null));
+    else add("時給", previous.hourlyWage, record.hourlyWage, (value) => money(value as number | string | null));
+    add("月所定労働時間", previous.prescribedMonthlyWorkMinutes, record.prescribedMonthlyWorkMinutes, (value) => `${formatMonthlyWorkHours(value as number | string | null) || "店舗既定"}h`);
+    add("社会保険", previous.applySocialInsurance, record.applySocialInsurance, (value) => value ? "適用" : "対象外");
+    add("標準報酬月額", previous.socialInsuranceStandardMonthlyAmount, record.socialInsuranceStandardMonthlyAmount, (value) => money(value as number | string | null));
+    add("雇用保険", previous.applyEmploymentInsurance, record.applyEmploymentInsurance, (value) => value ? "適用" : "対象外");
+    add("労働保険", previous.applyLaborInsurance, record.applyLaborInsurance, (value) => value ? "適用" : "対象外");
+    add("源泉所得税", previous.applyIncomeTax, record.applyIncomeTax, (value) => value ? "適用" : "対象外");
+    add("住民税", previous.applyResidentTax, record.applyResidentTax, (value) => value ? "適用" : "対象外");
+  }
+  if (previousCommute) {
+    add("交通費/日", previousCommute.commuteAllowancePerWorkday, record.commuteAllowancePerWorkday, (value) => money(value as number | string | null));
+    add("交通費上限", previousCommute.commuteAllowanceMonthlyCap, record.commuteAllowanceMonthlyCap, (value) => money(value as number | string | null));
+  }
+  if (changes.length) return changes;
+  const isCorrection = history.slice(index + 1).some((older) =>
+    payrollEffectiveDate(older, "wageValidFrom") === payrollEffectiveDate(record, "wageValidFrom")
+    && payrollEffectiveDate(older, "commuteValidFrom") === payrollEffectiveDate(record, "commuteValidFrom"));
+  return [isCorrection ? "同じ適用月度の設定を訂正" : "適用月度を追加"];
 }
 
 export default function StaffPage() {
@@ -408,6 +449,7 @@ export default function StaffPage() {
   const [isSavingStaff, setIsSavingStaff] = useState(false);
   const [staffSavedAt, setStaffSavedAt] = useState<string | null>(null);
   const [hasUnsavedStaffChanges, setHasUnsavedStaffChanges] = useState(false);
+  const [createFormVersion, setCreateFormVersion] = useState(0);
   const [dataSource, setDataSource] = useState<"loading" | "neon" | "forbidden">("loading");
   const [error, setError] = useState("");
   const [companyFilter, setCompanyFilter] = useState(ALL_FILTER);
@@ -474,7 +516,7 @@ export default function StaffPage() {
     void loadStaff();
   }, []);
 
-  function readForm(form: HTMLFormElement) {
+  function readForm(form: HTMLFormElement, member?: StaffMember) {
     const formData = new FormData(form);
     const workStoreIds = formData.getAll("workStoreIds").map((value) => String(value));
     const payrollEnabledStoreIds = new Set(formData.getAll("payrollEnabledStoreIds").map((value) => String(value)));
@@ -485,6 +527,7 @@ export default function StaffPage() {
         : "unpaid";
 
     return {
+      expectedUpdatedAt: member?.updatedAt,
       name: String(formData.get("name") ?? ""),
       loginId: String(formData.get("loginId") ?? ""),
       email: String(formData.get("email") ?? ""),
@@ -519,6 +562,12 @@ export default function StaffPage() {
       workStoreIds,
       workStoreSettings: stores.map((store) => ({
         storeId: store.id,
+        payrollUnchanged: formData.get(`payrollEditMode:${store.id}`) === "unchanged",
+        payrollEditSource: ["current", "history", "new"].includes(String(formData.get(`payrollEditMode:${store.id}`))) ? {
+          mode: String(formData.get(`payrollEditMode:${store.id}`)),
+          wageHistoryId: String(formData.get(`wageHistoryId:${store.id}`) ?? "") || undefined,
+          commuteHistoryId: String(formData.get(`commuteHistoryId:${store.id}`) ?? "") || undefined
+        } : undefined,
         employeeNumber: String(formData.get(`employeeNumber:${store.id}`) ?? ""),
         hireDate: String(formData.get(`hireDate:${store.id}`) ?? ""),
         resignationDate: String(formData.get(`resignationDate:${store.id}`) ?? ""),
@@ -569,6 +618,7 @@ export default function StaffPage() {
     }
 
     form.reset();
+    setCreateFormVersion((version) => version + 1);
     await loadStaff();
     showNotice("スタッフを追加しました。");
   }
@@ -582,7 +632,7 @@ export default function StaffPage() {
     const response = await fetch(`/api/staff/${editingStaffId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(readForm(event.currentTarget))
+      body: JSON.stringify(readForm(event.currentTarget, editingStaff))
     }).catch(() => null);
 
     if (!response?.ok) {
@@ -694,15 +744,17 @@ export default function StaffPage() {
                     ))}
                   </select>
                 </label>
-                <label>
-                  <span>店舗</span>
-                  <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
-                    <option value={ALL_FILTER}>すべての店舗</option>
-                    {storeOptions.map((store) => (
-                      <option key={store.id} value={store.id}>{store.name}</option>
-                    ))}
-                  </select>
-                </label>
+                {storeOptions.length > 1 ? (
+                  <label>
+                    <span>店舗</span>
+                    <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
+                      <option value={ALL_FILTER}>すべての店舗</option>
+                      {storeOptions.map((store) => (
+                        <option key={store.id} value={store.id}>{store.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
                 <label>
                   <span>役職・区分</span>
                   <select value={positionFilter} onChange={(event) => setPositionFilter(event.target.value)}>
@@ -789,7 +841,7 @@ export default function StaffPage() {
                 <PanelTitle title="スタッフ追加" subtitle="ログインID、初期パスワード、勤務店舗を設定" />
                 {error ? <div className="login-error">{error}</div> : null}
                 <form className="management-form staff-form" onSubmit={createStaff}>
-                  <StaffFormFields stores={stores} currentUserRole={currentUserRole} assignableRoles={assignableRoles} onNotice={showNotice} onError={setError} />
+                  <StaffFormFields key={createFormVersion} stores={stores} currentUserRole={currentUserRole} assignableRoles={assignableRoles} onNotice={showNotice} onError={setError} />
                   <button className="primary-button" type="submit">追加</button>
                 </form>
               </section>
@@ -820,6 +872,7 @@ export default function StaffPage() {
             }}>
               <div className={editingStaff.canManage !== false ? "" : "staff-readonly-fields"}>
                 <StaffFormFields
+                  key={`${editingStaff.id}:${editingStaff.updatedAt ?? ""}`}
                   member={editingStaff}
                   stores={stores}
                   currentUserId={currentUserId}
@@ -1039,8 +1092,14 @@ function StaffFormFields({
   const selectedVisibleStoreIds = new Set(member ? getVisibleStores(member).map((store) => store.id) : []);
   const workStoreById = new Map((member ? getWorkStores(member) : []).map((store) => [store.id, store]));
   const isSelf = Boolean(member && member.id === currentUserId);
+  const { t } = useOsTranslation();
+  const [insuranceDrafts, setInsuranceDrafts] = useState<Record<string, Partial<InsuranceGradeDraft>>>({});
+  function updateInsuranceDraft(storeId: string, changes: Partial<InsuranceGradeDraft>) {
+    setInsuranceDrafts((current) => ({ ...current, [storeId]: { ...current[storeId], ...changes } }));
+  }
   const [larkStatus, setLarkStatus] = useState("");
   const [activeTab, setActiveTab] = useState<"basic" | "payroll" | "lifecycle" | "other">(initialTab);
+  const [payrollEdits, setPayrollEdits] = useState<Record<string, PayrollEditSource>>({});
   const [payrollEditStoreIds, setPayrollEditStoreIds] = useState<string[]>([]);
   const [lifecycleCases, setLifecycleCases] = useState<LifecycleCase[]>([]);
   const [lifecycleLoading, setLifecycleLoading] = useState(false);
@@ -1087,6 +1146,8 @@ function StaffFormFields({
     setLifecycleLoading(false);
     setActiveTab(initialTab);
     setPayrollEditStoreIds([]);
+    setPayrollEdits({});
+    setInsuranceDrafts({});
   }, [initialTab, member]);
 
   useEffect(() => {
@@ -1403,10 +1464,23 @@ function StaffFormFields({
     event.currentTarget.value = toHalfWidthKana(event.currentTarget.value);
   }
 
-  function applyPayrollHistory(event: MouseEvent<HTMLButtonElement>, store: StoreOption, record: PayrollHistoryEntry) {
+  function openPayrollRevision(
+    event: MouseEvent<HTMLButtonElement>, store: StoreOption, record: PayrollHistoryEntry, source: PayrollEditSource
+  ) {
     const form = event.currentTarget.form;
     if (!form) return;
 
+    const current = workStoreById.get(store.id);
+    if (source.mode === "history" && !source.wageHistoryId && current) {
+      record = { ...current, commuteValidFrom: record.commuteValidFrom, commuteAllowancePerWorkday: record.commuteAllowancePerWorkday,
+        commuteAllowanceMonthlyCap: record.commuteAllowanceMonthlyCap, wageValidFrom: effectivePayrollRecord(
+          current.payrollHistory ?? [], "wageValidFrom", getJstTodayLabel()
+        )?.wageValidFrom };
+    } else if (source.mode === "history" && !source.commuteHistoryId && current) {
+      record = { ...record, commuteAllowancePerWorkday: current.commuteAllowancePerWorkday, commuteAllowanceMonthlyCap: current.commuteAllowanceMonthlyCap,
+        commuteValidFrom: effectivePayrollRecord(current.payrollHistory ?? [], "commuteValidFrom", getJstTodayLabel())?.commuteValidFrom };
+    }
+    setPayrollEdits(current => ({ ...current, [store.id]: source }));
     setCheckedValue(form, "workStoreIds", store.id, true);
     setCheckedValue(form, "payrollEnabledStoreIds", store.id, record.payrollEnabled !== false);
     setNamedInputValue(form, `employmentType:${store.id}`, record.employmentType === "monthly" ? "monthly" : "hourly");
@@ -1416,10 +1490,17 @@ function StaffFormFields({
     syncPayrollWageInputs(form, store.id, record.employmentType === "monthly" ? "monthly" : "hourly");
     setNamedInputValue(form, `commuteAllowancePerWorkday:${store.id}`, record.commuteAllowancePerWorkday ?? 0);
     setNamedInputValue(form, `commuteAllowanceMonthlyCap:${store.id}`, record.commuteAllowanceMonthlyCap ?? "");
-    setNamedInputValue(form, `wageValidFromMonth:${store.id}`, formatPayrollMonth(record.wageValidFrom ?? record.validFrom, store));
+    updateInsuranceDraft(store.id, {
+      wageMonth: formatPayrollMonth(record.wageValidFrom ?? record.validFrom, store),
+      deductionMonth: formatPayrollMonth(record.socialInsuranceDeductionFrom, store),
+      amount: insuranceAmountValue(record.socialInsuranceStandardMonthlyAmount)
+    });
     setNamedInputValue(form, `commuteValidFromMonth:${store.id}`, formatPayrollMonth(record.commuteValidFrom ?? record.validFrom, store));
     setCheckedValue(form, "applySocialInsuranceStoreIds", store.id, Boolean(record.applySocialInsurance));
     setCheckedValue(form, "applyEmploymentInsuranceStoreIds", store.id, Boolean(record.applyEmploymentInsurance));
+    setNamedInputValue(form, `employmentInsuranceDeductionFromMonth:${store.id}`, formatPayrollMonth(record.employmentInsuranceDeductionFrom, store));
+    setNamedInputValue(form, `incomeTaxCategory:${store.id}`, record.incomeTaxCategory ?? "none");
+    setNamedInputValue(form, `dependentCount:${store.id}`, record.dependentCount ?? 0);
     setCheckedValue(form, "applyLaborInsuranceStoreIds", store.id, Boolean(record.applyLaborInsurance));
     setCheckedValue(form, "applyIncomeTaxStoreIds", store.id, Boolean(record.applyIncomeTax));
     setCheckedValue(form, "applyResidentTaxStoreIds", store.id, Boolean(record.applyResidentTax));
@@ -1427,8 +1508,8 @@ function StaffFormFields({
     setNamedInputValue(form, `residentTaxJuneAmount:${store.id}`, record.residentTaxJuneAmount ?? "");
     setNamedInputValue(form, `residentTaxMonthlyAmount:${store.id}`, record.residentTaxMonthlyAmount ?? "");
     setPayrollEditStoreIds((current) => current.includes(store.id) ? current : [...current, store.id]);
-    onDirty?.();
-    onNotice?.("給与変更履歴を入力欄に読み込みました。保存すると反映されます。");
+    if (source.mode !== "current") onDirty?.();
+    if (source.mode === "history") onNotice?.("給与変更履歴を入力欄に読み込みました。保存すると反映されます。");
   }
 
   async function deletePayrollHistory(record: PayrollHistoryEntry) {
@@ -1437,7 +1518,9 @@ function StaffFormFields({
     if (!window.confirm("この将来の給与変更予定をキャンセルしますか？")) return;
 
     onError?.("");
-    const response = await fetch(`/api/staff/${member.id}/payroll-history/${record.id}`, { method: "DELETE" });
+    const response = await fetch(`/api/staff/${member.id}/payroll-history/${record.id}`, {
+      method: "DELETE", headers: member.updatedAt ? { "x-staff-updated-at": member.updatedAt } : undefined
+    });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
       onError?.(body.error ?? "給与変更予定をキャンセルできませんでした。");
@@ -1752,11 +1835,47 @@ function StaffFormFields({
             const setting = workStoreById.get(store.id);
             const defaultEmploymentType = setting?.employmentType ?? member?.employmentType ?? "hourly";
             const history = setting?.payrollHistory ?? [];
-            const futureRecords = history.filter(isFuturePayrollRecord).filter((record, index, records) => {
-              const key = `${String(record.wageValidFrom ?? record.validFrom).slice(0, 10)}:${String(record.commuteValidFrom ?? record.validFrom).slice(0, 10)}`;
-              return records.findIndex((candidate) => `${String(candidate.wageValidFrom ?? candidate.validFrom).slice(0, 10)}:${String(candidate.commuteValidFrom ?? candidate.validFrom).slice(0, 10)}` === key) === index;
-            });
-            const currentRecord = history.find((record) => !isFuturePayrollRecord(record));
+            const today = getJstTodayLabel();
+            const wageHeads = payrollPeriodHeads(history, "wageValidFrom");
+            const commuteHeads = payrollPeriodHeads(history, "commuteValidFrom");
+            function historySource(record: PayrollHistoryEntry): PayrollEditSource {
+              return {
+                mode: "history",
+                wageHistoryId: wageHeads.get(payrollEffectiveDate(record, "wageValidFrom")) === record ? record.id ?? undefined : undefined,
+                commuteHistoryId: commuteHeads.get(payrollEffectiveDate(record, "commuteValidFrom")) === record ? record.id ?? undefined : undefined
+              };
+            }
+            function isScheduled(record: PayrollHistoryEntry) {
+              const source = historySource(record);
+              return Boolean(source.wageHistoryId && payrollEffectiveDate(record, "wageValidFrom") > today
+                || source.commuteHistoryId && payrollEffectiveDate(record, "commuteValidFrom") > today);
+            }
+            const futureRecords = history.filter(isScheduled).sort((a, b) => String(a.validFrom ?? "").localeCompare(String(b.validFrom ?? "")));
+            const currentWage = effectivePayrollRecord(history, "wageValidFrom", today);
+            const currentCommute = effectivePayrollRecord(history, "commuteValidFrom", today);
+            const currentSource: PayrollEditSource = {
+              mode: "current", wageHistoryId: currentWage?.id ?? undefined, commuteHistoryId: currentCommute?.id ?? undefined
+            };
+            const edit = payrollEdits[store.id];
+            const editWage = edit?.mode !== "history" || Boolean(edit.wageHistoryId);
+            const editCommute = edit?.mode !== "history" || Boolean(edit.commuteHistoryId);
+            function startNewPeriod(event: MouseEvent<HTMLButtonElement>) {
+              const effectiveMonth = formatPayrollMonth(today, store);
+              const next = new Date(effectiveMonth + "-01T00:00:00Z");
+              const usedMonths = new Set([...wageHeads.keys(), ...commuteHeads.keys()].map(date => formatPayrollMonth(date, store)));
+              do { next.setUTCMonth(next.getUTCMonth() + 1); } while (usedMonths.has(next.toISOString().slice(0, 7)));
+              // The first day formats to the chosen payroll month for every closing cycle.
+              const date = next.toISOString().slice(0, 10);
+              openPayrollRevision(event, store, { ...setting, wageValidFrom: date, commuteValidFrom: date }, { mode: "new" });
+            }
+            const insuranceDraft = insuranceDrafts[store.id];
+            const wageMonth = insuranceDraft?.wageMonth ?? (formatPayrollMonth(currentWage?.wageValidFrom ?? currentWage?.validFrom, store) || getJstTodayLabel().slice(0, 7));
+            const deductionMonth = insuranceDraft?.deductionMonth ?? formatPayrollMonth(setting?.socialInsuranceDeductionFrom, store);
+            const selectedAmount = insuranceDraft?.amount ?? insuranceAmountValue(setting?.socialInsuranceStandardMonthlyAmount);
+            const gradeMonth = getStaffSocialInsuranceGradeMonth(wageMonth, deductionMonth);
+            const gradeOptions = getSocialInsuranceGradeOptions(store.socialInsuranceGrades ?? [], gradeMonth);
+            const amountOutsideTable = selectedAmount !== "" && !gradeOptions.some(({ amount }) => amount === Number(selectedAmount));
+            const gradeHint = !gradeOptions.length ? "この適用月の社会保険料表がありません。" : amountOutsideTable ? "この金額は適用月の社会保険料表にありません。" : "";
             const isWorkStore = selectedWorkStoreIds.has(store.id);
             const isActivePayrollStore = store.id === activePayrollStoreId;
             const isEditingPayroll = payrollEditStoreIds.includes(store.id) || !member;
@@ -1787,18 +1906,26 @@ function StaffFormFields({
                       <span className="status-pill is-complete">現在適用中</span>
                       <strong>{defaultEmploymentType === "monthly" ? `月給 ${formatPayrollAmount(setting?.monthlySalary)}` : `時給 ${formatPayrollAmount(setting?.hourlyWage)}`}</strong>
                       <small>
-                        賃金 {formatPayrollMonthLabel(currentRecord?.wageValidFrom ?? currentRecord?.validFrom, store)}
-                        {` / 交通費 ${formatPayrollMonthLabel(currentRecord?.commuteValidFrom ?? currentRecord?.validFrom, store)}`}
+                        賃金 {formatPayrollMonthLabel(currentWage?.wageValidFrom ?? currentWage?.validFrom, store)}
+                        {` / 交通費 ${formatPayrollMonthLabel(currentCommute?.commuteValidFrom ?? currentCommute?.validFrom, store)}`}
                       </small>
                     </div>
                     {!readOnly ? (
-                      <button
-                        className="secondary-button"
-                        type="button"
-                        onClick={() => setPayrollEditStoreIds((current) => current.includes(store.id) ? current.filter((id) => id !== store.id) : [...current, store.id])}
-                      >
-                        {isEditingPayroll ? "編集を閉じる" : "給与設定を変更"}
-                      </button>
+                      <div>
+                        <button className="secondary-button" type="button" onClick={() => {
+                          if (!edit && (currentSource.wageHistoryId || currentSource.commuteHistoryId)) {
+                            setPayrollEdits(current => ({ ...current, [store.id]: currentSource }));
+                          } else if (!edit && setting) {
+                            setPayrollEdits(current => ({ ...current, [store.id]: { mode: "new" } }));
+                          }
+                          setPayrollEditStoreIds(current => current.includes(store.id) ? current.filter(id => id !== store.id) : [...current, store.id]);
+                        }}>
+                          {isEditingPayroll ? "編集を閉じる" : edit ? t("編集を再開") : "給与設定を変更"}
+                        </button>
+                        {!isEditingPayroll && !edit && history.length > 0 ? (
+                          <button className="secondary-button" type="button" onClick={startNewPeriod}>{t("適用月度を追加")}</button>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                   <dl className="staff-payroll-current-grid">
@@ -1823,7 +1950,7 @@ function StaffFormFields({
                           <small>賃金 {formatPayrollMonthLabel(record.wageValidFrom ?? record.validFrom, store)} / 交通費 {formatPayrollMonthLabel(record.commuteValidFrom ?? record.validFrom, store)}</small>
                         </div>
                         {!readOnly ? <span className="staff-payroll-history-actions">
-                          <button className="secondary-button" type="button" onClick={(event) => applyPayrollHistory(event, store, record)}>編集</button>
+                          <button className="secondary-button" type="button" onClick={(event) => openPayrollRevision(event, store, record, historySource(record))}>編集</button>
                           <button className="danger-button" type="button" onClick={() => void deletePayrollHistory(record)}>予定を取消</button>
                         </span> : null}
                       </div>
@@ -1831,6 +1958,12 @@ function StaffFormFields({
                   </section>
                 ) : null}
                 <div className={isEditingPayroll ? "staff-payroll-editor is-open" : "staff-payroll-editor"} aria-hidden={!isEditingPayroll}>
+                <input type="hidden" name={`payrollEditMode:${store.id}`} value={edit?.mode ?? (setting ? "unchanged" : "")} />
+                <input type="hidden" name={`wageHistoryId:${store.id}`} value={edit?.wageHistoryId ?? ""} />
+                <input type="hidden" name={`commuteHistoryId:${store.id}`} value={edit?.commuteHistoryId ?? ""} />
+                {edit ? <small className="staff-field-help">{t(edit.mode === "current"
+                  ? "開始済みの月度を選ぶと、その月度から現在まで反映されます。将来の月度を選ぶと変更予定になります。"
+                  : edit.mode === "new" ? "新しい月度から適用する設定を追加します。" : "選択した履歴の適用期間を訂正します。")}</small> : null}
                 <fieldset className="staff-employment-store-fields">
                   <span>雇用基本情報</span>
                   <label>
@@ -1871,13 +2004,14 @@ function StaffFormFields({
                   <label>
                     <span>給与計算に含める</span>
                     <span className="staff-payroll-check">
-                      <input type="checkbox" name="payrollEnabledStoreIds" value={store.id} defaultChecked={selectedWorkStoreIds.has(store.id) && setting?.payrollEnabled !== false} />
+                      <input type="checkbox" inert={!editWage} name="payrollEnabledStoreIds" value={store.id} defaultChecked={selectedWorkStoreIds.has(store.id) && setting?.payrollEnabled !== false} />
                       計算する
                     </span>
                   </label>
                   <label>
                     <span>給与形態</span>
                     <select
+                      inert={!editWage}
                       name={`employmentType:${store.id}`}
                       defaultValue={defaultEmploymentType === "monthly" ? "monthly" : "hourly"}
                       onChange={(event) => handlePayrollEmploymentTypeChange(event, store.id)}
@@ -1888,15 +2022,16 @@ function StaffFormFields({
                   </label>
                   <label>
                     <span>時給</span>
-                    <input name={`hourlyWage:${store.id}`} type="number" min="0" step="1" defaultValue={defaultEmploymentType === "monthly" ? "" : setting?.hourlyWage ?? member?.hourlyWage ?? ""} placeholder="例: 1200" disabled={defaultEmploymentType === "monthly"} />
+                    <input name={`hourlyWage:${store.id}`} type="number" min="0" step="1" defaultValue={defaultEmploymentType === "monthly" ? "" : setting?.hourlyWage ?? member?.hourlyWage ?? ""} placeholder="例: 1200" inert={!editWage} disabled={defaultEmploymentType === "monthly"} />
                   </label>
                   <label>
                     <span>月給</span>
-                    <input name={`monthlySalary:${store.id}`} type="number" min="0" step="1" defaultValue={defaultEmploymentType === "monthly" ? setting?.monthlySalary ?? member?.monthlySalary ?? "" : ""} placeholder="月給のみ" disabled={defaultEmploymentType !== "monthly"} />
+                    <input name={`monthlySalary:${store.id}`} type="number" min="0" step="1" defaultValue={defaultEmploymentType === "monthly" ? setting?.monthlySalary ?? member?.monthlySalary ?? "" : ""} placeholder="月給のみ" inert={!editWage} disabled={defaultEmploymentType !== "monthly"} />
                   </label>
                   <label>
                     <span>月所定労働時間</span>
                     <input
+                      inert={!editWage}
                       name={`prescribedMonthlyWorkHours:${store.id}`}
                       type="number"
                       min="0"
@@ -1907,22 +2042,22 @@ function StaffFormFields({
                   </label>
                   <label>
                     <span>交通費 / 勤務日</span>
-                    <input name={`commuteAllowancePerWorkday:${store.id}`} type="number" min="0" step="1" defaultValue={setting?.commuteAllowancePerWorkday ?? member?.commuteAllowancePerWorkday ?? 0} />
+                    <input inert={!editCommute} name={`commuteAllowancePerWorkday:${store.id}`} type="number" min="0" step="1" defaultValue={setting?.commuteAllowancePerWorkday ?? member?.commuteAllowancePerWorkday ?? 0} />
                   </label>
                   <label>
                     <span>交通費月上限</span>
-                    <input name={`commuteAllowanceMonthlyCap:${store.id}`} type="number" min="0" step="1" defaultValue={setting?.commuteAllowanceMonthlyCap ?? member?.commuteAllowanceMonthlyCap ?? ""} placeholder="任意" />
+                    <input inert={!editCommute} name={`commuteAllowanceMonthlyCap:${store.id}`} type="number" min="0" step="1" defaultValue={setting?.commuteAllowanceMonthlyCap ?? member?.commuteAllowanceMonthlyCap ?? ""} placeholder="任意" />
                   </label>
                   <label>
                     <span>賃金・月所定適用月度</span>
-                    <input name={`wageValidFromMonth:${store.id}`} type="month" defaultValue={formatPayrollMonth(currentRecord?.wageValidFrom ?? currentRecord?.validFrom, store) || toDateInputValue(new Date().toISOString()).slice(0, 7)} />
+                    <input inert={!editWage} name={`wageValidFromMonth:${store.id}`} type="month" value={wageMonth} onChange={(event) => updateInsuranceDraft(store.id, { wageMonth: event.target.value })} />
                   </label>
                   <label>
                     <span>交通費適用月度</span>
-                    <input name={`commuteValidFromMonth:${store.id}`} type="month" defaultValue={formatPayrollMonth(currentRecord?.commuteValidFrom ?? currentRecord?.validFrom, store) || toDateInputValue(new Date().toISOString()).slice(0, 7)} />
+                    <input inert={!editCommute} name={`commuteValidFromMonth:${store.id}`} type="month" defaultValue={formatPayrollMonth(currentCommute?.commuteValidFrom ?? currentCommute?.validFrom, store) || toDateInputValue(new Date().toISOString()).slice(0, 7)} />
                   </label>
                 </fieldset>
-                <fieldset className="staff-payroll-deductions">
+                <fieldset className="staff-payroll-deductions" inert={!editWage}>
                   <span>控除・徴収の適用</span>
                   <section className="staff-deduction-section">
                     <strong>社会保険</strong>
@@ -1935,12 +2070,26 @@ function StaffFormFields({
                         </span>
                       </label>
                       <label className="staff-tax-select">
-                        <span>標準報酬月額</span>
-                        <input name={`socialInsuranceStandardMonthlyAmount:${store.id}`} type="number" min="0" step="1000" defaultValue={setting?.socialInsuranceStandardMonthlyAmount ?? ""} placeholder="例: 220000" />
+                        <span>{t("標準報酬月額")}</span>
+                        <select
+                          name={`socialInsuranceStandardMonthlyAmount:${store.id}`}
+                          value={selectedAmount}
+                          disabled={readOnly || (!selectedAmount && !gradeOptions.length)}
+                          onChange={(event) => updateInsuranceDraft(store.id, { amount: event.target.value })}
+                        >
+                          <option value="">{t("未設定")}</option>
+                          {amountOutsideTable ? <option value={selectedAmount}>{formatPayrollAmount(selectedAmount)}</option> : null}
+                          {gradeOptions.map(({ amount, grade }) => (
+                            <option key={amount} value={amount}>
+                              {grade ? t("{amount}円（等級 {grade}）", { amount: amount.toLocaleString("ja-JP"), grade }) : formatPayrollAmount(amount)}
+                            </option>
+                          ))}
+                        </select>
+                        {gradeHint ? <small className="staff-field-help">{t(gradeHint)}</small> : null}
                       </label>
                       <label className="staff-tax-select">
                         <span>控除開始月</span>
-                        <input name={`socialInsuranceDeductionFromMonth:${store.id}`} type="month" defaultValue={String(setting?.socialInsuranceDeductionFrom ?? "").slice(0, 7)} />
+                        <input name={`socialInsuranceDeductionFromMonth:${store.id}`} type="month" value={deductionMonth} onChange={(event) => updateInsuranceDraft(store.id, { deductionMonth: event.target.value })} />
                       </label>
                     </div>
                   </section>
@@ -1956,7 +2105,7 @@ function StaffFormFields({
                       </label>
                       <label className="staff-tax-select">
                         <span>控除開始月</span>
-                        <input name={`employmentInsuranceDeductionFromMonth:${store.id}`} type="month" defaultValue={String(setting?.employmentInsuranceDeductionFrom ?? "").slice(0, 7)} />
+                        <input name={`employmentInsuranceDeductionFromMonth:${store.id}`} type="month" defaultValue={formatPayrollMonth(setting?.employmentInsuranceDeductionFrom, store)} />
                       </label>
                     </div>
                   </section>
@@ -2031,31 +2180,38 @@ function StaffFormFields({
                     <strong>給与変更履歴</strong>
                     <span>{history.length}件</span>
                   </div>
-                  {history.length ? history.map((record, index) => (
+                  {history.length ? history.map((record, index) => {
+                    const source = historySource(record);
+                    const editable = Boolean(source.wageHistoryId || source.commuteHistoryId);
+                    const future = isScheduled(record);
+                    const cancelled = record.id && (record.wageSupersededBy === record.id || record.commuteSupersededBy === record.id);
+                    const status = !editable ? (cancelled ? "取消済み" : "変更前") : future ? "適用予定"
+                      : !source.wageHistoryId ? "交通費のみ有効" : !source.commuteHistoryId ? "賃金のみ有効" : "適用済み";
+                    return (
                     <div className="staff-payroll-history-row" key={`${store.id}-${record.id ?? record.validFrom ?? index}`}>
                       <div className="staff-payroll-history-main">
                         <div className="staff-payroll-history-meta">
-                          <span className={isFuturePayrollRecord(record) ? "status-pill is-pending" : "status-pill is-complete"}>{isFuturePayrollRecord(record) ? "適用予定" : "適用済み"}</span>
+                          <span className={future ? "status-pill is-pending" : "status-pill is-complete"}>{t(status)}</span>
                           <strong>{record.employmentType === "monthly" ? `月給 ${formatPayrollAmount(record.monthlySalary)}` : `時給 ${formatPayrollAmount(record.hourlyWage)}`}</strong>
                           <small>{record.updatedByName || "更新者不明"}・{formatPayrollUpdatedAt(record.updatedAt)}</small>
                         </div>
                         <small>賃金 {formatPayrollMonthLabel(record.wageValidFrom ?? record.validFrom, store)} / 交通費 {formatPayrollMonthLabel(record.commuteValidFrom ?? record.validFrom, store)}</small>
                         <ul>
-                          {getPayrollHistoryChanges(record, history[index + 1]).map((change) => <li key={change}>{change}</li>)}
+                          {getPayrollHistoryChanges(history, index).map((change) => <li key={change}>{change}</li>)}
                         </ul>
                       </div>
-                      {!readOnly ? <span className="staff-payroll-history-actions">
-                        <button className="secondary-button" type="button" onClick={(event) => applyPayrollHistory(event, store, record)}>
-                          {isFuturePayrollRecord(record) ? "編集" : "訂正"}
+                      {!readOnly && editable ? <span className="staff-payroll-history-actions">
+                        <button className="secondary-button" type="button" onClick={(event) => openPayrollRevision(event, store, record, source)}>
+                          {future ? "編集" : "訂正"}
                         </button>
-                        {isFuturePayrollRecord(record) ? (
+                        {future ? (
                           <button className="danger-button" type="button" disabled={!record.id} onClick={() => void deletePayrollHistory(record)}>
                             予定を取消
                           </button>
                         ) : null}
                       </span> : null}
                     </div>
-                  )) : (
+                  ); }) : (
                     <small>まだ履歴がありません。保存するとこの設定が履歴に残ります。</small>
                   )}
                 </div>

@@ -9,18 +9,21 @@ import { guardPosPrintRefund, cancelIneligiblePosPrintDocuments } from './pos-pr
 export type PosRefundInput = { storeId: string; orderId: string; requestId?: string; itemIds: string[]; options: OptionSelection[]; reason: string; externalRefundConfirmed: boolean; actor: { id: string; name: string } };
 export const posRefundItemFields = `i.id::text, i.quantity, i.amount, coalesce(nullif(i.gross_amount,0),i.amount)::int as "grossAmount",
  case when i.gross_amount>0 or i.discount_amount>0 or i.coupon_discount_amount>0 then i.paid_amount else i.amount end::int as "paidAmount",
+ case when jsonb_typeof(o.customer_summary->'items'->i.sort_order->'packagingFeeAmount')='number'
+   then (o.customer_summary->'items'->i.sort_order->>'packagingFeeAmount')::int else 0 end as "packagingFeeAmount",
  i.discount_amount as "discountAmount",i.coupon_discount_amount as "couponDiscountAmount",coalesce(i.coupon_id::text,'') as "couponId",
  i.refund_status as "refundStatus",i.refunded_amount as "refundedAmount",i.customizations,i.refund_snapshot as "refundSnapshot",i.refunded_option_keys as "refundedOptionKeys",
  i.size_key as "sizeKey",i.size_label as size,i.temperature,i.sweetness,i.ice,i.option_key as "optionKey",i.option_label as option,i.topping_keys as "toppingKeys",i.topping_labels as toppings,
  c.issued_source as "couponIssuedSource",c.name as "couponName",to_jsonb(i) as state`;
 export async function readPosRefundItems(orderId: string): Promise<(RefundItem & { state: unknown })[]> {
-  const rows = await sql`select ${sql.unsafe(posRefundItemFields)} from store_customer_order_items i left join member_coupons c on c.id=i.coupon_id where i.order_id::text=${orderId} order by i.id`;
+  const rows = await sql`select ${sql.unsafe(posRefundItemFields)} from store_customer_order_items i join store_customer_orders o on o.id=i.order_id left join member_coupons c on c.id=i.coupon_id where i.order_id::text=${orderId} order by i.id`;
   return rows.map(row => ({ ...row, exchangeCoupon: isMemberExchangeCoupon({ issuedSource: String(row.couponIssuedSource || ''), name: String(row.couponName || '') }) })) as (RefundItem & { state: unknown })[];
 }
 export async function posRefundPresentation(orderId: string, amount: number) {
   const items = await readPosRefundItems(orderId), snapshots = refundSnapshots(items, amount);
   return new Map(items.map((item, i) => [item.id, {
     remainingPaidAmount: Math.max(0, snapshots[i].paidAmount - item.refundedAmount),
+    ...(item.packagingFeeAmount ? { packagingFeeAmount: item.packagingFeeAmount } : {}),
     refundOptions: snapshots[i].options.map(option => ({ ...option, refunded: item.refundStatus === 'refunded' || item.refundedOptionKeys.includes(option.key) })),
     refundedOptionKeys: item.refundedOptionKeys
   }]));

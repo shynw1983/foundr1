@@ -10,6 +10,7 @@ import {
   type MenuPlatformTargetSetting
 } from "../../../../lib/delivery-menu-publishing";
 import { sql } from "../../../../lib/db";
+import { demaeManualOnlyError, isDemaeManualOnly } from "../../../../lib/bridge-manual-platform";
 import { publishBridgeCommandAvailable } from "../../../../lib/local-bridge-realtime";
 import { roleHasPermission } from "../../../../lib/role-permissions";
 import uberCatalog from "../../../../data/uber/maamaa-catalog.json";
@@ -265,14 +266,18 @@ export async function POST(request: Request) {
     const taskId = cleanUuid(body.taskId);
     if (!taskId) return Response.json({ error: "再試行するタスクを選択してください。" }, { status: 400 });
     const rows = await sql`
-      select tasks.command_id::text as "commandId", tasks.store_id::text as "storeId"
+      select tasks.command_id::text as "commandId", tasks.store_id::text as "storeId", commands.platform
       from menu_change_sync_tasks tasks
+      join local_bridge_commands commands on commands.id=tasks.command_id and commands.store_id=tasks.store_id
       where tasks.id = ${taskId} and tasks.status = 'failed' and tasks.is_retryable = true
       limit 1
     `;
     if (!rows[0]?.commandId || !rows[0]?.storeId) return Response.json({ error: "このタスクは再試行できません。" }, { status: 409 });
     const commandId = String(rows[0].commandId);
     const storeId = String(rows[0].storeId);
+    if (rows[0].platform === "demae_can" && await isDemaeManualOnly(storeId)) {
+      return Response.json({ error: demaeManualOnlyError }, { status: 409 });
+    }
     await sql.transaction([
       sql`update local_bridge_commands set status = 'pending', attempts = 0, available_at = now(), claimed_by_device_id = null, claimed_at = null, claim_expires_at = null, completed_at = null, result = '{}'::jsonb, last_error = '', updated_at = now() where id = ${commandId} and status = 'failed'`,
       sql`update menu_change_sync_tasks set status = 'queued', phase = 'queued', attempts = 0, error_code = '', error_detail = '', completed_at = null, updated_at = now() where command_id = ${commandId} and status = 'failed'`
@@ -283,11 +288,11 @@ export async function POST(request: Request) {
 
   const brandId = cleanUuid(body.brandId);
   const storeId = cleanUuid(body.storeId);
-  const requestedPlatforms = Array.isArray(body.platformKeys)
+  const selectedPlatforms = Array.isArray(body.platformKeys)
     ? Array.from(new Set(body.platformKeys.map(String).filter((key): key is DeliveryMenuPlatformKey => key in deliveryPlatformRules)))
     : [];
   const confirmDestructive = body.confirmDestructive === true;
-  if (!brandId || !storeId || !requestedPlatforms.length) {
+  if (!brandId || !storeId || !selectedPlatforms.length) {
     return Response.json({ error: "ブランド、店舗、配信先を選択してください。" }, { status: 400 });
   }
   const authority = await sql`select id from menu_uber_sources where brand_id=${brandId} and enabled=true`;
@@ -301,6 +306,11 @@ export async function POST(request: Request) {
     limit 1
   `;
   if (!storeRows.length) return Response.json({ error: "この店舗にはブランドの配信権限がありません。" }, { status: 403 });
+
+  const manualDemae = selectedPlatforms.includes("demae_can") && await isDemaeManualOnly(storeId);
+  const requestedPlatforms = manualDemae ? selectedPlatforms.filter(platform => platform !== "demae_can") : selectedPlatforms;
+  const manualPlatforms = manualDemae ? ["demae_can"] : [];
+  if (!requestedPlatforms.length) return Response.json({ error: demaeManualOnlyError, manualPlatforms }, { status: 409 });
 
   if (action === "capture") {
     const [itemRows, optionRows, platformRows, disabledTargetRows, mappingRows] = await Promise.all([
@@ -397,7 +407,8 @@ export async function POST(request: Request) {
     }
     await sql.transaction(queries);
     await publishBridgeCommandAvailable(storeId).catch(() => undefined);
-    return Response.json({ ok: true, commandCount: platformRows.length, targetCount: targets.length });
+    return Response.json({ ok: true, commandCount: platformRows.length, targetCount: targets.length,
+      ...(manualDemae ? { manualPlatforms } : {}) });
   }
 
   try {
@@ -463,14 +474,15 @@ export async function POST(request: Request) {
         ) values (
           ${commandId}, ${storeId}, ${platform.platformKey}, 'publish_menu_changes',
           ${`menu-publish:${batchId}:${platform.platformKey}`},
-          ${JSON.stringify({ batchId, brandId, platformKey: platform.platformKey, ruleVersion: platform.ruleVersion, changes: taskPayload })}::jsonb,
+          ${JSON.stringify({ batchId, brandId, platformKey: platform.platformKey, ruleVersion: platform.ruleVersion, changes: taskPayload,
+            ...(manualDemae ? { manualPlatforms } : {}) })}::jsonb,
           'pending', now(), now()
         )
       `);
     }
     await sql.transaction(queries);
     await publishBridgeCommandAvailable(storeId).catch(() => undefined);
-    return Response.json({ ok: true, batchId, totalChanges });
+    return Response.json({ ok: true, batchId, totalChanges, ...(manualDemae ? { manualPlatforms } : {}) });
   } catch (error) {
     return Response.json({ error: error instanceof Error ? error.message : "配信を開始できませんでした。" }, { status: 400 });
   }

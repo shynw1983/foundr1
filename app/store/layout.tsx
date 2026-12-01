@@ -1,3 +1,4 @@
+import { SupplyPushProvider } from "../components/SupplyPushProvider";
 import type { Metadata, Viewport } from "next";
 import { cookies } from "next/headers";
 import { authCookieName,readSessionToken } from "../../lib/auth";
@@ -48,7 +49,7 @@ export default async function StoreLayout({
   return (
     <StoreThemeProvider employeeId={session?.id ?? ""}>
       <StoreOperationalServices fullWorkbench={fullWorkbench} initialVersion={version} initialShortVersion={getShortAppVersion(version)} />
-      {children}
+      <SupplyPushProvider surface="store">{children}</SupplyPushProvider>
     </StoreThemeProvider>
   );
 }

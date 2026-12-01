@@ -35,6 +35,16 @@ export const rolePermissionDefinitions: RolePermissionDefinition[] = [
     navPaths: ["/os/replenishment", "/os/orders", "/os/procurement", "/os/history", "/os/vouchers", "/os/field-notes", "/os/reports", "/os/feedback"]
   },
   {
+    key: "module.hq_supply_orders",
+    label: "本部供給管理",
+    description: "本部受注・発送・請求管理を表示します。",
+    category: "本部管理",
+    defaultRoles: ["owner", "manager"],
+    availableRoles: ["owner", "manager"],
+    lockedRoles: ["owner"],
+    navPaths: ["/os/supply-orders"]
+  },
+  {
     key: "module.analytics",
     label: "経営分析",
     description: "売上、人件費、原価、経費、月次損益を表示します。",

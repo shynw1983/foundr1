@@ -1,7 +1,10 @@
+import { normalizePosPackagingFeeSetting, type PosPackagingFeeSetting } from "./pos-packaging-fee";
+
 export type PosCounterMenuPolicy = {
   sharedMenuForTakeout: boolean;
   standardTaxCategoryIds: string[];
   takeoutRestrictedCategoryIds: string[];
+  takeoutContainerFee?: PosPackagingFeeSetting;
 };
 
 export const defaultPosCounterMenuPolicy: PosCounterMenuPolicy = {
@@ -18,10 +21,12 @@ export function normalizePosCounterMenuPolicy(value: unknown): PosCounterMenuPol
   const input = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const standardTaxCategoryIds = uuidList(input.standardTaxCategoryIds);
   const standard = new Set(standardTaxCategoryIds);
+  const fee = normalizePosPackagingFeeSetting(input.takeoutContainerFee);
   return {
     sharedMenuForTakeout: input.sharedMenuForTakeout === true,
     standardTaxCategoryIds,
-    takeoutRestrictedCategoryIds: uuidList(input.takeoutRestrictedCategoryIds).filter(id => standard.has(id))
+    takeoutRestrictedCategoryIds: uuidList(input.takeoutRestrictedCategoryIds).filter(id => standard.has(id)),
+    ...(fee ? { takeoutContainerFee: { ...fee, enabled: fee.enabled && input.sharedMenuForTakeout === true } } : {})
   };
 }
 

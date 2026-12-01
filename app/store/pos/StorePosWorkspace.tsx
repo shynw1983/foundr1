@@ -1,5 +1,8 @@
 "use client";
 
+import { posCampaignRulesForOrderType } from "../../../lib/pos-discount-campaigns";
+
+import { getPosPaymentRoundingAmount, normalizePosPaymentRounding, type PosPaymentRounding } from "../../../lib/pos-payment-rounding";
 import { usePosDailySummary } from "./usePosDailySummary";
 import { createReadError } from "../../../components/useReadRequest";
 import PosDailySummary from "./PosDailySummary";
@@ -19,6 +22,7 @@ import type { PosCustomerDisplayWeighingDraft } from "../../../lib/pos-customer-
 
 import cashFeedbackStyles from "./cash-feedback.module.css";
 import checkoutStyles from "./checkout-feedback.module.css";
+import productGroupStyles from "./product-groups.module.css";
 import "./simple-mode.css";
 import menuRefreshStyles from "./PosMenuRefreshNotice.module.css";
 import { PosMenuRefreshNotice } from "./PosMenuRefreshNotice";
@@ -28,7 +32,7 @@ import { buildPosPrintDocumentSnapshots } from "../../../lib/pos-print-document-
 import { posCheckoutPrintStatus } from "../../../lib/pos-checkout-print-notice";
 import { usePosPrintDocuments } from "./usePosPrintDocuments";
 import { POS_PRINT_DOCUMENT_VERSION, type PosPrintMode } from "../../../lib/pos-print-document-contract";
-import { getPosItemFulfillmentMode, isPosImmediateItem, type PosItemFulfillmentMode } from "../../../lib/pos-item-fulfillment";
+import { getPosItemFulfillmentMode, isPosImmediateItem, isPosKitchenOnlyItem, type PosItemFulfillmentMode } from "../../../lib/pos-item-fulfillment";
 import { PosFulfillmentPanel } from "./PosFulfillmentPanel";
 import { normalizePosFulfillmentWorkspaceSettings, type PosFulfillmentWorkspaceSettings } from "../../../lib/pos-fulfillment-settings";
 
@@ -40,6 +44,7 @@ import { StoreRelayScale, scaleSnapshotBlocksConfirmation, type ScaleConfirmatio
 import { useOsTranslation } from "../../os/components/OsTranslationProvider";
 import { useStoreDialog } from "../components/useStoreDialog";
 import { lockBodyScroll } from "../../../lib/body-scroll-lock";
+import { applyPosPackagingCampaign, eligiblePosPackagingCampaigns, posPackagingFeeLine, posPackagingFeeName, summarizePosPackagingFee, type PosPackagingFee } from "../../../lib/pos-packaging-fee";
 import { expandPosBowls, isPosBowl, isDineInBowlOptionGroup, offlineServingTickets, type PosServingTicket } from "../../../lib/pos-serving-policy";
 import { resolvePosItemPricingMode } from "../../../lib/pos-item-pricing";
 import { dineInGroupAppliesToItem, dineInOptionAppliesToItem } from '../../../lib/store-dine-in-menu-policy';
@@ -47,12 +52,12 @@ import { getPosOptionSelectionType, getPosOptionSelectionRules, isStoreDineInSel
 import { runPosPrintJobs, type PosPrintJob } from "../../../lib/pos-print-jobs";
 import { isPosSellableItem } from "../../../lib/pos-catalog-policy";
 import { defaultPosCounterMenuPolicy, normalizePosCounterMenuPolicy, usesLocalPosMenu, type PosCounterMenuPolicy } from "../../../lib/pos-counter-menu-policy";
-import { allocatePosAmountByWeight, calculatePosCounterTax, type PosCounterTaxBucket } from "../../../lib/pos-counter-tax";
+import { adjustPosTaxBreakdown, allocatePosAmountByWeight, calculatePosCounterTax, type PosCounterTaxBucket } from "../../../lib/pos-counter-tax";
 
 import { posOptionGiftCatalog } from "../../../lib/pos-option-gifts";
 import { evaluatePosBowlBenefits, posBowlEligible, posBowlQuote, posGiftAllowed, type PosBowlChoice } from "../../../lib/pos-bowl-benefits";
 import { PosBowlBenefitPicker } from "./PosBowlBenefitPicker";
-import { Banknote, Camera, CreditCard, Gift, Minus, Plus, ReceiptText, RefreshCw, ScanLine, Search, ShoppingCart, Trash2, UserRound, X } from "lucide-react";
+import { Banknote, Camera, ChevronDown, CreditCard, Gift, Minus, Plus, ReceiptText, RefreshCw, ScanLine, Search, ShoppingCart, Trash2, UserRound, X } from "lucide-react";
 import jsQR from "jsqr";
 import { Fragment, type Dispatch, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import { normalizeDecimalInput, normalizeIntegerInput } from "../../../lib/number-input";
@@ -80,7 +85,14 @@ type PosMenuCategory = {
   brandId: string;
   name: string;
   sortOrder: number;
+  posProductGroup?: PosProductGroup;
 };
+
+const posProductGroupLabels = {
+  noodles: "麺類",
+  seasonings: "調味料"
+};
+type PosProductGroup = keyof typeof posProductGroupLabels;
 
 type PosMenuItem = {
   id: string;
@@ -88,6 +100,8 @@ type PosMenuItem = {
   optionGroupIds?: string[];
   productionType?: 'bowl' | 'drink' | 'item';
   fulfillmentMode?: PosItemFulfillmentMode;
+  posProductGroup?: PosProductGroup;
+  posTicketMode?: 'kitchen_only';
   counterStandardTax?: boolean;
   counterTakeoutRestricted?: boolean;
   brandId: string;
@@ -109,6 +123,7 @@ type PosMenuItem = {
 
 type PosMenuOption = {
   id: string;
+  finishingTicketOnly?: true;
   linkedItemId?: string;
   linkedSourceItemId?: string;
   sourceName?: string;
@@ -207,6 +222,7 @@ type PosTableCheckoutRequest = {
 };
 
 type PosTransactionItem = {
+  packagingFeeAmount?: number;
   remainingPaidAmount?: number;
   refundOptions?: Array<{key:string;groupName:string;label:string;quantity:number;paidAmount:number;refunded:boolean}>;
   id: string;
@@ -240,6 +256,7 @@ type PosTransactionItem = {
 type PosTransaction = {
   id: string;
   printDocumentVersion?: number;
+  packagingFee?: PosPackagingFee | null;
   pickupCode: string;
   servingPickupCodes?: string[];
   status: string;
@@ -284,6 +301,7 @@ type PosSettings = {
   dineInTaxRate: number;
   takeoutTaxRate: number;
   externalPaymentTerminalBrand: string;
+  paymentRounding: PosPaymentRounding;
   priceTaxMode: string;
   discountPresets: PosDiscountPreset[];
   printerSettings: PosPrinterSettings;
@@ -310,6 +328,7 @@ function normalizeRuntimePosSettings(value: Partial<PosSettings> | undefined): P
     dineInTaxRate: Number(value?.dineInTaxRate ?? 10),
     takeoutTaxRate: Number(value?.takeoutTaxRate ?? 8),
     externalPaymentTerminalBrand: value?.externalPaymentTerminalBrand ?? "PayCAS",
+    paymentRounding: normalizePosPaymentRounding(value?.paymentRounding),
     priceTaxMode: counterMenuPolicy.sharedMenuForTakeout ? "tax_included" : value?.priceTaxMode ?? "tax_included",
     discountPresets: Array.isArray(value?.discountPresets) ? value.discountPresets : [],
     printerSettings: normalizePosPrinterSettings(value?.printerSettings ?? defaultPosPrinterSettings),
@@ -456,6 +475,7 @@ type PosReconciliation = {
 const paymentOptions = [
   { value: "cash", label: "現金", icon: Banknote },
   { value: "card", label: "カード", icon: CreditCard },
+  { value: "qr", label: "QRコード決済", icon: ScanLine },
   { value: "other", label: "その他", icon: ShoppingCart }
 ];
 
@@ -848,7 +868,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const [printJobs, setPrintJobs] = useState<PosPrintJob[]>([]);
   const [printBusy, setPrintBusy] = useState(false);
   const uncertainCheckoutRef = useRef<{ signature: string; id: string; createdAt: string } | null>(null);
-  const [posSettings, setPosSettings] = useState<PosSettings>({ dineInEnabled: true, takeoutEnabled: true, dineInTaxRate: 10, takeoutTaxRate: 8, externalPaymentTerminalBrand: "PayCAS", priceTaxMode: "tax_included", discountPresets: [], printerSettings: defaultPosPrinterSettings, scaleTareSettings: defaultPosScaleTareSettings(), fulfillmentWorkspace: normalizePosFulfillmentWorkspaceSettings(null), counterMenuPolicy: defaultPosCounterMenuPolicy });
+  const [posSettings, setPosSettings] = useState<PosSettings>({ dineInEnabled: true, takeoutEnabled: true, dineInTaxRate: 10, takeoutTaxRate: 8, externalPaymentTerminalBrand: "PayCAS", paymentRounding: normalizePosPaymentRounding(null), priceTaxMode: "tax_included", discountPresets: [], printerSettings: defaultPosPrinterSettings, scaleTareSettings: defaultPosScaleTareSettings(), fulfillmentWorkspace: normalizePosFulfillmentWorkspaceSettings(null), counterMenuPolicy: defaultPosCounterMenuPolicy });
   const [selectedStoreId, setSelectedStoreId] = useState(() => debugMode
     ? typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("storeId") || ""
     : getStoredStoreSelection());
@@ -898,6 +918,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const [selectedCouponId, setSelectedCouponId] = useState("");
   const [customerSelectedCouponId, setCustomerSelectedCouponId] = useState("");
   const [discountPresetKey, setDiscountPresetKey] = useState("");
+  const [packagingCampaignKey, setPackagingCampaignKey] = useState("");
   const [discountNow, setDiscountNow] = useState(() => Date.now());
   const discountClockOffsetRef = useRef(0);
   const hasCampaignRules = posSettings.discountPresets.some(preset => preset.enabled && preset.applicationMode === "campaign");
@@ -1368,15 +1389,39 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   useEffect(() => {
     if (selectedCategory && !activeCategory) setSelectedCategory(null);
   }, [selectedCategory, activeCategory]);
+  const productGroupLabels = useMemo(() => new Map(categories.filter(category => category.posProductGroup)
+    .map(category => [`${category.brandId}:${category.posProductGroup}`, category.name])), [categories]);
   const visibleItems = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
     return items.filter((item) => {
       if (selectedBrandId && item.brandId !== selectedBrandId) return false;
       if (activeCategory && (item.category || "未分類") !== activeCategory) return false;
-      if (normalizedQuery && !item.name.toLowerCase().includes(normalizedQuery)) return false;
-      return true;
+      const groupLabel = item.posProductGroup ? productGroupLabels.get(`${item.brandId}:${item.posProductGroup}`)
+        || posProductGroupLabels[item.posProductGroup] : "";
+      return !normalizedQuery || item.name.toLowerCase().includes(normalizedQuery)
+        || Boolean(groupLabel && (groupLabel.includes(normalizedQuery) || t(groupLabel).includes(normalizedQuery)));
     });
-  }, [items, query, selectedBrandId, activeCategory]);
+  }, [items, query, selectedBrandId, activeCategory, productGroupLabels, t]);
+  const productTiles = useMemo(() => {
+    const tiles: Array<{ item: PosMenuItem } | { group: PosProductGroup; brandId: string; label: string; items: PosMenuItem[] }> = [];
+    const groups = new Map<string, PosMenuItem[]>();
+    for (const item of visibleItems) {
+      if (!item.posProductGroup) {
+        tiles.push({ item });
+        continue;
+      }
+      const groupKey = `${item.brandId}:${item.posProductGroup}`;
+      const matchingItems = groups.get(groupKey);
+      if (matchingItems) matchingItems.push(item);
+      else {
+        const groupItems = [item];
+        groups.set(groupKey, groupItems);
+        tiles.push({ group: item.posProductGroup, brandId: item.brandId,
+          label: productGroupLabels.get(groupKey) || posProductGroupLabels[item.posProductGroup], items: groupItems });
+      }
+    }
+    return tiles;
+  }, [visibleItems, productGroupLabels]);
   const visibleOrderTypeOptions = useMemo(
     () => orderTypeOptions.filter((option) => (
       (option.value !== "eat_in" || posSettings.dineInEnabled) &&
@@ -1389,6 +1434,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
   const selectedTableCheckout = tableCheckoutRequests.find((request) => request.tableSessionKey === selectedTableCheckoutKey) ?? null;
   const tableCheckoutAmount = Number(selectedTableCheckout?.totalAmount ?? 0);
+  const grossPackagingFee = selectedTableCheckout ? undefined :
+    summarizePosPackagingFee(posSettings.counterMenuPolicy.takeoutContainerFee, orderType, cart);
   const enabledDiscountPresets = posSettings.discountPresets.filter((preset) => preset.enabled && preset.applicationMode !== "campaign");
   const discountEvaluation = evaluatePosDiscounts(posSettings.discountPresets, discountPresetKey,
     cart.map(item => ({ ...item, amount: getCartItemAmount(item) })), subtotal, discountNow);
@@ -1396,25 +1443,38 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     price:getItemPrice(item),available:item.isAvailable!==false && (!sharedTakeout || item.counterTakeoutRestricted !== true),fixed:!getWeightPricingConfig(item,useLocalMenu),requiresOptions:getItemOptionGroups(item).some(group=>getPosOptionSelectionRules(group).min>0)})),
     ...posOptionGiftCatalog(sharedTakeout ? optionGroups.map(group => ({ ...group, options: group.options.filter(option => option.counterTakeoutRestricted !== true) })) : optionGroups)];
   const bowlLines = cart.map(item => ({ ...item, amount: getCartItemAmount(item), isBowl: isPosBowl(item), choice: item.bowlBenefit }));
-  const bowlEvaluation = evaluatePosBowlBenefits(posSettings.discountPresets, discountPresetKey, bowlLines, giftCatalog, discountNow);
+  const bowlCampaignRules = posCampaignRulesForOrderType(posSettings.discountPresets, orderType);
+  const packagingCampaigns = eligiblePosPackagingCampaigns(posSettings.discountPresets, grossPackagingFee, bowlLines, discountNow);
+  const packagingCampaign = packagingCampaigns.find(rule => rule.key === packagingCampaignKey);
+  const packagingFee = grossPackagingFee && packagingCampaign
+    ? applyPosPackagingCampaign(grossPackagingFee, packagingCampaign) : grossPackagingFee;
+  const bowlEvaluation = evaluatePosBowlBenefits(bowlCampaignRules, discountPresetKey, bowlLines, giftCatalog, discountNow);
   const hasBowlChoice = bowlEvaluation.applications.length > 0 || cart.some(item=>item.bowlBenefit);
   const selectedDiscountPreset = bowlEvaluation.preset;
   const posDiscountAmount = bowlEvaluation.amount;
   const discountQuote = hasBowlChoice ? posBowlQuote(bowlEvaluation) : { version: 1 as const, appliedKey: discountEvaluation.appliedKey, amount: posDiscountAmount };
   const selectedCoupon = memberCoupons.find((coupon) => coupon.id === selectedCouponId);
-  const couponBlockedByDiscount = bowlEvaluation.usedRules.some(rule=>!rule.allowCouponCombination);
+  const couponBlockedByDiscount = bowlEvaluation.usedRules.some(rule=>!rule.allowCouponCombination)
+    || (packagingCampaign !== undefined && !packagingCampaign.allowCouponCombination);
+  useEffect(() => {
+    if (packagingCampaignKey && !packagingCampaign) setPackagingCampaignKey("");
+  }, [packagingCampaignKey, packagingCampaign]);
   const couponDiscountQuote = couponBlockedByDiscount ? 0 : getCouponDiscountAmount(selectedCoupon, subtotal, getExchangeEligibleBodyAmounts(selectedCoupon));
   const counterTax = sharedCounterMenu ? getCounterTaxSummary() : null;
   const couponDiscountAmount = counterTax?.couponDiscountAmount ?? couponDiscountQuote;
   const taxRate = counterTax?.taxRate ?? getOrderTaxRate(posSettings, orderType);
-  const taxSummary = counterTax ? { taxAmount: counterTax.taxAmount, payableAmount: counterTax.amount } : getTaxSummary({
+  const unadjustedTax = counterTax ? { taxAmount: counterTax.taxAmount, payableAmount: counterTax.amount } : getTaxSummary({
     subtotal,
     discountAmount: posDiscountAmount,
     couponDiscountAmount,
     taxRate,
     priceTaxMode: posSettings.priceTaxMode
   });
-  const payableAmount = taxSummary.payableAmount;
+  const paymentRoundingAmount = selectedTableCheckout ? 0 :
+    getPosPaymentRoundingAmount(unadjustedTax.payableAmount, paymentMethod, posSettings.paymentRounding);
+  const payableAmount = unadjustedTax.payableAmount - paymentRoundingAmount;
+  const checkoutTaxBreakdown = adjustPosTaxBreakdown(counterTax?.taxBreakdown, unadjustedTax.payableAmount, taxRate, paymentRoundingAmount);
+  const checkoutTaxAmount = checkoutTaxBreakdown?.reduce((sum, bucket) => sum + bucket.taxAmount, 0) ?? unadjustedTax.taxAmount;
   const activeCheckoutAmount = selectedTableCheckout ? tableCheckoutAmount : payableAmount;
   const counterTakeoutBlocked = !selectedTableCheckout && sharedTakeout && cart.some(hasCounterTakeoutRestriction);
   const getMenuDisplayPrice = (item: PosMenuItem) => {
@@ -1454,7 +1514,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const intendedPrinterSettings = { ...posSettings.printerSettings, enabled: true };
   const hasIntendedPrintDocuments = getPosReceiptCopies(intendedPrinterSettings) > 0
     || (cart.some(isPosBowl) && (["kitchen", "finishing", "pickup"] as const).some(kind => getPosBowlTicketCopies(intendedPrinterSettings, kind) > 0))
-    || (cart.some(item => !isPosBowl(item) && !isPosImmediateItem(item)) && intendedPrinterSettings.kitchenEnabled);
+    || (cart.some(isPosKitchenOnlyItem) && getPosBowlTicketCopies(intendedPrinterSettings, "kitchen") > 0)
+    || (cart.some(item => !isPosBowl(item) && !isPosImmediateItem(item) && !isPosKitchenOnlyItem(item)) && intendedPrinterSettings.kitchenEnabled);
   const defaultPrintMode: PosPrintMode = !hasIntendedPrintDocuments ? "none" : canAutoPrint ? "auto" : "deferred";
   const printMode: PosPrintMode = printModeChoice === "auto" && !canAutoPrint ? "deferred" : printModeChoice ?? defaultPrintMode;
   const printDocuments = usePosPrintDocuments({ storeId: debugMode ? "" : selectedStoreId, directAvailable: nativePrintAvailable, relayOwner: relay.owner });
@@ -1811,6 +1872,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   function getPaymentDisplayLabel(value: string) {
     if (value === "cash") return "現金";
     if (value === "card") return posSettings.externalPaymentTerminalBrand || "外部決済端末";
+    if (value === "qr") return t("QRコード決済");
     if (value === "other") return "その他";
     return value || "-";
   }
@@ -1837,8 +1899,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     };
   }
 
-  function getCustomerDisplayItems(language: string) {
-    return cart.map((item,index) => ({
+  function getCustomerDisplayItems(language: string, fee = packagingFee) {
+    const displayItems = cart.map((item, index) => ({
       name: getLocalizedDisplayName(item.name, item.displayNames, language),
       optionLabel: [getCustomerDisplayOptionLabel(item.selectedOptions, language, false), ...bowlEvaluation.applications.filter(a=>a.index===index&&a.gift).map(a=>`${getLocalizedDisplayName(a.gift!.name,a.gift!.displayNames,language)} ¥0`)].filter(Boolean).join(" / "),
       quantity: item.quantity,
@@ -1849,6 +1911,12 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       unitPrice: getLineUnitPrice(item),
       amount: getLineUnitPrice(item) * item.quantity
     }));
+    if (!fee) return displayItems;
+    const line = posPackagingFeeLine(fee, language);
+    return [{
+      ...line, isPackagingFee: true as const,
+      optionLabel: line.options.join(" / "), measuredQuantity: null, measuredUnit: "", measuredUnitPrice: null, weightLabel: ""
+    }, ...displayItems];
   }
 
   function getDisplayDiscountState(discountPreset: typeof selectedDiscountPreset, discountAmount: number, fallbackName = "", language = "ja") {
@@ -1902,6 +1970,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         orderType: receiptOrderType,
         paymentMethod: String(body.paymentMethod || paymentMethod),
         paymentLabel: getPaymentDisplayLabel(String(body.paymentMethod || paymentMethod)),
+        paymentRoundingAmount: Number(body.paymentRoundingAmount ?? 0),
         note: body.offline ? `[オフライン未同期] ${String(body.note ?? note)}`.trim() : String(body.note ?? note),
         receiptRequested: isInvoice,
         receiptTitle: isInvoice ? receiptTemplate.invoiceTitle : receiptTemplate.receiptTitle,
@@ -1910,13 +1979,13 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         subtotalAmount: Number(body.subtotalAmount ?? subtotal),
         discountAmount: Number(body.discountAmount ?? posDiscountAmount) || 0,
         couponDiscountAmount: Number(body.couponDiscountAmount ?? couponDiscountAmount) || 0,
-        taxAmount: Number(body.taxAmount ?? taxSummary.taxAmount) || 0,
+        taxAmount: Number(body.taxAmount ?? checkoutTaxAmount) || 0,
         taxRate: Number(body.taxRate ?? taxRate) || 0,
         taxBreakdown,
         totalAmount: Number(body.amount ?? payableAmount) || 0,
         cashTenderedAmount: (body.paymentMethod || paymentMethod) === "cash" ? Number(body.cashTenderedAmount ?? cashTenderedValue) : null,
         cashChangeAmount: (body.paymentMethod || paymentMethod) === "cash" ? Number(body.cashChangeAmount ?? cashTenderedValue - payableAmount) : null,
-        items: cartSnapshot.map((item, index) => {
+        items: [...cartSnapshot.map((item, index) => {
           const basePrice = item.measuredQuantity ? Math.round(item.measuredQuantity * Number(item.measuredUnitPrice ?? 0)) : getItemPrice(item);
           const name = prefixPosReducedTaxMarker(getLocalizedDisplayName(item.name, item.displayNames, "ja"), reducedTakeout && basePrice > 0 && item.counterStandardTax !== true);
           const options = reducedTakeout ? item.selectedOptions.map(option => ({ ...option,
@@ -1928,7 +1997,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
             amount: getLineUnitPrice(item) * item.quantity,
             options: [getWeightLineLabel(item), ...getCustomerDisplayOptionLabel(options, "ja").split(" / ")].filter(Boolean)
           };
-        })
+        }), ...(body.packagingFee ? [posPackagingFeeLine(body.packagingFee as PosPackagingFee)] : [])]
     };
     return {
       version: 1,
@@ -1986,7 +2055,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     if (debugMode) return "";
     const printerSettings = posSettings.printerSettings;
     if (!printerSettings.enabled || !printerSettings.kitchenEnabled) return "";
-    const brandGroups = cartSnapshot.filter(item => !isPosImmediateItem(item)).reduce((groups, item) => {
+    const brandGroups = cartSnapshot.filter(item => !isPosImmediateItem(item) && !isPosKitchenOnlyItem(item)).reduce((groups, item) => {
       const key = item.brandId || "default";
       groups[key] = groups[key] ?? { brandName: item.brandName || "厨房", items: [] };
       groups[key].items.push(item);
@@ -2106,7 +2175,9 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       .filter(ticket => !cartSnapshot[ticket.itemIndex] || !isPosImmediateItem(cartSnapshot[ticket.itemIndex]));
     if (body.reprintAllowed === false) return " / 保存済みの会計です。現在の受渡・返金状態を確認してください。";
     const immediateOnly = cartSnapshot.length > 0 && cartSnapshot.every(isPosImmediateItem);
-    if (!tickets.length && !immediateOnly) return `${await printKitchenAfterCheckout(body, cartSnapshot)}${await printReceiptAfterCheckout(body, cartSnapshot)}`;
+    if (!tickets.length && !immediateOnly && !cartSnapshot.some(isPosKitchenOnlyItem)) {
+      return `${await printKitchenAfterCheckout(body, cartSnapshot)}${await printReceiptAfterCheckout(body, cartSnapshot)}`;
+    }
     const existing = (await listPosPrintJobs()).filter((job) => job.storeId === selectedStoreId &&
       (job.orderId === String(body.orderId) || Boolean(body.offlineClientOrderId && job.clientOrderId === String(body.offlineClientOrderId))));
     if (existing.length || !posSettings.printerSettings.enabled) {
@@ -2132,17 +2203,17 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       note: String(body.note || ""), memberLanguage: String(body.memberLanguage || "ja"), printedAt: batchCreatedAt
     }, cartSnapshot.map(item => ({ ...item, amount: getCartItemAmount(item), measuredUnit: item.measuredUnit || "g", preparationNote: item.preparationNote || "" })), tickets, "auto");
     for (const document of bowlDocuments) {
-      if (!document.requested || !document.documentKey.startsWith("item:") || document.kind === "receipt" || (!includeFinishing && document.kind === "finishing")) continue;
+      if (!document.requested || document.target !== "receipt" || document.kind === "receipt" || (!includeFinishing && document.kind === "finishing")) continue;
       add(document.label, document.payload, document.kind, document.itemId || undefined);
     }
     // Other brands still get their own kitchen document in a mixed checkout.
-    const otherItems = cartSnapshot.filter((item, index) => !tickets.some((ticket) => ticket.itemIndex === index) && !isPosImmediateItem(item));
+    const otherItems = cartSnapshot.filter((item, index) => !tickets.some((ticket) => ticket.itemIndex === index) && !isPosImmediateItem(item) && !isPosKitchenOnlyItem(item));
     for (const brandId of posSettings.printerSettings.kitchenEnabled ? new Set(otherItems.map((item) => item.brandId)) : []) {
       const items = otherItems.filter((item) => item.brandId === brandId);
       const otherPrinter = getKitchenPrinterForBrand(posSettings.printerSettings, brandId);
       if (hasPosPrinterDestination(otherPrinter)) add(`${body.pickupCode} 厨房伝票`, createKitchenPrintPayload(body, items, otherPrinter, items[0].brandName, brandId));
     }
-    if (!immediateOnly || posSettings.printerSettings.receiptEnabled) add(`${checkoutNumberLabel(body)} レシート`, createReceiptPrintPayload(body, cartSnapshot), "receipt");
+    if (tickets.length || posSettings.printerSettings.receiptEnabled) add(`${checkoutNumberLabel(body)} レシート`, createReceiptPrintPayload(body, cartSnapshot), "receipt");
     if (!jobs.length) return "";
     // Store the full batch before sending the first document; reuse saved jobs on a repeated response.
     for (let index = 0; index < jobs.length; index += 1) {
@@ -2335,6 +2406,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       : couponBases.map((_, index) => index === exchangeIndex ? couponDiscountQuote : 0);
     const couponAllocations = couponShares.map((share, index) => Math.min(share, couponBases[index]));
     const tax = calculatePosCounterTax({ orderType, dineInTaxRate: posSettings.dineInTaxRate, takeoutTaxRate: posSettings.takeoutTaxRate,
+      packagingFeeAmount: packagingFee?.amount,
       lines: bowlLines.map((line, index) => ({ ...line, paidAmount: couponBases[index] - couponAllocations[index],
         discountAmount: bowlEvaluation.allocations[index], couponDiscountAmount: couponAllocations[index], exchangeCoupon: exchangeIndex === index })) });
     return { ...tax, couponDiscountAmount: couponAllocations.reduce((sum, amount) => sum + amount, 0) };
@@ -2439,6 +2511,21 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     setOptionDraft(reconcilePosOptionDependencies(defaultGroups, nextDraft));
   }
 
+  function renderProductTile(item: PosMenuItem) {
+    return (
+      <button key={item.id} className="store-pos-item-button" type="button" onClick={() => beginItemSelection(item)}
+        disabled={!canUseRegister || saving || printBusy || menuBlocksCurrentOrder || hasPendingCheckout || (sharedTakeout && item.counterTakeoutRestricted === true)}>
+        {item.imageUrl ? <img src={item.imageUrl} alt="" /> : <span className="store-pos-image-empty">F1</span>}
+        <div className="store-pos-item-info">
+          <span>{item.category || item.brandName}</span>
+          <strong>{item.name}</strong>
+          <em>{formatWeightPrice(item, useLocalMenu) || `${formatYen(getMenuDisplayPrice(item))}${posSettings.priceTaxMode === "tax_excluded" ? " 税込" : ""}`}</em>
+          {sharedTakeout && item.counterTakeoutRestricted === true ? <small>{t("店内のみ")}</small> : null}
+        </div>
+      </button>
+    );
+  }
+
   function toggleOption(group: PosOptionGroup, optionId: string) {
     updateOptionDraft((current) => {
       const selected = current[group.id] ?? [];
@@ -2520,6 +2607,12 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     if (saving || printBusy || hasPendingCheckout || uncertainCheckoutRef.current) return;
     if (nextOrderType === orderType) return;
     setCheckoutNotice(null);
+    setPackagingCampaignKey("");
+    if (nextOrderType !== "eat_in") {
+      const dineOnly = new Set(posSettings.discountPresets.filter(rule => rule.takeoutPackagingDiscount).map(rule => rule.key));
+      setCart(current => current.map(item => item.bowlBenefit && dineOnly.has(item.bowlBenefit.campaignKey)
+        ? { ...item, bowlBenefit: undefined } : item));
+    }
     if (sharedCounterMenu) {
       // Both modes use this exact local catalog; only fulfillment/tax context changes.
       setOrderType(nextOrderType);
@@ -2577,7 +2670,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         number: testNumber,
         storeName: stores.find(store => store.id === selectedStoreId)?.name || "",
         orderType: getOrderTypeLabel(orderType), paymentLabel: getPaymentDisplayLabel(paymentMethod),
-        subtotal, discount: posDiscountAmount, tax: taxSummary.taxAmount, taxRate, taxBreakdown: counterTax?.taxBreakdown,
+        subtotal, discount: posDiscountAmount, tax: checkoutTaxAmount, taxRate, taxBreakdown: checkoutTaxBreakdown,
         taxIncluded: posSettings.priceTaxMode === "tax_included", total: payableAmount,
         tendered: paymentMethod === "cash" ? cashTenderedValue : null,
         change: paymentMethod === "cash" ? cashChangeAmount : null, note,
@@ -2599,7 +2692,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         numberKind: cart.some(item => !isPosImmediateItem(item)) ? "pickup" : "accounting",
         preferredLanguage: "ja", memberDisplayName: "", memberMessage: "",
         ...getDisplayDiscountState(selectedDiscountPreset, posDiscountAmount, "", "ja"),
-        ...getDisplayCouponState(undefined, 0), ...getDisplayTaxState(taxSummary.taxAmount, taxRate),
+        ...getDisplayCouponState(undefined, 0), ...getDisplayTaxState(checkoutTaxAmount, taxRate),
+        paymentRoundingAmount,
         subtotal: payableAmount, cashTenderedAmount: paymentMethod === "cash" ? cashTenderedValue : null,
         cashChangeAmount: paymentMethod === "cash" ? cashChangeAmount : null, items: getCustomerDisplayItems("ja")
       });
@@ -2616,7 +2710,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       showCheckoutNotice("error", "厨房伝票・出品伝票・お客様番号札・レシートを印刷できる端末とプリンター設定を確認してください。");
       return;
     }
-    if (offlineCheckoutOnly && (paymentMethod !== "cash" || selectedMember || selectedCouponId || discountPresetKey || posDiscountAmount > 0 || hasBowlChoice || selectedTableCheckout)) {
+    if (offlineCheckoutOnly && (paymentMethod !== "cash" || selectedMember || selectedCouponId || discountPresetKey || posDiscountAmount > 0 || hasBowlChoice || packagingCampaign || selectedTableCheckout)) {
       showCheckoutNotice("error", "オフライン会計は、会員・クーポン・割引・テーブル会計を使わない現金注文のみ対応しています。");
       return;
     }
@@ -2631,7 +2725,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     try {
       const cartSnapshot = expandPosBowls(cart);
       const useServerPrintDocuments = navigator.onLine && !selectedTableCheckout;
-      const signature = JSON.stringify({ store: selectedStoreId, cart: cartSnapshot, orderType, counterMenuPolicyRevision, paymentMethod, cashTenderedValue, note, receiptRequested, invoiceRecipient, invoicePurpose, selectedMember, selectedCouponId, discountPresetKey, discountQuote, table: selectedTableCheckout?.tableSessionKey, ...(useServerPrintDocuments ? { printMode } : {}) });
+      const signature = JSON.stringify({ store: selectedStoreId, cart: cartSnapshot, orderType, counterMenuPolicyRevision, paymentMethod, activeCheckoutAmount, paymentRoundingAmount, packagingFeeAmount: packagingFee?.amount, packagingCampaignKey: packagingCampaign?.key, cashTenderedValue, note, receiptRequested, invoiceRecipient, invoicePurpose, selectedMember, selectedCouponId, discountPresetKey, discountQuote, table: selectedTableCheckout?.tableSessionKey, ...(useServerPrintDocuments ? { printMode } : {}) });
       if (uncertainCheckoutRef.current && uncertainCheckoutRef.current.signature !== signature) {
         throw new Error("前の会計結果を確認できていません。内容を元に戻して再確認してください。");
       }
@@ -2652,6 +2746,9 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           offlineCreatedAt,
           offlinePickupCode,
           offlineExpectedAmount: activeCheckoutAmount,
+          ...(packagingFee ? { packagingFeeQuote: packagingFee.amount } : {}),
+          ...(packagingCampaign ? { packagingCampaignKey: packagingCampaign.key } : {}),
+          ...(selectedTableCheckout ? {} : { paymentRoundingQuote: paymentRoundingAmount }),
           storeId: selectedStoreId,
           orderType,
           paymentMethod,
@@ -2677,6 +2774,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
             bowlBenefit: item.bowlBenefit,
             menuCatalogItemId: item.id,
             fulfillmentMode: getPosItemFulfillmentMode(item),
+            posTicketMode: item.posTicketMode,
             quantity: item.quantity,
             measuredQuantity: item.measuredQuantity,
             measuredUnit: item.measuredUnit,
@@ -2704,7 +2802,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         });
         const responseBody = await response.json().catch(() => ({}));
         if (!response.ok) {
-          if (["POS_DISCOUNT_CHANGED", "POS_BOWL_BENEFIT_CHANGED"].includes(responseBody.code) && responseBody.storeId === selectedStoreId && Array.isArray(responseBody.discountPresets)) {
+          if (["POS_DISCOUNT_CHANGED", "POS_BOWL_BENEFIT_CHANGED", "POS_PACKAGING_CAMPAIGN_CHANGED"].includes(responseBody.code) && responseBody.storeId === selectedStoreId && Array.isArray(responseBody.discountPresets)) {
             setPosSettings(current => ({ ...current, discountPresets: responseBody.discountPresets }));
             const serverNow = Date.parse(String(responseBody.serverTime || ""));
             if (Number.isFinite(serverNow)) discountClockOffsetRef.current = serverNow - Date.now();
@@ -2730,7 +2828,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           throw new Error("会計結果を確認できません。同じ内容で再確認してください。新しい会計やオフライン会計は作成しないでください。");
         }
         setOfflineMode(true);
-        if (paymentMethod !== "cash" || selectedMember || selectedCouponId || discountPresetKey || posDiscountAmount > 0 || hasBowlChoice || selectedTableCheckout) {
+        if (paymentMethod !== "cash" || selectedMember || selectedCouponId || discountPresetKey || posDiscountAmount > 0 || hasBowlChoice || packagingCampaign || selectedTableCheckout) {
           throw new Error("オフライン会計は、会員・クーポン・割引・テーブル会計を使わない現金注文のみ対応しています。");
         }
         if (!reconciliation.activeSession) {
@@ -2746,11 +2844,13 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           posFulfillmentPolicyVersion: 1,
           hasPreparation: cartSnapshot.some(item => !isPosImmediateItem(item)),
           amount: activeCheckoutAmount,
-          subtotalAmount: activeCheckoutAmount,
+          paymentRoundingAmount,
+          subtotalAmount: subtotal + (packagingFee?.amount ?? 0),
+          packagingFee,
           taxableAmount: activeCheckoutAmount,
-          taxAmount: taxSummary.taxAmount,
+          taxAmount: checkoutTaxAmount,
           taxRate,
-          ...(counterTax ? { taxBreakdown: counterTax.taxBreakdown } : {}),
+          taxBreakdown: checkoutTaxBreakdown,
           priceTaxMode: posSettings.priceTaxMode,
           discountAmount: 0,
           couponDiscountAmount: 0,
@@ -2841,6 +2941,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         memberMessage: selectedMember ? "いつもご利用いただきありがとうございます。" : "",
         ...getDisplayDiscountState(selectedDiscountPreset, body.discountAmount, body.discountName || "割引", customerDisplayLanguage),
         ...getDisplayCouponState(selectedCoupon, body.couponDiscountAmount, body.couponName || body.couponCode || "クーポン", customerDisplayLanguage),
+        paymentRoundingAmount: Number(body.paymentRoundingAmount ?? 0),
         subtotal: body.amount,
         ...getDisplayTaxState(body.taxAmount, body.taxRate, body.priceTaxMode),
         cashTenderedAmount: paymentMethod === "cash" ? cashTenderedValue : null,
@@ -2855,7 +2956,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           weightLabel: "",
           unitPrice: Number(body.amount ?? selectedTableCheckout.totalAmount),
           amount: Number(body.amount ?? selectedTableCheckout.totalAmount)
-        }] : getCustomerDisplayItems(customerDisplayLanguage)
+        }] : getCustomerDisplayItems(customerDisplayLanguage, body.packagingFee || undefined)
       });
       if (serverPrintDocuments) {
         try {
@@ -2984,8 +3085,9 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         memberMessage: selectedMember ? "いつもご利用いただきありがとうございます。" : "",
         ...getDisplayDiscountState(selectedDiscountPreset, posDiscountAmount, "", customerDisplayLanguage),
         ...getDisplayCouponState(selectedCoupon, couponDiscountAmount, "", customerDisplayLanguage),
+        paymentRoundingAmount,
         subtotal: activeCheckoutAmount,
-        ...getDisplayTaxState(taxSummary.taxAmount, taxRate),
+        ...getDisplayTaxState(checkoutTaxAmount, taxRate),
         cashTenderedAmount: paymentMethod === "cash" && cashTenderedAmount.trim() ? cashTenderedValue : null,
         cashChangeAmount: paymentMethod === "cash" && cashChangeAmount !== null ? cashChangeAmount : null,
         weighing,
@@ -3004,7 +3106,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     }, 180);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cart, cashTenderedAmount, completedDisplayState, customerDisplayMode, memberLookupInput, orderType, paymentMethod, posSettings.externalPaymentTerminalBrand, posSettings.priceTaxMode, posSettings.printerSettings.customerDisplay.enabled, posSettings.printerSettings.receiptPrinter.connectionType, posSettings.printerSettings.receiptPrinter.deviceType, posSettings.printerSettings.receiptPrinter.identifier, selectedCoupon?.id, selectedCoupon?.name, selectedCoupon?.couponCode, selectedDiscountPreset?.key, selectedDiscountPreset?.name, selectedMember, selectedStoreId, payableAmount, posDiscountAmount, couponDiscountAmount, taxRate, taxSummary.taxAmount, canUseRegister, activeCheckoutAmount, selectedTableCheckout, tableCheckoutAmount, debugMode, debugSessionId, configuringItem, weightDraft, weighingPreviewId, optionDraft, scaleManualMode, requiresScaleConfirmation, automaticWeightReady, scaleCapture, offlineCheckoutOnly, relay.owner?.stationId, relay.owner?.token, relay.owner?.epoch, relay.required, posSettingsStoreId]);
+  }, [cart, cashTenderedAmount, completedDisplayState, customerDisplayMode, memberLookupInput, orderType, paymentMethod, posSettings.externalPaymentTerminalBrand, posSettings.priceTaxMode, posSettings.printerSettings.customerDisplay.enabled, posSettings.printerSettings.receiptPrinter.connectionType, posSettings.printerSettings.receiptPrinter.deviceType, posSettings.printerSettings.receiptPrinter.identifier, selectedCoupon?.id, selectedCoupon?.name, selectedCoupon?.couponCode, selectedDiscountPreset?.key, selectedDiscountPreset?.name, selectedMember, selectedStoreId, payableAmount, paymentRoundingAmount, packagingFee?.amount, packagingFee?.quantity, packagingFee?.discount?.campaignKey, posDiscountAmount, couponDiscountAmount, taxRate, checkoutTaxAmount, canUseRegister, activeCheckoutAmount, selectedTableCheckout, tableCheckoutAmount, debugMode, debugSessionId, configuringItem, weightDraft, weighingPreviewId, optionDraft, scaleManualMode, requiresScaleConfirmation, automaticWeightReady, scaleCapture, offlineCheckoutOnly, relay.owner?.stationId, relay.owner?.token, relay.owner?.epoch, relay.required, posSettingsStoreId]);
 
   useEffect(() => {
     if (!selectedStoreId || !canUseRegister) return;
@@ -3465,14 +3567,32 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     </div>
   );
   function renderBowlBenefit(item: PosCartItem, index: number) {
-    return <PosBowlBenefitPicker rules={posSettings.discountPresets} gifts={giftCatalog} now={discountNow}
+    return <PosBowlBenefitPicker rules={bowlCampaignRules} gifts={giftCatalog} now={discountNow}
       disabled={saving || offlineCheckoutOnly} compact={simpleMode} line={bowlLines[index]}
       applied={bowlEvaluation.applications.find(application => application.index === index)}
       onChange={value => setCart(current => current.map(entry => entry.cartKey === item.cartKey ? { ...entry, bowlBenefit: value } : entry))} />;
   }
 
+  const packagingCampaignButtons = !offlineCheckoutOnly && packagingCampaigns.length > 0 && grossPackagingFee ? (
+    <div className="store-pos-discount-panel">
+      {packagingCampaigns.map(rule => {
+        const active = packagingCampaign?.key === rule.key;
+        const amount = Math.min(grossPackagingFee.amount, rule.takeoutPackagingDiscount ?? 0);
+        return (
+          <button key={rule.key} type="button" data-pos-packaging-campaign={rule.key}
+            className={active ? "is-active" : ""} aria-pressed={active} disabled={saving || printBusy}
+            onClick={() => {
+              setPackagingCampaignKey(active ? "" : rule.key);
+              if (!active && !rule.allowCouponCombination) setSelectedCouponId("");
+            }}>
+            {rule.name} · {t("容器代割引")} −{formatYen(amount)}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
   const campaignsAvailable = simpleMode && !offlineCheckoutOnly && !selectedTableCheckout;
-  const activeCampaigns = campaignsAvailable ? posSettings.discountPresets.filter(preset =>
+  const activeCampaigns = campaignsAvailable ? bowlCampaignRules.filter(preset =>
     isPosCampaignActive(preset, discountNow) && Number.isSafeInteger(preset.minimumSubtotal ?? 0)
     && (preset.minimumSubtotal ?? (preset.campaignBasis === "bowl_choice" ? -1 : 0)) >= 0
   ) : [];
@@ -3527,8 +3647,9 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     }
     return { preset, benefit, condition, target, ...result };
   });
-  const campaignShortcutState = campaignRows.some(row => row.state === "select") ? "select"
-    : campaignRows.some(row => row.state === "applied") ? "applied" : undefined;
+  const hasSelectablePackagingCampaign = Boolean(packagingCampaignButtons && !packagingCampaign);
+  const campaignShortcutState = hasSelectablePackagingCampaign || campaignRows.some(row => row.state === "select") ? "select"
+    : packagingCampaign || campaignRows.some(row => row.state === "applied") ? "applied" : undefined;
 
   const campaignPanel = (
     <section className="store-pos-simple-promotions" data-pos-campaigns aria-label={t("キャンペーン")}>
@@ -3544,7 +3665,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
               </li>
             ))}
           </ul>
-        ) : <p>{t("実施中のキャンペーンはありません。")}</p>}
+        ) : !packagingCampaignButtons ? <p>{t("実施中のキャンペーンはありません。")}</p> : null}
+      {campaignsAvailable && !simplePaymentOpen ? packagingCampaignButtons : null}
 
       {enabledDiscountPresets.length ? (
         <details className="store-pos-simple-manual-discount">
@@ -3841,17 +3963,17 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
               <div className="store-pos-empty">POS で販売できる商品がありません。</div>
             ) : (
               <div className="store-pos-item-grid">
-                {visibleItems.map((item) => (
-                  <button key={item.id} className="store-pos-item-button" type="button" onClick={() => beginItemSelection(item)}
-                    disabled={!canUseRegister || saving || printBusy || menuBlocksCurrentOrder || hasPendingCheckout || (sharedTakeout && item.counterTakeoutRestricted === true)}>
-                    {item.imageUrl ? <img src={item.imageUrl} alt="" /> : <span className="store-pos-image-empty">F1</span>}
-                    <div className="store-pos-item-info">
-                      <span>{item.category || item.brandName}</span>
-                      <strong>{item.name}</strong>
-                      <em>{formatWeightPrice(item, useLocalMenu) || `${formatYen(getMenuDisplayPrice(item))}${posSettings.priceTaxMode === "tax_excluded" ? " 税込" : ""}`}</em>
-                      {sharedTakeout && item.counterTakeoutRestricted === true ? <small>{t("店内のみ")}</small> : null}
+                {productTiles.map((tile) => "item" in tile ? renderProductTile(tile.item) : (
+                  <details key={`${selectedStoreId}:${tile.brandId}:${tile.group}`} className={productGroupStyles.group} data-pos-product-group={tile.group}>
+                    <summary className={productGroupStyles.toggle}>
+                      <span className={productGroupStyles.label}>{t(tile.label)}</span>
+                      <small>{tile.items.length} {t("件")}</small>
+                      <ChevronDown size={18} aria-hidden="true" />
+                    </summary>
+                    <div className={`store-pos-item-grid ${productGroupStyles.items}`}>
+                      {tile.items.map(renderProductTile)}
                     </div>
-                  </button>
+                  </details>
                 ))}
               </div>
             )}
@@ -4061,12 +4183,12 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                   className={paymentMethod === option.value ? "is-active" : ""}
                   type="button"
                   aria-pressed={paymentMethod === option.value}
-                  disabled={offlineCheckoutOnly && option.value !== "cash"}
+                  disabled={saving || (offlineCheckoutOnly && option.value !== "cash")}
                   onClick={() => setPaymentMethod(option.value)}
                   title={offlineCheckoutOnly && option.value !== "cash" ? "オフライン中は現金のみ利用できます" : undefined}
                 >
                   <Icon size={18} aria-hidden="true" />
-                  <span>{option.value === "card" ? getPaymentDisplayLabel(option.value) : option.label}</span>
+                  <span>{option.value === "card" ? `${t(option.label)} · ${getPaymentDisplayLabel(option.value)}` : t(option.label)}</span>
                 </button>
               );
             })}
@@ -4104,6 +4226,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
               <span>{campaignGifts.map(gift => gift.name).join(" / ")} · {formatYen(0)}</span>
             </div>
           ) : null}
+          {!simpleMode || simplePaymentOpen ? packagingCampaignButtons : null}
           <div className={simpleMode ? `store-pos-total ${checkoutStyles.simpleTotals}` : "store-pos-total"}>
             {selectedTableCheckout ? (
               <>
@@ -4114,8 +4237,16 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
               </>
             ) : (
               <>
-                <span>{simpleMode || posSettings.priceTaxMode === "tax_excluded" ? "小計" : "合計"}</span>
+                <span>{simpleMode || packagingFee || posSettings.priceTaxMode === "tax_excluded" ? t("小計") : t("合計")}</span>
                 <strong>{formatYen(subtotal)}</strong>
+                {packagingFee ? <>
+                  <span>{t(posPackagingFeeName)} · {packagingFee.quantity} × {formatYen(packagingFee.unitAmount)}</span>
+                  <strong data-pos-packaging-fee>{formatYen(packagingFee.amount)}</strong>
+                  {packagingFee.discount ? <>
+                    <small>{packagingFee.discount.name} · {t("容器代割引")}</small>
+                    <small>−{formatYen(packagingFee.discount.amount)}</small>
+                  </> : null}
+                </> : null}
                 {posDiscountAmount ? (
                   <>
                     <span>{selectedDiscountPreset?.name || "割引"}</span>
@@ -4128,16 +4259,20 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                     <strong className="is-discount">-{formatYen(couponDiscountAmount)}</strong>
                   </>
                 ) : null}
-                {counterTax?.taxBreakdown.length ? counterTax.taxBreakdown.map(bucket => <Fragment key={bucket.rate}>
+                {checkoutTaxBreakdown?.length ? checkoutTaxBreakdown.map(bucket => <Fragment key={bucket.rate}>
                   <span>{t("内消費税")} {bucket.rate}%</span>
                   <strong className="is-tax" data-pos-tax-rate={bucket.rate}>{formatYen(bucket.taxAmount)}</strong>
                 </Fragment>) : subtotal > 0 ? (
                   <>
                     <span>{t(posSettings.priceTaxMode === "tax_excluded" ? "消費税" : "内消費税")}{!counterTax || taxRate ? ` ${taxRate}%` : ""}</span>
-                    <strong className="is-tax">{formatYen(taxSummary.taxAmount)}</strong>
+                    <strong className="is-tax">{formatYen(checkoutTaxAmount)}</strong>
                   </>
                 ) : null}
-                {!simpleMode && (posSettings.priceTaxMode === "tax_excluded" || posDiscountAmount || couponDiscountAmount) ? (
+                {paymentRoundingAmount > 0 ? <>
+                  <span>{t("端数調整")}</span>
+                  <strong className="is-discount">-{formatYen(paymentRoundingAmount)}</strong>
+                </> : null}
+                {!simpleMode && (packagingFee || posSettings.priceTaxMode === "tax_excluded" || posDiscountAmount || couponDiscountAmount || paymentRoundingAmount) ? (
                   <>
                     <span>お会計</span>
                     <strong>{formatYen(payableAmount)}</strong>
@@ -4273,6 +4408,11 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                     </div>
                     <div>
                       <b>{formatYen(transaction.amount)}</b>
+                      {(transaction.orderType === "eat_in" || transaction.orderType === "takeout") ? (
+                        <span className="store-pos-transaction-order-type" data-pos-transaction-order-type={transaction.orderType}>
+                          {t(getOrderTypeLabel(transaction.orderType))}
+                        </span>
+                      ) : null}
                       <small>{refundingTransactionId === transaction.id ? "返金処理中..." : getTransactionStatusLabel(transaction)}</small>
                     </div>
                   </button>
@@ -4324,6 +4464,13 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                         </div>
                       ) : null}
 
+                      {selectedTransaction.packagingFee ? <div className="store-pos-transaction-cash">
+                        <span>{t(posPackagingFeeName)} · {selectedTransaction.packagingFee.quantity} × {formatYen(selectedTransaction.packagingFee.unitAmount)}</span>
+                        <strong>{formatYen(selectedTransaction.packagingFee.amount)}</strong>
+                        {selectedTransaction.packagingFee.discount ? <small>
+                          {selectedTransaction.packagingFee.discount.name} −{formatYen(selectedTransaction.packagingFee.discount.amount)}
+                        </small> : null}
+                      </div> : null}
                       <div className="store-pos-transaction-items">
                         {(selectedTransaction.items ?? []).map((item) => {
                           const modifiers = [
@@ -4337,6 +4484,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                           const weightLabel = item.measuredQuantity && item.measuredUnitPrice
                             ? `${item.measuredQuantity.toLocaleString("ja-JP", { maximumFractionDigits: 3 })}${item.measuredUnit || "g"} x ${formatYen(item.measuredUnitPrice)}/${item.measuredUnit || "g"}`
                             : "";
+                          const foodAmount = Math.max(0, item.amount - (item.packagingFeeAmount ?? 0));
                           const { canRefund: canRecordItemReturn, hasCouponBenefit, isRefunded: isItemRefunded, paidAmount } = getRefundItemState(item);
                           const isSelectedForRefund = selectedRefundItemIds.includes(item.id);
                           const selectionDisabled = !canRefundSelectedTransaction || refundSaving || isItemRefunded || !canRecordItemReturn;
@@ -4362,7 +4510,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                                 <strong>{item.pickupCode ? `${item.pickupCode} / ` : ""}{item.name}</strong>
                                 {weightLabel ? <small>{weightLabel}</small> : null}
                                 {modifiers.length ? <small>{modifiers.join(" / ")}</small> : null}
-                                <span>{weightLabel ? formatYen(item.amount) : `${formatYen(Math.round(item.amount / Math.max(1, item.quantity)))} x ${item.quantity}`}</span>
+                                <span>{weightLabel ? formatYen(foodAmount) : `${formatYen(Math.round(foodAmount / Math.max(1, item.quantity)))} x ${item.quantity}`}</span>
                                 {item.discountAmount || item.couponDiscountAmount ? (
                                   <small>
                                     {item.discountAmount ? `割引 -${formatYen(item.discountAmount)}` : ""}

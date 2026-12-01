@@ -57,12 +57,14 @@ export function PosCounterMenuPolicySettings({ storeId, active, canManage, block
   }, [active, storeId, refresh]);
 
   const normalizedDraft = normalizePosCounterMenuPolicy(draft);
+  const fee = draft.takeoutContainerFee ?? { enabled: false, unitAmount: 100 };
+  const validFeeAmount = !fee.enabled || (Number.isSafeInteger(fee.unitAmount) && fee.unitAmount >= 1 && fee.unitAmount <= 9999);
   const dirty = Boolean(current && JSON.stringify(current.policy) !== JSON.stringify(normalizedDraft));
   const availableIds = new Set(current?.categories.map(category => category.id) ?? []);
   const unavailableIds = normalizedDraft.standardTaxCategoryIds.filter(id => !availableIds.has(id));
   const canEnable = current?.hasEnabledMenu === true && current.priceTaxMode === "tax_included";
   const editable = Boolean(current?.ready && canManage && canWrite && !blocked && !loading && !saving);
-  const canSave = editable && dirty && (!normalizedDraft.sharedMenuForTakeout || (canEnable && !unavailableIds.length));
+  const canSave = editable && dirty && validFeeAmount && (!normalizedDraft.sharedMenuForTakeout || (canEnable && !unavailableIds.length));
 
   async function save() {
     if (!current || !canSave || savingRef.current) return;
@@ -100,12 +102,29 @@ export function PosCounterMenuPolicySettings({ storeId, active, canManage, block
     {current ? <>
       {!current.ready ? <p className={styles.help}>{t("この設定を保存するには、POS 設定の更新が必要です。")}</p> : null}
       <label className={styles.check}><input type="checkbox" checked={draft.sharedMenuForTakeout} disabled={!editable || (!draft.sharedMenuForTakeout && !canEnable)}
-        onChange={event => setDraft(previous => ({ ...previous, sharedMenuForTakeout: event.target.checked }))} /><span>{t("店頭持ち帰りにも店舗専用メニューを使う")}</span></label>
+        onChange={event => {
+          const enabled = event.target.checked;
+          setDraft(previous => ({ ...previous, sharedMenuForTakeout: enabled,
+            ...(previous.takeoutContainerFee && !enabled ? { takeoutContainerFee: { ...previous.takeoutContainerFee, enabled: false } } : {}) }));
+        }} /><span>{t("店頭持ち帰りにも店舗専用メニューを使う")}</span></label>
       {!current.hasEnabledMenu ? <p className={styles.help}>{t("共用する店内メニューを有効にしてください。")}</p> : null}
       {current.priceTaxMode !== "tax_included" ? <p className={styles.help}>{t("メニューを共用するには「税込価格」を保存してください。")}</p> : null}
       <p className={styles.help}>{t("税区分や税率を変更したときは、税率・販売設定を保存し、この欄を再読み込みしてください。")}</p>
       {draft.sharedMenuForTakeout ? <>
         <div className={styles.rates}><span>{t("店内飲食の税率")} <strong>{current.dineInTaxRate}%</strong></span><span>{t("持ち帰りの基本税率")} <strong>{current.takeoutTaxRate}%</strong></span></div>
+        <fieldset className={styles.categories} disabled={!editable}>
+          <legend>{t("持ち帰り容器代")}</legend>
+          <label className={styles.check}><input type="checkbox" checked={fee.enabled}
+            onChange={event => setDraft(previous => ({ ...previous, takeoutContainerFee: { enabled: event.target.checked, unitAmount: fee.unitAmount } }))} />
+            <span>{t("持ち帰りの麻辣湯に1杯ごとに容器代を加える")}</span>
+          </label>
+          {fee.enabled ? <label>
+            <span>{t("1杯あたりの容器代（税込・円）")}</span>
+            <input type="number" min={1} max={9999} step={1} inputMode="numeric" value={fee.unitAmount || ""}
+              onChange={event => setDraft(previous => ({ ...previous, takeoutContainerFee: { enabled: true, unitAmount: Number(event.target.value) } }))} />
+          </label> : null}
+          <p className={styles.help}>{t("店頭POSのみ。容器代は標準税率10%で、割引・キャンペーン条件の対象外です。")}</p>
+        </fieldset>
         <fieldset className={styles.categories} disabled={!editable}>
           <legend>{t("持ち帰りに標準税率を使う分類")} <strong>{current.dineInTaxRate}%</strong></legend>
           <p className={styles.help}>{t("酒類などの標準税率対象を選択してください。店頭で持ち帰り販売をしない分類は「店内販売のみ」を選びます。")}</p>

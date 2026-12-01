@@ -1,7 +1,7 @@
 "use client";
 
 import { BriefcaseBusiness, CalendarDays, CalendarPlus, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock3, Cloud, CloudFog, CloudLightning, CloudRain, CloudSun, Download, FileText, FileUp, Lightbulb, LogOut, MessageSquare, MessageSquareWarning, PackageCheck, RefreshCw, Search, Settings, Snowflake, Store, Sun, Trash2, Truck, UserCog, WalletCards } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 import type { CSSProperties, FormEvent, MouseEvent } from "react";
 import { MobileNavMenu } from "../components/MobileNavMenu";
@@ -11,7 +11,7 @@ import { useOsTranslation } from "../components/OsTranslationProvider";
 import type { ScheduleDay } from "../../../lib/shift-confirmation";
 import { formatPeriods } from "./schedule/ScheduleConfirmation";
 import { StoreBusinessHoursSection } from "./schedule/StoreBusinessHoursSection";
-import { formatDuration, formatJstTime, getJstMonthLabel } from "../../../lib/timecard";
+import { formatDuration, formatJstTime, getEffectivePayrollSetting, getJstMonthLabel, type TimecardStorePayrollSetting } from "../../../lib/timecard";
 import { getStoreBusinessDayTimeRange, normalizeBusinessHours, type StoreBusinessHours, type WeekdayKey } from "../../../lib/store-business-hours";
 
 type StoreOption = {
@@ -82,20 +82,6 @@ type TimecardEmployee = {
   status: string;
   storeIds: string[];
   storePayrollSettings?: TimecardStorePayrollSetting[];
-};
-
-type TimecardStorePayrollSetting = {
-  storeId: string;
-  payrollEnabled: boolean;
-  employmentType: "hourly" | "monthly";
-  hourlyWage: number | null;
-  monthlySalary: number | null;
-  prescribedMonthlyWorkMinutes?: number | null;
-  commuteAllowancePerWorkday: number;
-  commuteAllowanceMonthlyCap: number | null;
-  validFrom: string;
-  wageValidFrom: string;
-  commuteValidFrom: string;
 };
 
 type ShiftEntry = {
@@ -1181,20 +1167,6 @@ function getShiftEditorPosition(anchor: HTMLElement): ShiftEditorPosition {
   };
 }
 
-function getEffectivePayrollSetting(employee: TimecardEmployee | undefined, storeId: string, workDate: string) {
-  const settings = (employee?.storePayrollSettings ?? [])
-    .filter((setting) => setting.storeId === storeId && setting.wageValidFrom <= workDate)
-    .sort((a, b) => b.wageValidFrom.localeCompare(a.wageValidFrom));
-  return settings[0] ?? employee?.storePayrollSettings?.find((setting) => setting.storeId === storeId);
-}
-
-function getEffectiveCommuteSetting(employee: TimecardEmployee | undefined, storeId: string, workDate: string) {
-  const settings = (employee?.storePayrollSettings ?? [])
-    .filter((setting) => setting.storeId === storeId && setting.commuteValidFrom <= workDate)
-    .sort((a, b) => b.commuteValidFrom.localeCompare(a.commuteValidFrom));
-  return settings[0] ?? employee?.storePayrollSettings?.find((setting) => setting.storeId === storeId);
-}
-
 function getShiftWorkMinutes(shift: ShiftEntry | undefined) {
   if (!shift?.scheduledStart || !shift.scheduledEnd) return 0;
   const start = timeToMinutes(shift.scheduledStart);
@@ -1279,8 +1251,8 @@ function estimateScheduledCost(employee: TimecardEmployee, storeId: string, shif
     workMinutes += shiftWorkMinutes;
     nightMinutes += getShiftNightMinutes(shift);
     overtimeMinutes += Math.max(0, shiftWorkMinutes - scheduledDailyLegalWorkMinutes);
-    const setting = getEffectiveCommuteSetting(employee, storeId, shift.workDate);
-    if (!setting?.payrollEnabled || setting.commuteAllowancePerWorkday <= 0) continue;
+    const setting = getEffectivePayrollSetting(employee, storeId, shift.workDate, "commuteValidFrom");
+    if (!setting || setting.commuteAllowancePerWorkday <= 0 || !getEffectivePayrollSetting(employee, storeId, shift.workDate)?.payrollEnabled) continue;
     const workDates = commuteWorkDatesBySetting.get(setting) ?? new Set<string>();
     workDates.add(shift.workDate);
     commuteWorkDatesBySetting.set(setting, workDates);
@@ -1496,6 +1468,8 @@ export function TimecardPage({
   const [isSavingShift, setIsSavingShift] = useState(false);
   const [isConfirmingPayroll, setIsConfirmingPayroll] = useState(false);
   const [isCreatingPayrollPayment, setIsCreatingPayrollPayment] = useState(false);
+  const [payrollBankProvider, setPayrollBankProvider] = useState("fukuoka");
+  const isDocomoBank = payrollBankProvider === "docomo_smtb";
   const [isPayrollPaymentOpen, setIsPayrollPaymentOpen] = useState(false);
   const [payrollPaymentMessage, setPayrollPaymentMessage] = useState("");
   const [payrollPaymentBatches, setPayrollPaymentBatches] = useState<PayrollPaymentBatch[]>([]);
@@ -2469,25 +2443,31 @@ export function TimecardPage({
     });
     const body = await response.json().catch(() => ({})) as {
       error?: string;
+      employeeName?: string;
       fileName?: string;
       fileContent?: string;
+      fileContentBase64?: string;
       totalAmount?: number;
       transferCount?: number;
       itemErrors?: Array<{ employeeName?: string; alerts?: string[] }>;
       originAlerts?: string[];
     };
-    if (!response.ok || !body.fileName || typeof body.fileContent !== "string") {
+    if (!response.ok || !body.fileName || (typeof body.fileContent !== "string" && typeof body.fileContentBase64 !== "string")) {
       const detail = body.itemErrors?.length
-        ? body.itemErrors.slice(0, 4).map((item) => `${item.employeeName ?? "スタッフ"}: ${(item.alerts ?? []).join("、")}`).join(" / ")
+        ? body.itemErrors.slice(0, 4).map((item) => `${item.employeeName || t("スタッフ")}: ${(item.alerts ?? []).map((alert) => t(alert)).join("、")}`).join(" / ")
         : body.originAlerts?.length
-          ? body.originAlerts.join("、")
+          ? body.originAlerts.map((alert) => t(alert)).join("、")
           : "";
-      setPayrollPaymentMessage(`${body.error ?? "振込ファイルを作成できませんでした。"}${detail ? ` ${detail}` : ""}`);
+      const message = t(body.error ?? "振込ファイルを作成できませんでした。");
+      setPayrollPaymentMessage(`${body.employeeName ? `${body.employeeName}: ` : ""}${message}${detail ? ` ${detail}` : ""}`);
       setIsCreatingPayrollPayment(false);
       return;
     }
 
-    const blob = new Blob([body.fileContent], { type: body.fileName.endsWith(".csv") ? "text/csv;charset=utf-8" : "text/plain;charset=utf-8" });
+    const mediaType = body.fileName.endsWith(".csv") ? "text/csv" : "text/plain";
+    const blob = typeof body.fileContentBase64 === "string"
+      ? new Blob([Uint8Array.from(atob(body.fileContentBase64), (char) => char.charCodeAt(0))], { type: mediaType + ";charset=Shift_JIS" })
+      : new Blob([body.fileContent ?? ""], { type: mediaType + ";charset=utf-8" });
     const url = window.URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -2497,7 +2477,7 @@ export function TimecardPage({
     link.remove();
     window.URL.revokeObjectURL(url);
 
-    setPayrollPaymentMessage(`振込ファイルを作成しました。${body.transferCount ?? 0}件 / ${formatMoney(body.totalAmount ?? 0)}`);
+    setPayrollPaymentMessage(t("振込ファイルを作成しました。{count}件 / {amount}", { count: body.transferCount ?? 0, amount: formatMoney(body.totalAmount ?? 0) }));
     await loadPayrollPaymentBatches(month, selectedStoreId);
     setIsCreatingPayrollPayment(false);
   }
@@ -2633,24 +2613,26 @@ export function TimecardPage({
           {mainView !== "payroll" ? (
           <>
             <MonthNavigator month={month} isLoading={isLoading} onChange={changeTimecardMonth} />
-            <div className="timecard-toolbar timecard-store-toolbar">
-              <label className="store-context-selector is-os is-compact">
-                <span>対象店舗</span>
-                <select value={selectedStoreId} onChange={(event) => {
-                  setSelectedStoreId(event.target.value);
-                  setSelectedCalendarDate("");
-                  setIsCalendarManagerOpen(false);
-                  storeTimecardSelection(month, event.target.value);
-                  setIsShiftMultiSelectMode(false);
-                  setSelectedShiftCells([]);
-                  void loadTimecard(month, event.target.value);
-                }}>
-                  {data?.stores.map((store) => (
-                    <option value={store.id} key={store.id}>{store.name}</option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            {(data?.stores.length ?? 0) > 1 ? (
+              <div className="timecard-toolbar timecard-store-toolbar">
+                <label className="store-context-selector is-os is-compact">
+                  <span>対象店舗</span>
+                  <select value={selectedStoreId} onChange={(event) => {
+                    setSelectedStoreId(event.target.value);
+                    setSelectedCalendarDate("");
+                    setIsCalendarManagerOpen(false);
+                    storeTimecardSelection(month, event.target.value);
+                    setIsShiftMultiSelectMode(false);
+                    setSelectedShiftCells([]);
+                    void loadTimecard(month, event.target.value);
+                  }}>
+                    {data?.stores.map((store) => (
+                      <option value={store.id} key={store.id}>{store.name}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            ) : null}
           </>
           ) : null}
         </header>
@@ -3656,18 +3638,20 @@ export function TimecardPage({
                 </div>
                 <div className="payroll-ledger-search">
                   <MonthNavigator month={month} isLoading={isLoading} onChange={changeTimecardMonth} />
-                  <label className="store-context-selector is-os is-compact">
-                    <span>事業所</span>
-                    <select value={selectedStoreId} onChange={(event) => {
-                      setSelectedStoreId(event.target.value);
-                      storeTimecardSelection(month, event.target.value);
-                      void loadTimecard(month, event.target.value);
-                    }}>
-                      {data?.stores.map((store) => (
-                        <option value={store.id} key={store.id}>{store.name}</option>
-                      ))}
-                    </select>
-                  </label>
+                  {(data?.stores.length ?? 0) > 1 ? (
+                    <label className="store-context-selector is-os is-compact">
+                      <span>事業所</span>
+                      <select value={selectedStoreId} onChange={(event) => {
+                        setSelectedStoreId(event.target.value);
+                        storeTimecardSelection(month, event.target.value);
+                        void loadTimecard(month, event.target.value);
+                      }}>
+                        {data?.stores.map((store) => (
+                          <option value={store.id} key={store.id}>{store.name}</option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
                   <button className="primary-button" type="button" onClick={() => void loadTimecard(month, selectedStoreId)}>
                     検索
                   </button>
@@ -3695,71 +3679,88 @@ export function TimecardPage({
                       <div className="payroll-payment-grid">
                         <label>
                           <span>銀行</span>
-                          <select name="bankProvider" defaultValue="fukuoka">
+                          <select name="bankProvider" value={payrollBankProvider} onChange={(event) => {
+                            setPayrollBankProvider(event.target.value);
+                            setPayrollPaymentMessage("");
+                          }}>
                             <option value="fukuoka">福岡銀行</option>
                             <option value="gmo_aozora">GMOあおぞら</option>
+                            <option value="docomo_smtb">ドコモSMTBネット銀行</option>
                           </select>
                         </label>
                         <label>
                           <span>形式</span>
-                          <select name="fileFormat" defaultValue="zengin">
-                            <option value="zengin">全銀テキスト</option>
-                            <option value="gmo_csv">GMO CSV</option>
+                          <select name="fileFormat" key={isDocomoBank ? "docomo" : "standard"} defaultValue={isDocomoBank ? "docomo_smtb_csv" : "zengin"}>
+                            {isDocomoBank ? <>
+                              <option value="docomo_smtb_csv">銀行指定CSV</option>
+                              <option value="docomo_smtb_zengin">全銀協規定形式</option>
+                            </> : <>
+                              <option value="zengin">全銀テキスト</option>
+                              <option value="gmo_csv">GMO CSV</option>
+                            </>}
                           </select>
                         </label>
                         <label>
                           <span>種別</span>
-                          <select name="transferType" defaultValue="salary">
-                            <option value="salary">給与振込</option>
-                            <option value="bonus">賞与振込</option>
+                          <select name="transferType" key={isDocomoBank ? "docomo" : "standard"} defaultValue={isDocomoBank ? "general" : "salary"}>
+                            {!isDocomoBank && <>
+                              <option value="salary">給与振込</option>
+                              <option value="bonus">賞与振込</option>
+                            </>}
                             <option value="general">総合振込</option>
                           </select>
                         </label>
                         <label>
                           <span>振込指定日</span>
-                          <input name="paymentDate" type="date" defaultValue={getTodayJstDateKey()} />
+                          <input name="paymentDate" type="date" defaultValue={getTodayJstDateKey()} required={isDocomoBank} />
                         </label>
-                        <label>
-                          <span>委託者コード</span>
-                          <input name="companyCode" inputMode="numeric" maxLength={10} placeholder="銀行契約の10桁" />
-                        </label>
-                        <label>
-                          <span>委託者名カナ</span>
-                          <input name="companyName" placeholder="例: FOUNDR1" />
-                        </label>
-                        <label>
-                          <span>出金銀行コード</span>
-                          <input name="debitBankCode" inputMode="numeric" maxLength={4} placeholder="例: 0177" />
-                        </label>
-                        <label>
-                          <span>出金銀行名</span>
-                          <input name="debitBankName" placeholder="例: 福岡銀行" />
-                        </label>
-                        <label>
-                          <span>出金支店コード</span>
-                          <input name="debitBranchCode" inputMode="numeric" maxLength={3} placeholder="例: 200" />
-                        </label>
-                        <label>
-                          <span>出金支店名</span>
-                          <input name="debitBranchName" placeholder="例: 天神町支店" />
-                        </label>
-                        <label>
-                          <span>出金口座種別</span>
-                          <select name="debitAccountType" defaultValue="ordinary">
-                            <option value="ordinary">普通</option>
-                            <option value="current">当座</option>
-                            <option value="savings">貯蓄</option>
-                          </select>
-                        </label>
-                        <label>
-                          <span>出金口座番号</span>
-                          <input name="debitAccountNumber" inputMode="numeric" maxLength={7} placeholder="7桁" />
-                        </label>
-                        <label>
-                          <span>出金口座名義カナ</span>
-                          <input name="debitAccountHolderKana" placeholder="例: FOUNDR1" />
-                        </label>
+                        <Fragment key={payrollBankProvider}>
+                          <label>
+                            <span>委託者コード</span>
+                            <input name="companyCode" inputMode="numeric" maxLength={10} required={isDocomoBank}
+                              pattern={isDocomoBank ? "20[0-9]{8}" : undefined} placeholder={isDocomoBank ? "20で始まる10桁" : "銀行契約の10桁"} />
+                          </label>
+                          <label>
+                            <span>委託者名カナ</span>
+                            <input name="companyName" required={isDocomoBank} maxLength={isDocomoBank ? 40 : undefined} placeholder="例: FOUNDR1" />
+                          </label>
+                          <label>
+                            <span>出金銀行コード</span>
+                            <input name="debitBankCode" readOnly={isDocomoBank} defaultValue={isDocomoBank ? "0038" : ""} inputMode="numeric" maxLength={4} placeholder="例: 0177" />
+                          </label>
+                          {!isDocomoBank && <label>
+                            <span>出金銀行名</span>
+                            <input name="debitBankName" placeholder="例: 福岡銀行" />
+                          </label>}
+                          <label>
+                            <span>出金支店コード</span>
+                            <input name="debitBranchCode" inputMode="numeric" required={isDocomoBank} pattern={isDocomoBank ? "[0-9]{3}" : undefined} maxLength={3} placeholder={isDocomoBank ? "例: 106" : "例: 200"} />
+                          </label>
+                          {!isDocomoBank && <label>
+                            <span>出金支店名</span>
+                            <input name="debitBranchName" placeholder="例: 天神町支店" />
+                          </label>}
+                          <label>
+                            <span>出金口座種別</span>
+                            <select name="debitAccountType" defaultValue="ordinary">
+                              <option value="ordinary">普通</option>
+                              {!isDocomoBank && <>
+                                <option value="current">当座</option>
+                                <option value="savings">貯蓄</option>
+                              </>}
+                            </select>
+                          </label>
+                          <label>
+                            <span>出金口座番号</span>
+                            <input name="debitAccountNumber" inputMode="numeric" required={isDocomoBank} pattern={isDocomoBank ? "[0-9]{7}" : undefined} maxLength={7} placeholder="7桁" />
+                          </label>
+                          {!isDocomoBank && <label>
+                            <span>出金口座名義カナ</span>
+                            <input name="debitAccountHolderKana" placeholder="例: FOUNDR1" />
+                          </label>}
+                        </Fragment>
                       </div>
+                      {isDocomoBank && <p className="payroll-payment-message">銀行営業日を指定し、法人サイトの「総合振込」でファイルをアップロードしてください。</p>}
                       <div className="payroll-payment-actions">
                         <button className="secondary-button" type="submit" disabled={!canCreatePayrollPaymentFile || isCreatingPayrollPayment}>
                           <Download size={16} />

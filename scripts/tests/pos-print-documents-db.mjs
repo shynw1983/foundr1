@@ -209,6 +209,38 @@ try {
   await json(await claim(futureDoc, { transport: 'relay', relayOwner })); const futureNative = await nativeClaim(); assert.ok(futureNative); assert.equal(futureNative.id, (await current(futureDoc.id)).relay_job_id); await nativeAck(futureNative);
   groups.push({ name: 'ineligible-unknown-stays-visible-physical-close-is-idempotent-fences-old-native-token-and-unblocks-next-valid-job', passed: true, noPaperOnClose: true, noFinancialChange: true });
 
+  const queueSale = await sale({ printMode: 'auto', relayOwner });
+  const queueDocs = await orderDocs(queueSale.orderId);
+  const interrupted = await nativeClaim();
+  assert.equal(interrupted?.id, queueDocs[0].relay_job_id);
+  assert.equal(await nativeClaim(), null, 'An active send still serializes the store relay queue');
+  await nativeAck(interrupted, 'uncertain');
+  const next = await nativeClaim();
+  assert.equal(next?.id, queueDocs[1].relay_job_id, 'The next document must proceed while the old ticket awaits review');
+  await nativeAck(next);
+  assert.equal((await json(await getQueue())).documents.find(doc => doc.id === queueDocs[0].id).state, 'uncertain');
+  await json(await claim(await current(queueDocs[0].id), { transport: 'relay', relayOwner, reprint: true }), 409);
+
+  const secondStation = uuid(nextId++), otherStation = uuid(nextId++);
+  await db.query('insert into store_relay_stations(id,store_id,name,enabled,print_enabled) values($1,$2,$3,true,true),($4,$5,$6,true,true)',
+    [secondStation, ids.store, 'Other register', otherStation, ids.other, 'Different store']);
+  const otherSending = uuid(nextId++), otherStoreSending = uuid(nextId++);
+  for (const [id, stationId, storeId] of [[otherSending, secondStation, ids.store], [otherStoreSending, otherStation, ids.other]]) {
+    await db.query(`insert into store_relay_print_jobs(id,station_id,store_id,document_key,sequence,kind,payload,state,claimed_at)
+      values($1::uuid,$2,$3,$1::uuid::text,0,'test','{}'::jsonb,'sending',clock_timestamp())`, [id, stationId, storeId]);
+  }
+  assert.equal(await nativeClaim(), null, 'A concurrent send on another register in the same store holds the send slot');
+  await db.query("update store_relay_print_jobs set claimed_at=now()-interval '3 minutes' where id in ($1,$2)", [otherSending, otherStoreSending]);
+  const resumed = await nativeClaim();
+  assert.equal(resumed?.id, queueDocs[2].relay_job_id);
+  await nativeAck(resumed);
+  const relayState = async id => (await db.query('select state from store_relay_print_jobs where id=$1', [id])).rows[0].state;
+  assert.equal(await relayState(otherSending), 'uncertain', 'An abandoned send elsewhere in the store moves to review');
+  assert.equal(await relayState(otherStoreSending), 'sending', 'A claim may not change the queue of another store');
+  assert.equal(await relayState(interrupted.id), 'uncertain', 'Continuing the queue does not replay or close the unknown ticket');
+  await cancelRelayTestBacklog();
+  groups.push({ name: 'relay-unknown-does-not-block-next-ticket-active-sends-serialize-store-stale-sends-recover-and-store-scope-holds', passed: true });
+
   const expiredRelaySale = await sale({ printMode: 'deferred', relayOwner }), expiredRelayDoc = (await orderDocs(expiredRelaySale.orderId)).find(doc => doc.kind === 'kitchen');
   await json(await claim(expiredRelayDoc, { transport: 'relay', relayOwner })); const expiredNative = await nativeClaim(); assert.ok(expiredNative);
   await db.query('update order_production_tasks set handed_off_at=now() where order_item_id=$1', [expiredRelayDoc.item_id]);
@@ -246,6 +278,67 @@ try {
     state.failPattern = null; assert.ok(failure, 'Injected persistence failure must fail checkout'); assert.deepEqual(await counts(), before, 'No partial paid order, item, task, ledger or relay job may survive');
   }
   groups.push({ name: 'item-or-document-persistence-failure-rolls-back-entire-paid-order-and-ledger-transaction', passed: true });
+
+  const tomatoId = uuid(9001), noodleGroupId = uuid(9002), noodleId = uuid(9003);
+  await db.query(`insert into menu_options(id,option_group_id,option_key,name,price_delta) values($1,$2,'tomato','濃厚トマトスープ',0)`, [tomatoId, ids.optionGroup]);
+  await db.query(`insert into menu_option_groups(id,brand_id,menu_catalog_item_id,group_key,name,selection_type) values($1,$2,$3,'noodles','麺','quantity')`, [noodleGroupId, ids.brand, ids.menu]);
+  await db.query(`insert into menu_options(id,option_group_id,option_key,name,price_delta) values($1,$2,'glass','板春雨50g',0)`, [noodleId, noodleGroupId]);
+  await configurePrinter({ bowlTickets: { kitchen: { template: { standardSoup: { groupId: ids.optionGroup, optionId: ids.option }, quantityHighlightGroupIds: [noodleGroupId] } } } });
+  const emphasisSale = await sale({ relayOwner, items: [{ ...f.baseBody.items[0], selectedOptions: [
+    { groupId: ids.optionGroup, optionIds: [tomatoId] },
+    { groupId: noodleGroupId, optionIds: [noodleId, noodleId] }
+  ] }] });
+  const emphasisDocs = await orderDocs(emphasisSale.orderId);
+  const emphasisKitchen = emphasisDocs.find(doc => doc.kind === 'kitchen');
+  assert.deepEqual(emphasisKitchen.payload.order.items[0].optionRows, [
+    { text: 'スープ変更：濃厚トマトスープ', emphasis: 'soup' },
+    { text: '板春雨50g', quantityPrefix: 2, quantityLabelPrefix: '麺: ' }
+  ]);
+  assert.ok(emphasisDocs.filter(doc => doc.kind !== 'kitchen').every(doc => doc.payload.order.items.every(item => !item.optionRows)));
+  await configurePrinter();
+  await cancelRelayTestBacklog();
+  await json(await claim(emphasisKitchen, { transport: 'relay', relayOwner }));
+  const claimAfterReconfiguration = await nativeClaim();
+  assert.equal(claimAfterReconfiguration.id, (await current(emphasisKitchen.id)).relay_job_id);
+  assert.deepEqual(claimAfterReconfiguration.payload.order.items, emphasisKitchen.payload.order.items);
+  await nativeAck(claimAfterReconfiguration);
+  groups.push({ name: 'kitchen-emphasis-persists-from-real-checkout-and-is-immutable-after-settings-change', passed: true });
+
+  const sideSale = await sale({ printMode: 'deferred', relayOwner });
+  const bowlKitchen = (await orderDocs(sideSale.orderId)).find(doc => doc.kind === 'kitchen');
+  const noodleIdForPrint = uuid(nextId++);
+  await db.query(`insert into store_customer_order_items(id,order_id,item_name,quantity,sort_order) values($1,$2,'板春雨50g',2,1)`, [noodleIdForPrint, sideSale.orderId]);
+  await db.query(`update store_customer_orders set customer_summary=jsonb_set(customer_summary,'{items}',(customer_summary->'items') || '[{"posTicketMode":"kitchen_only"}]'::jsonb) where id=$1`, [sideSale.orderId]);
+  const sideSettings = load('lib/pos-printer.ts').normalizePosPrinterSettings({ enabled: true, receiptEnabled: true, kitchenEnabled: false, receiptPrinter: printConnection });
+  const { buildPosPrintDocumentSnapshots } = load('lib/pos-print-document-builder.ts');
+  const [sideSnapshot] = buildPosPrintDocumentSnapshots(sideSettings, 'Fixture', {
+    pickupCode: sideSale.pickupCode, orderType: 'eat_in', paymentMethod: 'cash',
+    amount: 400, subtotalAmount: 400, taxAmount: 36, taxRate: 10, discountAmount: 0, couponDiscountAmount: 0,
+    cashTenderedAmount: 400, cashChangeAmount: 0, receiptRequested: false, note: '', memberLanguage: 'ja'
+  }, [{ ...f.baseBody.items[0], fulfillmentMode: 'prepare', posTicketMode: 'kitchen_only', productionType: 'item',
+    orderItemId: noodleIdForPrint, brandId: ids.brand, brandName: 'まぁ麻', name: '板春雨50g',
+    quantity: 2, amount: 400, measuredQuantity: null, measuredUnit: '', selectedOptions: [] }], [], 'deferred');
+  const writes = load('lib/pos-print-document-ledger.ts').posPrintSnapshotWrites({
+    storeId: ids.store, orderId: sideSale.orderId, mode: 'deferred',
+    snapshots: [{ ...sideSnapshot, sequence: 4 }], employeeId: ids.employee
+  });
+  await f.sql.transaction(writes);
+  const sideKitchen = (await orderDocs(sideSale.orderId)).find(doc => doc.document_key.startsWith('standalone-kitchen:'));
+  assert.ok(sideKitchen);
+  await db.query('update order_production_tasks set handed_off_at=now() where order_item_id=$1', [bowlKitchen.item_id]);
+  await db.query("update store_customer_order_items set refund_status='refunded',refunded_quantity=1 where id=$1", [bowlKitchen.item_id]);
+  const sideQueue = await json(await getQueue(`orderId=${sideSale.orderId}`));
+  assert.equal(sideQueue.documents.find(doc => doc.id === sideKitchen.id).eligible, true);
+  await json(await claim(sideKitchen, { transport: 'relay', relayOwner }));
+  const sideNative = await nativeClaim();
+  assert.equal(sideNative.id, (await current(sideKitchen.id)).relay_job_id);
+  assert.deepEqual(sideNative.payload.order.items.map(item => [item.name, item.quantity]), [['板春雨50g', 2]]);
+  await nativeAck(sideNative);
+  await db.query('update store_customer_order_items set refunded_quantity=1 where id=$1', [noodleIdForPrint]);
+  const refundedSide = (await json(await getQueue(`orderId=${sideSale.orderId}`))).documents.find(doc => doc.id === sideKitchen.id);
+  assert.equal(refundedSide.eligible, false);
+  await json(await claim(await current(sideKitchen.id), { reprint: true, physicalConfirmed: true }), 409);
+  groups.push({ name: 'side-kitchen-relay-survives-sibling-bowl-handoff-and-refund-but-blocks-changed-side-quantity', passed: true });
 
   const paths = ['app/api/store/pos/route.ts', 'app/api/store/pos/transactions/route.ts', 'app/api/store/pos/print-documents/route.ts', 'lib/pos-print-document-ledger.ts', 'lib/pos-print-document-builder.ts', 'lib/pos-print-document-contract.ts', 'app/api/store/device-relay/route.ts', 'app/api/store/device-relay/agent/route.ts', 'lib/store-relay-print-policy.ts', 'db/migrations/20261020_pos_print_documents.sql'];
   const hashes = Object.fromEntries(await Promise.all(paths.map(async file => [file, createHash('sha256').update(await readFile(resolve(source, file))).digest('hex')])));

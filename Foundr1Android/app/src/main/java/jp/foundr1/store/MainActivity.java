@@ -65,6 +65,7 @@ public class MainActivity extends Activity {
     private static final int STARTUP_PERMISSION_REQUEST = 1005;
     private static final int INSTALL_PERMISSION_REQUEST = 1006;
     private static final int DOWNLOAD_PERMISSION_REQUEST = 1007;
+    private static final String OS_MOBILE_PACKAGE = "jp.foundr1.os.mobile";
     private static final String NOTIFICATION_CHANNEL_ID = "foundr1_store_orders";
     private static final long APP_UPDATE_CHECK_INTERVAL_MS = 60L * 60L * 1000L;
 
@@ -143,7 +144,14 @@ public class MainActivity extends Activity {
         webView.addJavascriptInterface(new Foundr1CalendarBridge(), "Foundr1Calendar");
         webView.addJavascriptInterface(new Foundr1DownloadsBridge(), "Foundr1Downloads");
         invokeStoreOrderPush("attach", new Class<?>[] { android.app.Activity.class, WebView.class }, this, webView);
+        invokeOsOrderPush("attach", new Class<?>[] { Activity.class, WebView.class }, this, webView);
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                invokeOsOrderPush("onPageStarted", new Class<?>[] { Context.class, String.class }, MainActivity.this, url);
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
@@ -239,6 +247,15 @@ public class MainActivity extends Activity {
             Class.forName("jp.foundr1.store.StoreOrderPush").getMethod(method, types).invoke(null, args);
         } catch (ReflectiveOperationException ignored) {
             // Other app flavors do not include the phone notification module.
+        }
+    }
+
+    private void invokeOsOrderPush(String method, Class<?>[] types, Object... args) {
+        if (!OS_MOBILE_PACKAGE.equals(getPackageName()) && !"jp.foundr1.store".equals(getPackageName())) return;
+        try {
+            Class.forName("jp.foundr1.store.OsOrderPush").getMethod(method, types).invoke(null, args);
+        } catch (ReflectiveOperationException error) {
+            android.util.Log.w("Foundr1OsPush", "OS notification bridge failed");
         }
     }
 
@@ -385,7 +402,8 @@ public class MainActivity extends Activity {
             permissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
             permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
         }
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (!OS_MOBILE_PACKAGE.equals(getPackageName()) && Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             permissions.add(Manifest.permission.POST_NOTIFICATIONS);
         }
         if (!permissions.isEmpty()) {
@@ -457,6 +475,7 @@ public class MainActivity extends Activity {
                 reader.close();
 
                 JSONObject payload = new JSONObject(json.toString());
+                if (OS_MOBILE_PACKAGE.equals(getPackageName()) && !OS_MOBILE_PACKAGE.equals(payload.optString("packageName"))) return;
                 int latestVersionCode = payload.optInt("versionCode", 0);
                 int currentVersionCode = getCurrentVersionCode();
                 if (latestVersionCode <= currentVersionCode || latestVersionCode <= lastPromptedVersionCode) return;
@@ -488,6 +507,7 @@ public class MainActivity extends Activity {
 
     private String getAppKey() {
         String packageName = getPackageName();
+        if (OS_MOBILE_PACKAGE.equals(packageName)) return "os-mobile";
         if (packageName.endsWith(".store")) return "store";
         if (packageName.endsWith(".os")) return "os";
         if (packageName.endsWith(".member")) return "member";
@@ -725,6 +745,7 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        invokeOsOrderPush("onPermissionResult", new Class<?>[] { Activity.class, int.class }, this, requestCode);
         if (requestCode == 7341) {
             try {
                 Class.forName("jp.foundr1.store.StoreAndBleScale")

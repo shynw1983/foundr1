@@ -56,6 +56,8 @@ The web app currently sends:
 
 The payload version is `1`. Keep Android parsing tolerant of unknown fields so POS templates can evolve. Android should rasterize `test`, `receipt`, and `kitchen` jobs through the same bitmap path so CJK output is consistent across OS test prints, POS receipts, and kitchen tickets.
 
+Per-bowl kitchen tickets can identify the standard soup option and the groups whose repeated choices need a larger count. Both are saved by menu ID in the kitchen ticket template under POS printing settings. The order's saved option rows respect existing group visibility. The optional `order.items[].optionRows` carries the changed-soup style and repeated quantity for Store 0.2.38 or later. The existing `options` labels retain the same information for older apps. Direct printing, relay delivery, and reprinting use the content captured for the bowl.
+
 Kitchen jobs also include `kitchenTicketTemplate`. Its block editor uses:
 
 - `blockOrder`: `title`, `store`, `pickup`, `orderType`, `items`, `note`, `message`, and `timestamp`.

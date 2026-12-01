@@ -8650,7 +8650,9 @@ body :where(
 .staff-payroll-deductions .staff-tax-select input,
 .staff-payroll-deductions .staff-tax-select select {
   min-height: 40px;
+  min-width: 0;
   width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 0 10px;
@@ -8658,6 +8660,12 @@ body :where(
   color: var(--ink);
   font: inherit;
   font-weight: 750;
+}
+
+.staff-tax-select .staff-field-help {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .staff-payroll-deductions input[type="checkbox"] {
@@ -17334,6 +17342,10 @@ body :where(
   font-weight: 400;
 }
 
+.customer-display-discount.customer-display-rounding span {
+  grid-column: 1;
+}
+
 .customer-display-discount strong,
 .customer-display-discount b {
   min-width: 0;
@@ -17738,6 +17750,21 @@ body :where(
 .store-pos-transaction-list strong {
   font-size: 13px;
   font-weight: 650;
+}
+
+.store-pos-transaction-list .store-pos-transaction-order-type {
+  justify-self: start;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #e6f2eb;
+  color: #245a47;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.store-pos-transaction-list .store-pos-transaction-order-type[data-pos-transaction-order-type="takeout"] {
+  background: #fff2df;
+  color: #80511a;
 }
 
 .store-pos-transaction-list b {
@@ -20641,6 +20668,31 @@ body:has(.store-courier-display) .floating-feedback {
   color: var(--ink);
   font-size: 13px;
   font-weight: 900;
+}
+
+.pos-admin-payment-rounding {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  min-width: 0;
+}
+
+.pos-admin-payment-rounding small {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+
+.pos-admin-tax-grid .pos-admin-payment-rounding label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+}
+
+.pos-admin-tax-grid .pos-admin-payment-rounding input {
+  width: 18px;
+  height: 18px;
 }
 
 .pos-admin-tax-footer {
@@ -24629,26 +24681,12 @@ body:has(.store-courier-display) .floating-feedback {
   display: grid;
   gap: 8px;
   min-width: 0;
-  overflow-x: auto;
 }
 
-.pos-reconciliation-head,
 .pos-reconciliation-row {
   display: grid;
-  grid-template-columns: minmax(220px, 1.2fr) repeat(5, minmax(112px, 0.7fr));
-  gap: 10px;
-  align-items: center;
-  min-width: 820px;
-}
-
-.pos-reconciliation-head {
-  padding: 0 12px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 900;
-}
-
-.pos-reconciliation-row {
+  gap: 12px;
+  min-width: 0;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 12px;
@@ -24663,9 +24701,7 @@ body:has(.store-courier-display) .floating-feedback {
 
 .pos-reconciliation-row strong,
 .pos-reconciliation-row small,
-.pos-reconciliation-row em,
-.pos-reconciliation-row span,
-.pos-reconciliation-row b {
+.pos-reconciliation-row em {
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -24683,17 +24719,42 @@ body:has(.store-courier-display) .floating-feedback {
   font-weight: 750;
 }
 
-.pos-reconciliation-row span,
-.pos-reconciliation-row b {
+.pos-reconciliation-amounts {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px 12px;
+  margin: 0;
+}
+
+.pos-reconciliation-amounts > div {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pos-reconciliation-amounts dt {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pos-reconciliation-amounts dd {
+  margin: 0;
   color: var(--ink);
-  font-size: 13px;
-  font-weight: 900;
+  font-size: 15px;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.pos-reconciliation-difference[data-variance="true"] dd {
+  color: var(--red);
 }
 
 .pos-reconciliation-detail {
-  grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap: 10px;
   border-top: 1px solid var(--line);
   padding-top: 10px;
@@ -41632,16 +41693,11 @@ body:has(.store-courier-display) .floating-feedback {
     align-items: flex-start;
   }
 
-  .pos-reconciliation-head {
-    display: none;
+  .pos-reconciliation-amounts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .pos-reconciliation-row {
-    grid-template-columns: 1fr 1fr;
-    min-width: 0;
-  }
-
-  .pos-reconciliation-row > div {
+  .pos-reconciliation-difference {
     grid-column: 1 / -1;
   }
 

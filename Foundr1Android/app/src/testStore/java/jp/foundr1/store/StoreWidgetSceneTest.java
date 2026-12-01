@@ -60,7 +60,15 @@ public class StoreWidgetSceneTest {
     }
     public static class ConfigActivity extends InventoryWidgetConfigActivity {
         static boolean scenesUnavailable;
-        @Override void loadStores() {} // Prevent configuration discovery from using a live account.
+        static boolean savedStoreUnavailable;
+        @Override JSONArray readStoreList(String session) throws Exception {
+            JSONArray choices = new JSONArray();
+            if (!savedStoreUnavailable) choices.put(new JSONObject().put("id", "store").put("name", "清水店"));
+            return choices.put(new JSONObject().put("id", "other").put("name", "別店"));
+        }
+        @Override JSONArray readBrandList(String store, String session) throws Exception {
+            return new JSONArray().put(new JSONObject().put("id", "brand-" + store).put("name", "brand-" + store));
+        }
         @Override JSONObject readDeviceList(String store, String session) throws Exception {
             return new JSONObject().put("devices", new JSONArray().put(device()));
         }
@@ -103,6 +111,7 @@ public class StoreWidgetSceneTest {
                 .put(new JSONObject().put("key", "333333333333333333333333").put("name", "ロールスクリーン").put("kind", "shade"))
                 .put(new JSONObject().put("key", "444444444444444444444444").put("name", "入口ドア").put("kind", "lock")));
         run = null; responseStatus = "completed"; sendFailure = ""; ConfigActivity.scenesUnavailable = false;
+        ConfigActivity.savedStoreUnavailable = false;
     }
     private Intent intent() {
         return new Intent(context, RecordingActivity.class).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7)
@@ -297,10 +306,28 @@ public class StoreWidgetSceneTest {
         assertEquals(OTHER, StoreWidgetDevicesData.slot(context, 7, 0).getString("key"));
         assertEquals("sun", StoreWidgetDevicesData.slot(context, 7, 0).getString("icon"));
     }
+    @Test public void configurationCanRebindAfterSavedStoreBecomesUnavailable() throws Exception {
+        ConfigActivity.savedStoreUnavailable = true;
+        try (ActivityController<ConfigActivity> controller = Robolectric.buildActivity(ConfigActivity.class,
+            new Intent(context, ConfigActivity.class).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7)).setup().visible()) {
+            View root = controller.get().getWindow().getDecorView();
+            java.util.List<Spinner> choices = new java.util.ArrayList<>();
+            spinners(root, choices);
+            Spinner store = choices.get(1), brands = choices.get(2);
+            Button save = (Button)find(root, "保存 / 保存する");
+            await(() -> store.isEnabled() && store.getCount() == 2);
+            assertEquals(0, store.getSelectedItemPosition());
+            assertFalse(save.isEnabled());
+            store.setSelection(1);
+            await(() -> save.isEnabled() && brands.getCount() == 2);
+            assertEquals("brand-other", brands.getItemAtPosition(1).toString());
+            assertEquals("store", InventoryWidgetProvider.storeId(context, 7));
+        }
+    }
     @Test public void configurationListsBothTypesAndPreservesSceneDuringPartialFailure() throws Exception {
         try (ActivityController<ConfigActivity> controller = Robolectric.buildActivity(ConfigActivity.class,
-            new Intent(context, ConfigActivity.class).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7)).setup()) {
-            ConfigActivity a = controller.get(); a.loadDevices("store");
+            new Intent(context, ConfigActivity.class).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7)).setup().visible()) {
+            ConfigActivity a = controller.get();
             java.util.List<Spinner> list = new java.util.ArrayList<>(); spinners(a.getWindow().getDecorView(), list);
             Spinner first = list.get(list.size() - 4), second = list.get(list.size() - 3);
             await(() -> first.isEnabled() && first.getCount() == 3);
@@ -324,7 +351,7 @@ public class StoreWidgetSceneTest {
             StoreWidgetScenePolicy.binding(afternoon), StoreWidgetScenePolicy.binding(closing));
         try (ActivityController<ConfigActivity> controller = Robolectric.buildActivity(ConfigActivity.class,
             new Intent(context, ConfigActivity.class).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, 7)).setup().visible()) {
-            ConfigActivity a = controller.get(); a.loadDevices("store");
+            ConfigActivity a = controller.get();
             java.util.List<Spinner> list = new java.util.ArrayList<>(); spinners(a.getWindow().getDecorView(), list);
             Spinner[] slots = list.subList(list.size() - 4, list.size()).toArray(new Spinner[0]);
             await(() -> slots[0].isEnabled() && slots[0].getCount() == 5);
@@ -339,7 +366,8 @@ public class StoreWidgetSceneTest {
             ViewGroup content = a.findViewById(android.R.id.content);
             content.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY));
             content.layout(0, 0, 360, 800);
-            ((android.widget.ScrollView)content.getChildAt(0)).fullScroll(View.FOCUS_DOWN);
+            android.widget.ScrollView scroll = (android.widget.ScrollView)content.getChildAt(0);
+            scroll.scrollTo(0, scroll.getChildAt(0).getHeight());
             Button save = (Button)find(content, "保存 / 保存する");
             android.graphics.Rect bounds = new android.graphics.Rect(); save.getDrawingRect(bounds); content.offsetDescendantRectToMyCoords(save, bounds);
             assertTrue(new android.graphics.Rect(0, 0, 360, 800).contains(bounds)); assertTrue(bounds.height() >= 48);

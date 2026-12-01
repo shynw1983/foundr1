@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { canAccessStore, requireOsSession } from "../../../../lib/api-auth";
 import { writeAuditLog } from "../../../../lib/audit-log";
 import { sql } from "../../../../lib/db";
+import { buildDocomoSmtbTransferFile, DocomoSmtbValidationError } from "../../../../lib/docomo-smtb-transfer";
 import {
   buildGmoPayrollCsv,
   buildZenginPayrollFile,
@@ -57,8 +59,9 @@ function normalizeKana(value: string | null | undefined) {
 
 function getFileName(input: { month: string; paymentDate: string; storeName: string; fileFormat: string }) {
   const safeStoreName = input.storeName.replace(/[^\w\u3040-\u30ff\u3400-\u9fff-]+/g, "_").slice(0, 24) || "store";
-  const extension = input.fileFormat === "gmo_csv" ? "csv" : "txt";
-  return `payroll_${input.month}_${input.paymentDate}_${safeStoreName}.${extension}`;
+  const extension = input.fileFormat.endsWith("_csv") ? "csv" : "txt";
+  const bank = input.fileFormat.startsWith("docomo_smtb_") ? "_docomo_smtb" : "";
+  return `payroll_${input.month}_${input.paymentDate}_${safeStoreName}${bank}.${extension}`;
 }
 
 export async function GET(request: Request) {
@@ -111,15 +114,21 @@ export async function POST(request: Request) {
   const storeId = String(body.storeId ?? "");
   const month = String(body.month ?? "");
   const paymentDate = String(body.paymentDate ?? "");
-  const fileFormat = body.fileFormat === "gmo_csv" ? "gmo_csv" : "zengin";
+  const docomoFormat = body.fileFormat === "docomo_smtb_csv" || body.fileFormat === "docomo_smtb_zengin" ? body.fileFormat : null;
+  const docomo = body.bankProvider === "docomo_smtb";
+  const fileFormat = docomoFormat ?? (body.fileFormat === "gmo_csv" ? "gmo_csv" : "zengin");
   const transferType = body.transferType === "bonus" || body.transferType === "general" ? body.transferType : "salary";
-  const bankProvider = body.bankProvider === "gmo_aozora" || body.bankProvider === "fukuoka" ? body.bankProvider : "zengin";
+  const bankProvider = docomo ? "docomo_smtb" : body.bankProvider === "gmo_aozora" || body.bankProvider === "fukuoka" ? body.bankProvider : "zengin";
 
   if (!storeId || !isValidMonth(month) || !isValidDate(paymentDate)) {
     return Response.json({ error: "店舗、月度、振込指定日を指定してください。" }, { status: 400 });
   }
   if (!await canAccessStore(session, storeId)) {
     return Response.json({ error: "この店舗の給与振込ファイルを作成できません。" }, { status: 403 });
+  }
+
+  if (docomo !== Boolean(docomoFormat) || (docomo && body.transferType !== "general")) {
+    return Response.json({ error: "ドコモSMTBネット銀行の指定形式と総合振込を選択してください。" }, { status: 400 });
   }
 
   const confirmations = await sql`
@@ -144,7 +153,7 @@ export async function POST(request: Request) {
     .map((row) => ({
       employeeId: String(row.employeeId ?? ""),
       employeeName: String(row.employeeName ?? ""),
-      amount: Math.round(Number(row.totalPay ?? 0) || 0),
+      amount: docomo ? Number(row.totalPay ?? 0) : Math.round(Number(row.totalPay ?? 0) || 0),
       payrollAlerts: Array.isArray(row.alerts) ? row.alerts.map(String).filter(Boolean) : []
     }))
     .filter((row) => row.employeeId && row.amount > 0);
@@ -181,7 +190,7 @@ export async function POST(request: Request) {
       bankName: employee?.bankName ? String(employee.bankName) : "",
       branchCode: employee?.branchCode ? String(employee.branchCode) : "",
       branchName: employee?.branchName ? String(employee.branchName) : "",
-      accountType: normalizePayrollAccountType(employee?.accountType ? String(employee.accountType) : "ordinary"),
+      accountType: docomo ? String(employee?.accountType ?? "") : normalizePayrollAccountType(String(employee?.accountType ?? "")),
       accountNumber: employee?.accountNumber ? String(employee.accountNumber) : "",
       accountHolderKana: employee?.accountHolderKana ? String(employee.accountHolderKana) : "",
       amount: row.amount,
@@ -190,7 +199,7 @@ export async function POST(request: Request) {
   });
 
   const itemErrors = items
-    .map((item) => ({ item, alerts: validatePayrollTransferItem(item) }))
+    .map((item) => ({ item, alerts: docomo ? item.alerts ?? [] : validatePayrollTransferItem(item) }))
     .filter((result) => result.alerts.length > 0);
   if (itemErrors.length) {
     return Response.json({
@@ -205,30 +214,66 @@ export async function POST(request: Request) {
 
   const origin: PayrollTransferOrigin = {
     companyCode: body.companyCode ?? "0",
-    companyName: normalizeKana(body.companyName) || normalizeKana(String(confirmation.companyName ?? "")),
-    debitBankCode: digits(body.debitBankCode),
+    companyName: docomo ? String(body.companyName ?? "") : normalizeKana(body.companyName) || normalizeKana(String(confirmation.companyName ?? "")),
+    debitBankCode: docomo ? String(body.debitBankCode ?? "") : digits(body.debitBankCode),
     debitBankName: String(body.debitBankName ?? ""),
-    debitBranchCode: digits(body.debitBranchCode),
+    debitBranchCode: docomo ? String(body.debitBranchCode ?? "") : digits(body.debitBranchCode),
     debitBranchName: String(body.debitBranchName ?? ""),
     debitAccountType: normalizePayrollAccountType(body.debitAccountType),
-    debitAccountNumber: digits(body.debitAccountNumber),
-    debitAccountHolderKana: normalizeKana(body.debitAccountHolderKana)
+    debitAccountNumber: docomo ? String(body.debitAccountNumber ?? "") : digits(body.debitAccountNumber),
+    debitAccountHolderKana: docomo ? String(body.companyName ?? "") : normalizeKana(body.debitAccountHolderKana)
   };
-  const originAlerts = validatePayrollTransferOrigin(origin);
+  if (docomo && body.debitAccountType !== "ordinary") {
+    return Response.json({ error: "ドコモSMTBネット銀行の出金口座には普通預金を指定してください。" }, { status: 400 });
+  }
+  const originAlerts = docomo ? [] : validatePayrollTransferOrigin(origin);
   if (originAlerts.length) {
     return Response.json({ error: "出金口座情報を確認してください。", originAlerts }, { status: 409 });
   }
 
-  const fileContent = fileFormat === "gmo_csv"
-    ? buildGmoPayrollCsv(items)
-    : buildZenginPayrollFile({ transferType, paymentDate, origin, items });
+  let file: Buffer | string;
+  if (docomoFormat) {
+    try {
+      file = buildDocomoSmtbTransferFile({ format: docomoFormat, paymentDate, origin, items });
+    } catch (error) {
+      if (error instanceof DocomoSmtbValidationError) {
+        return Response.json({ error: error.message, employeeName: error.employeeName }, { status: 409 });
+      }
+      throw error;
+    }
+    const holidays = await sql`
+      select 1 from business_calendar_events
+      where source_type = 'holiday' and source_key = ${"jp-holiday:" + paymentDate} and is_active
+      limit 1
+    `;
+    if (holidays.length) {
+      return Response.json({ error: "振込指定日には銀行営業日を指定してください。" }, { status: 409 });
+    }
+  } else {
+    file = fileFormat === "gmo_csv" ? buildGmoPayrollCsv(items) : buildZenginPayrollFile({ transferType, paymentDate, origin, items });
+  }
   const fileName = getFileName({ month, paymentDate, storeName: String(confirmation.storeName ?? "store"), fileFormat });
-  const fileSha256 = sha256Hex(fileContent);
+  const fileSha256 = sha256Hex(file);
   const totalAmount = items.reduce((sum, item) => sum + Math.round(Number(item.amount) || 0), 0);
 
-  const batchRows = await sql`
+  const batchId = randomUUID();
+  const itemRows = items.map((item) => ({
+    employee_id: item.employeeId,
+    employee_name: item.employeeName,
+    employee_name_kana: item.employeeNameKana ?? null,
+    bank_code: digits(item.bankCode),
+    bank_name: item.bankName ?? "",
+    branch_code: digits(item.branchCode),
+    branch_name: item.branchName ?? "",
+    account_type: docomo ? item.accountType : normalizePayrollAccountType(item.accountType),
+    account_number: digits(item.accountNumber),
+    account_holder_kana: normalizeKana(item.accountHolderKana),
+    transfer_amount: item.amount,
+    row_alerts: item.alerts ?? []
+  }));
+  await sql.transaction([sql`
     insert into payroll_payment_batches (
-      store_id,
+      id, store_id,
       payroll_confirmation_id,
       payroll_month,
       payment_date,
@@ -251,7 +296,7 @@ export async function POST(request: Request) {
       updated_at
     )
     values (
-      ${storeId},
+      ${batchId}::uuid, ${storeId},
       ${confirmation.id},
       ${month},
       ${paymentDate}::date,
@@ -273,44 +318,19 @@ export async function POST(request: Request) {
       ${session.id},
       now()
     )
-    returning id::text
-  `;
-  const batchId = String(batchRows[0]?.id ?? "");
-
-  for (const item of items) {
-    await sql`
-      insert into payroll_payment_batch_items (
-        batch_id,
-        employee_id,
-        employee_name,
-        employee_name_kana,
-        bank_code,
-        bank_name,
-        branch_code,
-        branch_name,
-        account_type,
-        account_number,
-        account_holder_kana,
-        transfer_amount,
-        row_alerts
-      )
-      values (
-        ${batchId},
-        ${item.employeeId},
-        ${item.employeeName},
-        ${item.employeeNameKana ?? null},
-        ${digits(item.bankCode)},
-        ${item.bankName ?? ""},
-        ${digits(item.branchCode)},
-        ${item.branchName ?? ""},
-        ${normalizePayrollAccountType(item.accountType)},
-        ${digits(item.accountNumber)},
-        ${normalizeKana(item.accountHolderKana)},
-        ${Math.round(Number(item.amount) || 0)},
-        ${JSON.stringify(item.alerts ?? [])}::jsonb
-      )
-    `;
-  }
+  `, sql`
+    insert into payroll_payment_batch_items (
+      batch_id, employee_id, employee_name, employee_name_kana, bank_code, bank_name,
+      branch_code, branch_name, account_type, account_number, account_holder_kana, transfer_amount, row_alerts
+    )
+    select ${batchId}::uuid, d.employee_id, d.employee_name, d.employee_name_kana, d.bank_code, d.bank_name,
+      d.branch_code, d.branch_name, d.account_type, d.account_number, d.account_holder_kana, d.transfer_amount, d.row_alerts
+    from jsonb_to_recordset(${JSON.stringify(itemRows)}::jsonb) as d(
+      employee_id uuid, employee_name text, employee_name_kana text, bank_code text, bank_name text,
+      branch_code text, branch_name text, account_type text, account_number text, account_holder_kana text,
+      transfer_amount numeric, row_alerts jsonb
+    )
+  `]);
 
   await writeAuditLog({
     actorEmployeeId: session.id,
@@ -324,7 +344,7 @@ export async function POST(request: Request) {
   return Response.json({
     batchId,
     fileName,
-    fileContent,
+    ...(typeof file === "string" ? { fileContent: file } : { fileContentBase64: file.toString("base64") }),
     fileSha256,
     totalAmount,
     transferCount: items.length

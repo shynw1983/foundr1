@@ -5,6 +5,10 @@ export function bridgeRealtimeChannel(storeId: string) {
   return `presence-store-bridge-${storeId}`;
 }
 
+export function bridgeWakeChannel(storeId: string) {
+  return `private-store-bridge-wake-${storeId}`;
+}
+
 async function publishBridgeEvent(
   storeId: string,
   eventName: "bridge.command.available" | "bridge.command.updated" | "bridge.status.updated" | "bridge.inventory.updated" | "bridge.inventory.sync.started",
@@ -12,11 +16,13 @@ async function publishBridgeEvent(
 ) {
   const pusher = getPusher();
   if (!pusher || !storeId) return;
-  await pusher.trigger(bridgeRealtimeChannel(storeId), eventName, payload);
+  const channels = [bridgeRealtimeChannel(storeId)];
+  if (eventName === "bridge.command.available") channels.push(bridgeWakeChannel(storeId));
+  await pusher.trigger(channels.length === 1 ? channels[0] : channels, eventName, payload);
   await recordExternalServiceUsage({
     serviceKey: "pusher",
     metricKey: "messages",
-    quantity: 1,
+    quantity: channels.length,
     unit: "count",
     source: "local_bridge_realtime",
     metadata: { storeId, eventName }

@@ -1,11 +1,38 @@
 import { sql } from './db';
 import { readDineInMenus } from './store-dine-in-menu';
-import { normalizeDineInCatalogPricing, resolveDineInItemFulfillmentMode, getDineInLinkedItemDisabledReason, dineInGroupAppliesToItem, dineInOptionAppliesToItem, isLocalDineInOption, type StoreDineInItem, type StoreDineInOption } from './store-dine-in-menu-policy';
+import { normalizeDineInCatalogPricing, resolveDineInItemFulfillmentMode, getDineInLinkedItemDisabledReason, dineInGroupAppliesToItem, dineInOptionAppliesToItem, isLocalDineInOption, dineInUuid, type StoreDineInCategory, type StoreDineInGroup, type StoreDineInItem, type StoreDineInOption } from './store-dine-in-menu-policy';
 import { getPosOptionSelectionRules } from './dine-in-option-selection';
 import type { PosItemFulfillmentMode } from './pos-item-fulfillment';
 import { defaultPosCounterMenuPolicy, getPosCounterItemFlags, type PosCounterMenuPolicy } from './pos-counter-menu-policy';
 
 export type DineInMenuState = Awaited<ReturnType<typeof readDineInMenus>>;
+
+type CounterSideFields = { posProductGroup?: 'noodles' | 'seasonings'; posTicketMode?: 'kitchen_only' };
+
+/** Standalone lines keep their POS product identity, while names and sale prices
+ * come from the same available store option used when building a bowl. */
+function resolveCounterSide<T extends StoreDineInItem>(item: T, category: StoreDineInCategory | undefined, groups: ReadonlyMap<string, StoreDineInGroup>): (T & CounterSideFields) | null {
+  const link = item.variableSchema.posStandaloneSide;
+  if (link === undefined) return category?.posProductGroup === 'seasonings' && item.productionType === 'item' && item.posPricingMode === 'fixed'
+    ? { ...item, fulfillmentMode: 'immediate', posProductGroup: 'seasonings' } : item;
+  if (!link || typeof link !== 'object' || Array.isArray(link) || item.variableSchema.storeDineInOnly !== true ||
+      item.posPricingMode !== 'fixed' || item.productionType !== 'item') return null;
+  const { groupId, optionId, kind } = link as Record<string, unknown>;
+  if (typeof groupId !== 'string' || typeof optionId !== 'string' || !dineInUuid.test(groupId) || !dineInUuid.test(optionId) ||
+      (kind !== 'noodles' && kind !== 'rice')) return null;
+  const group = groups.get(groupId);
+  if (!group || !group.posEnabled || group.brandId !== item.brandId) return null;
+  const option = group.options.find(option => option.id === optionId);
+  if (!option || !Number.isSafeInteger(option.priceDelta) || option.priceDelta < 0) return null;
+  return {
+    ...item, name: option.name, displayNames: option.displayNames,
+    basePrice: option.priceDelta, priceOverride: null, price: option.priceDelta, optionGroupIds: [],
+    ...(kind === 'noodles'
+      ? { posProductGroup: 'noodles' as const, posTicketMode: 'kitchen_only' as const, fulfillmentMode: 'prepare' as const }
+      : { fulfillmentMode: 'immediate' as const,
+        ...(category?.posProductGroup === 'noodles' ? { posProductGroup: 'noodles' as const } : {}) })
+  };
+}
 
 /** Imported choices retain source sellability. Native choices belong only to
  * this trusted store snapshot and never acquire a canonical stock identity. */
@@ -38,6 +65,16 @@ export async function resolveDineInCatalog(storeId: string, state: DineInMenuSta
   const items = eligibleItems.filter(item => item.visible).sort((a, b) => a.sortOrder - b.sortOrder);
   const linkedItems = new Map(eligibleItems.map(item => [item.id, item]));
   const itemSet = new Set(items.map(item => item.id));
+  const finishingRiceOptions = new Set<string>();
+  for (const menu of enabled) {
+    for (const item of menu.catalog.items) {
+      const side = item.variableSchema.posStandaloneSide as { kind?: unknown; groupId?: unknown; optionId?: unknown } | undefined;
+      if (item.variableSchema.storeDineInOnly === true && side?.kind === 'rice'
+          && typeof side.groupId === 'string' && typeof side.optionId === 'string') {
+        finishingRiceOptions.add(`${menu.brandId}:${side.groupId}:${side.optionId}`);
+      }
+    }
+  }
   const optionGroups = enabled.flatMap(menu => menu.catalog.optionGroups
     .filter(group => group.visible && (!group.menuCatalogItemId || itemSet.has(group.menuCatalogItemId)))
     .map(group => ({ ...group, options: group.options.flatMap<StoreDineInOption & { linkedSourceItemId?: string; fulfillmentMode?: PosItemFulfillmentMode; counterStandardTax?: boolean; counterTakeoutRestricted?: boolean }>(option => {
@@ -53,9 +90,13 @@ export async function resolveDineInCatalog(storeId: string, state: DineInMenuSta
       if (isLocalDineInOption(option)) return group.brandId === menu.brandId ? [inheritedTax] : [];
       const source = availableOptions.get(option.sourceOptionId);
       return source?.active && source.available && source.brandId === menu.brandId && source.groupId === (option.sourceGroupId || group.sourceGroupId) ? [inheritedTax] : [];
-    }).sort((a, b) => a.sortOrder - b.sortOrder) })));
+    }).map(option => ({
+      ...option,
+      ...(finishingRiceOptions.has(`${group.brandId}:${group.id}:${option.id}`) ? { finishingTicketOnly: true as const } : {})
+    })).sort((a, b) => a.sortOrder - b.sortOrder) })));
   const snapshotGroupsById = new Map(enabled.flatMap(menu => menu.catalog.optionGroups.map(group => [group.id, group] as const)));
   const groupsById = new Map(optionGroups.map(group => [group.id, group]));
+  const categoriesByBrand = new Map(categories.map(category => [`${category.brandId}:${category.name}`, category]));
   // A required group with all options sold out cannot become an optional group at checkout.
   const canSell = (item: StoreDineInItem) => item.optionGroupIds.every(id => {
     const group = groupsById.get(id);
@@ -71,7 +112,10 @@ export async function resolveDineInCatalog(storeId: string, state: DineInMenuSta
     return max >= minimum && (type === 'quantity' ? available.length * perOptionMax >= minimum : available.length >= minimum);
   });
   return {
-    items: items.filter(canSell), optionGroups,
+    items: items.flatMap(item => {
+      const saleItem = resolveCounterSide(item, categoriesByBrand.get(`${item.brandId}:${item.category}`), groupsById);
+      return saleItem && canSell(saleItem) ? [saleItem] : [];
+    }), optionGroups,
     categories,
     brandIds: enabled.map(menu => menu.brandId)
   };

@@ -3,6 +3,8 @@ import { issueMonthlyBirthdayCoupons } from "../../../../lib/loyalty";
 import { notifyOwnersForDueDeliveryImports } from "../../../../lib/sales-delivery-import-reminders";
 import { auditSalesOrders, notifySalesOrderAuditProblems } from "../../../../lib/sales-order-audit";
 
+import { purgeScaleDiagnostics } from "../../../../lib/store-relay-scale-diagnostics";
+
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
@@ -27,7 +29,8 @@ export async function GET(request: Request) {
   const tasks = {
     birthdayCoupons: () => issueMonthlyBirthdayCoupons({ respectSchedule: true }),
     serviceUsage: () => evaluateExternalServiceUsageAlerts(),
-    salesAudit: () => runSalesMaintenance()
+    salesAudit: () => runSalesMaintenance(),
+    scaleDiagnostics: purgeScaleDiagnostics
   };
   const entries = await Promise.all(Object.entries(tasks).map(async ([name, task]) => {
     try {

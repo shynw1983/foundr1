@@ -430,27 +430,29 @@ export default function InventoryPage() {
             <span className="source-indicator">{isLoading ? "読み込み中" : "データ同期済み"}</span>
           </div>
           <div className="inventory-topbar-actions">
-            <label>
-              <span>店舗</span>
-              <select
-                value={storeId}
-                disabled={isLoading || Boolean(isSaving)}
-                onChange={(event) => {
-                  const nextStoreId = event.target.value;
-                  setStoreId(nextStoreId);
-                  setLocationFilter("all");
-                  setLocationDraft(emptyLocationDraft);
-                  setReceiptsOpen(false); setQuickSaveError(""); setCountDrafts({}); setCountSaveError("");
-                  const url = new URL(window.location.href);
-                  url.searchParams.set("storeId", nextStoreId);
-                  window.history.replaceState(window.history.state, "", url);
-                  void loadInventory(nextStoreId);
-                }}
-              >
-                {storeId && !data.stores.some((store) => store.id === storeId) ? <option value={storeId} disabled>{t("選択してください")}</option> : null}
-                {data.stores.map((store) => <option value={store.id} key={store.id}>{store.name}</option>)}
-              </select>
-            </label>
+            {data.stores.length > 1 ? (
+              <label>
+                <span>店舗</span>
+                <select
+                  value={storeId}
+                  disabled={isLoading || Boolean(isSaving)}
+                  onChange={(event) => {
+                    const nextStoreId = event.target.value;
+                    setStoreId(nextStoreId);
+                    setLocationFilter("all");
+                    setLocationDraft(emptyLocationDraft);
+                    setReceiptsOpen(false); setQuickSaveError(""); setCountDrafts({}); setCountSaveError("");
+                    const url = new URL(window.location.href);
+                    url.searchParams.set("storeId", nextStoreId);
+                    window.history.replaceState(window.history.state, "", url);
+                    void loadInventory(nextStoreId);
+                  }}
+                >
+                  {storeId && !data.stores.some((store) => store.id === storeId) ? <option value={storeId} disabled>{t("選択してください")}</option> : null}
+                  {data.stores.map((store) => <option value={store.id} key={store.id}>{store.name}</option>)}
+                </select>
+              </label>
+            ) : null}
             <button className="secondary-button" type="button" onClick={() => setShowLocationSettings((current) => !current)}>
               <Settings2 size={17} />
               保管場所設定

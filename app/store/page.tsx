@@ -1,5 +1,6 @@
 "use client";
 
+import { LineChart } from "lucide-react";
 import { useEffect, useState } from "react";
 import { loadCurrentEmployee } from "../os/components/currentEmployeeStore";
 import { StoreNavTabs } from "./components/StoreNavTabs";
@@ -13,16 +14,21 @@ const homeSections = [
 export default function StoreHomePage() {
   const [role, setRole] = useState<string | null>(null);
   const [canUseInventory, setCanUseInventory] = useState(false);
+  const [canUseOrders, setCanUseOrders] = useState(false);
+  const [canViewOperationsOverview, setCanViewOperationsOverview] = useState(false);
   useEffect(() => {
     let alive = true;
     void loadCurrentEmployee().then(employee => {
       if (!alive) return;
       setRole(employee?.role ?? "");
       setCanUseInventory(Boolean(employee?.permissions?.includes("store.inventory") || employee?.permittedNavPaths?.includes("/store/inventory")));
+      setCanUseOrders(Boolean(employee?.permissions?.includes("module.orders")));
+      setCanViewOperationsOverview(Boolean(employee?.permissions?.includes("module.analytics") &&
+        ["owner", "manager", "store_owner", "store_manager"].includes(employee.role)));
     });
     return () => { alive = false; };
   }, []);
-  const visibleItems = getVisibleStoreNavigation(role, canUseInventory);
+  const visibleItems = getVisibleStoreNavigation(role, canUseInventory, canUseOrders);
   const shortcuts = visibleItems.filter(item => "shortcut" in item && item.shortcut);
   return (
     <main className="store-workbench-shell store-home-page">
@@ -49,9 +55,10 @@ export default function StoreHomePage() {
             </div>
           </section> : null;
         })}
-        {shortcuts.length ? <section className="store-home-shortcuts" aria-labelledby="store-home-operations">
+        {shortcuts.length || canViewOperationsOverview ? <section className="store-home-shortcuts" aria-labelledby="store-home-operations">
           <h2 id="store-home-operations">店舗運営</h2>
           <nav aria-label="店舗運営のショートカット">
+            {canViewOperationsOverview ? <a href="/os/analytics"><LineChart size={17} />店舗サマリー</a> : null}
             {shortcuts.map(item => { const Icon = item.icon; return <a href={item.href} key={item.href}><Icon size={17} />{item.label}</a>; })}
           </nav>
         </section> : null}

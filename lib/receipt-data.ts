@@ -1,3 +1,4 @@
+import { posPackagingFeeName } from "./pos-packaging-fee";
 import { sql } from "./db";
 import type { PosCounterTaxBucket } from "./pos-counter-tax";
 
@@ -335,7 +336,7 @@ function buildItems(order: OrderRow, itemRows: ItemRow[], brand: OnlineReceiptBr
     const maamaaDetails = brand === "maamaa" ? getMaamaaDetailsFromSummary(order.customerSummary) : [];
     const posItems = taxBreakdown ? asArray(order.customerSummary.items) : [];
     const markReduced = taxBreakdown?.some(bucket => bucket.rate === 8) ?? false;
-    return itemRows.map((item, index) => {
+    const receiptItems = itemRows.map((item, index) => {
       const details = brand === "maamaa"
         ? (maamaaDetails[index]?.length ? maamaaDetails[index] : [item.sizeLabel, item.optionLabel].map(clean).filter(Boolean))
         : getNanachaDetails(item);
@@ -344,6 +345,7 @@ function buildItems(order: OrderRow, itemRows: ItemRow[], brand: OnlineReceiptBr
         : (item.toppingLabels.length ? [{ title: "トッピング", items: item.toppingLabels }] : []);
       const measured = item.measuredQuantity && item.measuredUnit ? `${item.measuredQuantity}${item.measuredUnit}` : "";
       const posItem = asRecord(posItems[index]);
+      const packagingAmount = Number(posItem.packagingFeeAmount) || 0;
       if (posItem.name === item.itemName) {
         const optionsByGroup = new Map<string, Map<string, number>>();
         const standard = posItem.counterStandardTax === true;
@@ -365,7 +367,7 @@ function buildItems(order: OrderRow, itemRows: ItemRow[], brand: OnlineReceiptBr
           sections: Array.from(optionsByGroup, ([title, choices]) => ({
             title, items: Array.from(choices, ([label, quantity]) => quantity > 1 ? `${label} x${quantity}` : label)
           })),
-          amount: Number(item.amount ?? 0)
+          amount: Math.max(0, Number(item.amount ?? 0) - packagingAmount)
         };
       }
       return {
@@ -376,6 +378,13 @@ function buildItems(order: OrderRow, itemRows: ItemRow[], brand: OnlineReceiptBr
         amount: Number(item.amount ?? 0)
       };
     });
+    const fee = asRecord(order.customerSummary.packagingFee);
+    if (taxBreakdown && Number(fee.quantity) > 0 && Number(fee.amount) >= 0) {
+      receiptItems.push({ title: posPackagingFeeName, description: String(Number(fee.quantity)) + " × ¥" + Number(fee.unitAmount),
+        amount: Number(fee.amount), details: Number(asRecord(fee.discount).amount) > 0
+          ? [clean(asRecord(fee.discount).name) + " −¥" + Number(asRecord(fee.discount).amount)] : [], sections: [] });
+    }
+    return receiptItems;
   }
 
   const fallbackDetails = brand === "maamaa"

@@ -1,16 +1,55 @@
 import {sql} from './db';
 import {verifyUberPublication} from './uber-menu-publication';
+import {applyShimizuDemaePublicPriceEvidence} from '../desktop-bridge/src/demae-public-price-policy.mjs';
+import {mergeDemaeStagingReadbacks} from './inventory-platform-object-mappings';
+type Row=Record<string,unknown>;
 
-export async function recordUberPublicationProgress(input:{commandId:string;storeId:string;platform:string;progress:Record<string,unknown>;result?:Record<string,unknown>}) {
-  const rows=await sql`select c.payload,s.id::text as "sourceId",s.brand_id::text as "brandId",s.revision,p.id::text as "platformId" from local_bridge_commands c join menu_uber_sources s on s.id::text=c.payload->>'sourceId' join menu_external_platforms p on p.brand_id=s.brand_id and p.store_id is null and p.platform_key=c.platform where c.id::text=${input.commandId} and c.store_id::text=${input.storeId} and s.store_id=c.store_id and c.platform=${input.platform} and c.status='processing' and s.enabled=true and s.auto_publish=true and c.payload->>'authoritativePublication'='true'`;
+export function verifyDemaeVpsPartial(payload: Record<string,unknown>, result: Record<string,unknown>) {
+  const targets=payload.targets as Array<Record<string,unknown>>;
+  const observations=result.observations as Array<Record<string,unknown>>;
+  const blocked=result.blocked as unknown[];
+  if (result.imagePolicy!=='read_only' || !Array.isArray(targets) || !Array.isArray(observations)
+      || !Array.isArray(blocked) || !blocked.length) throw Error('demae_vps_partial_unverified');
+  const keys=new Set(targets.map(row=>row.sourceKey));
+  if(keys.size!==targets.length||[...keys].some(key=>typeof key!=='string'))throw Error('demae_vps_partial_unverified');
+  const heldKeys=new Set<string>();
+  const held=blocked.map(value=>{
+    const item=value as {sourceKey?:unknown;reason?:unknown};
+    if (!item || typeof item.sourceKey!=='string' || !keys.has(item.sourceKey) || heldKeys.has(item.sourceKey)
+      || typeof item.reason!=='string' || !/^[a-z0-9_]{2,96}$/.test(item.reason)) throw Error('demae_vps_partial_unverified');
+    heldKeys.add(item.sourceKey);
+    return {sourceKey:item.sourceKey,reason:item.reason};
+  });
+  if (observations.some(row=>!row || typeof row.sourceKey!=='string' || !keys.has(row.sourceKey)||heldKeys.has(row.sourceKey)))
+    throw Error('demae_vps_partial_unverified');
+  const finished=targets.filter(row=>!heldKeys.has(String(row.sourceKey)));
+  if(!finished.length)throw Error('demae_vps_partial_unverified');
+  const verified=verifyUberPublication({...payload,targets:finished},result);
+  result.blocked=held;
+  return {...verified,blocked:held.length};
+}
+
+export async function recordUberPublicationProgress(input:{commandId:string;storeId:string;platform:string;progress:Record<string,unknown>;result?:Record<string,unknown>;demaeVpsPublicPriceEvidence?:unknown}) {
+  const rows=await sql`select c.payload,case when ${Boolean(input.result&&input.demaeVpsPublicPriceEvidence!==undefined)} then c.result end as "previousResult",s.id::text as "sourceId",s.brand_id::text as "brandId",s.revision,p.id::text as "platformId" from local_bridge_commands c join menu_uber_sources s on s.id::text=c.payload->>'sourceId' join menu_external_platforms p on p.brand_id=s.brand_id and p.store_id is null and p.platform_key=c.platform where c.id::text=${input.commandId} and c.store_id::text=${input.storeId} and s.store_id=c.store_id and c.platform=${input.platform} and c.status='processing' and s.enabled=true and s.auto_publish=true and c.payload->>'authoritativePublication'='true'`;
   const scope=rows[0];
   if(!scope)throw new Error('uber_publication_scope_invalid');
   const payload=scope.payload as Record<string,unknown>;
   if(Number(payload.revision)!==Number(scope.revision))throw new Error('uber_publication_superseded');
   if(input.result) {
-    const verified=verifyUberPublication(payload,input.result);
+    const verificationPayload=input.demaeVpsPublicPriceEvidence!==undefined
+      ? applyShimizuDemaePublicPriceEvidence(payload,input.demaeVpsPublicPriceEvidence,{now:Date.now(),write:false}) : payload;
+    const partial=input.demaeVpsPublicPriceEvidence!==undefined && input.result.outcome==='partial';
+    const verified=partial?verifyDemaeVpsPartial(verificationPayload,input.result):verifyUberPublication(verificationPayload,input.result);
+    if(input.demaeVpsPublicPriceEvidence!==undefined) {
+      delete input.result.demaeVpsStagingReadbacks;
+      input.result.demaeVpsStagingReadbacks=mergeDemaeStagingReadbacks(payload,input.result,payload,scope.previousResult??{});
+    }
     const {confirmUberMenuNameAdaptations}=await import('./uber-menu-name-adaptation-store');
-    await confirmUberMenuNameAdaptations({sourceId:scope.sourceId,revision:Number(scope.revision),platform:input.platform,payload});
+    const verifiedTargets=partial
+      ? (verificationPayload.targets as Row[]).filter(target=>!target.archived&&!target.quarantined
+        && (input.result?.observations as Row[]).some(row=>row.sourceKey===target.sourceKey&&row.exists===true))
+      : payload.targets;
+    await confirmUberMenuNameAdaptations({sourceId:scope.sourceId,revision:Number(scope.revision),platform:input.platform,payload:{...payload,targets:verifiedTargets}});
     return verified;
   }
   if(input.progress.authorityMigration) {

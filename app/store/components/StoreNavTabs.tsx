@@ -13,7 +13,7 @@ import { canUseFullStoreWorkbench } from "../../../lib/store-inventory-policy";
 
 import { getVisibleStoreNavigation, storeNavigationGroups, type StoreNavigationItem } from "./store-navigation";
 
-type StoreContextResponse = {
+export type StoreContextResponse = {
   access?: {
     role: string;
     canUseAllStoreView: boolean;
@@ -72,7 +72,7 @@ function formatStoreClock(date: Date) {
   return { dateText, timeText };
 }
 
-export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: string; posDebugAction?: StoreNavigationAction; active: "home" | "seats" | "orders" | "notifications" | "kitchen" | "pickup-display" | "menu" | "procedures" | "timecard" | "pos" | "receiving" | "inventory" | "replenishment" | "feedback" | "devices" | "sns" | "appearance" }) {
+export function StoreNavTabs({ active, storeId, urlStoreContext, posDebugAction, hideStoreSwitch = false }: { storeId?: string; urlStoreContext?: StoreContextResponse; posDebugAction?: StoreNavigationAction; hideStoreSwitch?: boolean; active: "home" | "seats" | "orders" | "notifications" | "kitchen" | "pickup-display" | "menu" | "procedures" | "timecard" | "pos" | "receiving" | "inventory" | "replenishment" | "supply-orders" | "feedback" | "devices" | "sns" | "appearance" }) {
   const { context: themeContext } = useStoreTheme();
   const activeHref = active === "home"
     ? "/store"
@@ -91,10 +91,13 @@ export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: st
   const [canUseInventory, setCanUseInventory] = useState(false);
   const [storeContext, setStoreContext] = useState<StoreContextResponse | null>(null);
   const [hasPendingOrderAlert, setHasPendingOrderAlert] = useState(false);
+  const [canUseOrders, setCanUseOrders] = useState(false);
   const storeMenuRef = useRef<HTMLDetailsElement | null>(null);
   const clock = now ? formatStoreClock(now) : { dateText: "--/--", timeText: "--:--:--" };
   const shouldFlashOrdersTab = active !== "orders" && hasPendingOrderAlert;
   const [snsAvailable, setSnsAvailable] = useState(false);
+  const currentStoreContext = urlStoreContext ?? storeContext;
+  const hasUrlStore = urlStoreContext !== undefined;
   useEffect(() => {
     let alive = true;
     if (!canUseFullStoreWorkbench(employeeRole ?? "")) return;
@@ -102,16 +105,16 @@ export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: st
       .then(body => { if (alive) setSnsAvailable(Boolean(body?.stores?.length)); })
       .catch(() => { if (alive) setSnsAvailable(false); });
     return () => { alive = false; };
-  }, [employeeRole, storeContext?.selectedStoreId]);
-  const visibleItems = getVisibleStoreNavigation(employeeRole, canUseInventory).filter(item => item.href !== "/store/sns" || snsAvailable);
-  const storeOptions = storeContext?.access?.stores ?? [];
-  const selectedStoreId = storeContext?.selectedStoreId ?? "";
+  }, [employeeRole, currentStoreContext?.selectedStoreId]);
+  const visibleItems = getVisibleStoreNavigation(employeeRole, canUseInventory, canUseOrders).filter(item => item.href !== "/store/sns" || snsAvailable);
+  const storeOptions = currentStoreContext?.access?.stores ?? [];
+  const selectedStoreId = currentStoreContext?.selectedStoreId ?? "";
   const selectedStoreName = storeOptions.find((store) => store.id === selectedStoreId)?.name ?? "";
   const canSwitchStore = Boolean(
-    storeOptions.length > 1 &&
-    storeContext?.access &&
-    (storeContext.access.canUseAllStoreView || !["staff", "store_terminal"].includes(storeContext.access.role) ||
-      (canUseInventory && ["inventory", "replenishment", "receiving"].includes(active) && storeContext.access.role === "staff"))
+    !hideStoreSwitch && storeOptions.length > 1 &&
+    currentStoreContext?.access &&
+    (currentStoreContext.access.canUseAllStoreView || !["staff", "store_terminal"].includes(currentStoreContext.access.role) ||
+      (canUseInventory && ["inventory", "replenishment", "receiving"].includes(active) && currentStoreContext.access.role === "staff"))
   );
 
   const clearOrderAlert = () => {
@@ -135,6 +138,7 @@ export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: st
   }, []);
 
   useEffect(() => {
+    if (hasUrlStore) return;
     let isMounted = true;
     async function loadStoreContext() {
       const initialStoreId = getStoredStoreSelection();
@@ -160,7 +164,7 @@ export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: st
     return () => {
       isMounted = false;
     };
-  }, [storeId]);
+  }, [storeId, hasUrlStore]);
 
   useEffect(() => {
     let isMounted = true;
@@ -171,6 +175,7 @@ export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: st
       if (isMounted) {
         setEmployeeRole(String(body.employee?.role ?? ""));
         setCanUseInventory(Boolean(body.employee?.permissions?.includes("store.inventory") || body.employee?.permittedNavPaths?.includes("/store/inventory")));
+        setCanUseOrders(Boolean(body.employee?.permissions?.includes("module.orders")));
       }
     }
     void loadCurrentEmployee().catch(() => undefined);
@@ -213,7 +218,16 @@ export function StoreNavTabs({ active, storeId, posDebugAction }: { storeId?: st
   function handleStoreSwitch(storeId: string) {
     if (!storeId || storeId === selectedStoreId) return;
     setStoredStoreSelection(storeId);
-    if (active === "inventory" || active === "replenishment" || active === "receiving" || active === "appearance") { const url = new URL(window.location.href); url.searchParams.set("storeId", storeId); window.location.assign(url.toString()); } else window.location.reload();
+    if (hasUrlStore) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("storeId");
+      if (active === "orders") url.searchParams.delete("orderId");
+      window.location.assign(url.toString());
+    } else if (active === "inventory" || active === "replenishment" || active === "receiving" || active === "appearance") {
+      const url = new URL(window.location.href);
+      url.searchParams.set("storeId", storeId);
+      window.location.assign(url.toString());
+    } else window.location.reload();
   }
 
   const navigation = <>

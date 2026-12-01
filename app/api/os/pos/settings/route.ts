@@ -1,3 +1,4 @@
+import { normalizePosPaymentRounding } from "../../../../../lib/pos-payment-rounding";
 import { normalizePosCampaignFields, validatePosCampaignPresets, type PosCampaignFields } from "../../../../../lib/pos-discount-campaigns";
 import { randomUUID } from 'node:crypto';
 import { defaultPosScaleFilterSettings, normalizePosScaleFilterSettings, validatePosScaleFilterSettings } from '../../../../../lib/pos-scale-filter';
@@ -6,6 +7,7 @@ import { requireOsSession } from "../../../../../lib/api-auth";
 import { sql } from "../../../../../lib/db";
 import { normalizePosPrinterSettings } from "../../../../../lib/pos-printer";
 import { validatePosPrintingSettings } from "../../../../../lib/pos-print-settings-validation";
+import { hasKitchenEmphasis, kitchenEmphasisJsonPath, omitKitchenEmphasis, staleKitchenEmphasisEditor, validateKitchenEmphasisSelection } from "../../../../../lib/pos-kitchen-emphasis-settings";
 import { normalizePosFulfillmentWorkspaceSettings, validatePosFulfillmentWorkspaceSettings } from "../../../../../lib/pos-fulfillment-settings";
 import { normalizePosDisplayStandbySettings, validatePosDisplayStandbySettings, type PosDisplayStandbySettings } from "../../../../../lib/pos-display-standby";
 import { roleHasPermission } from "../../../../../lib/role-permissions";
@@ -240,6 +242,7 @@ async function getSettings(storeId: string) {
       coalesce(pos_store_settings.takeout_enabled, true) as "takeoutEnabled",
       coalesce(pos_store_settings.dine_in_tax_rate, 10)::float as "dineInTaxRate",
       coalesce(pos_store_settings.takeout_tax_rate, 8)::float as "takeoutTaxRate",
+      to_jsonb(pos_store_settings)->'payment_rounding' as "paymentRounding",
       coalesce(nullif(pos_store_settings.external_payment_terminal_brand, ''), 'PayCAS') as "externalPaymentTerminalBrand",
       coalesce(nullif(pos_store_settings.price_tax_mode, ''), 'tax_included') as "priceTaxMode",
       coalesce(pos_store_settings.discount_presets, '[]'::jsonb) as "discountPresets",
@@ -272,6 +275,7 @@ async function getSettings(storeId: string) {
   return {
     ...settings,
     discountPresets: normalizeDiscountPresets(settings.discountPresets),
+    paymentRounding: normalizePosPaymentRounding(settings.paymentRounding),
     customerDisplayMediaSettings: {
       ...(settings.customerDisplayMediaSettings && typeof settings.customerDisplayMediaSettings === "object" && !Array.isArray(settings.customerDisplayMediaSettings)
         ? settings.customerDisplayMediaSettings as Record<string, unknown> : {}),
@@ -323,12 +327,14 @@ export async function POST(request: Request) {
     dineInTaxRate?: number | string;
     takeoutTaxRate?: number | string;
     externalPaymentTerminalBrand?: string;
+    paymentRounding?: unknown;
     priceTaxMode?: string;
     counterMenuPolicy?: unknown;
     counterMenuPolicyRevision?: unknown;
     counterMenuRevision?: unknown;
     discountPresets?: unknown[];
     discountCampaignVersion?: number;
+    kitchenEmphasisVersion?: number;
     customerDisplayMediaSettings?: unknown;
     customerDisplayStandby?: unknown;
     printerSettings?: unknown;
@@ -363,9 +369,9 @@ export async function POST(request: Request) {
     if (brandSettings.some(setting=>!linked.some(brand=>brand.id===setting.brandId))) return Response.json({error:"権限がありません。"},{status:403});
     try {
       await sql.transaction([posMenuLock(storeId), ...(body.priceTaxMode === "tax_excluded" ? [posCounterMenuTaxIncludedGuard(storeId)] : []),
-        sql`insert into pos_store_settings(store_id,dine_in_enabled,takeout_enabled,dine_in_tax_rate,takeout_tax_rate,external_payment_terminal_brand,price_tax_mode,updated_by)
-        values(${storeId}::uuid,${body.dineInEnabled},${body.takeoutEnabled},${normalizeRate(body.dineInTaxRate,10)},${normalizeRate(body.takeoutTaxRate,8)},${normalizeText(body.externalPaymentTerminalBrand)||"PayCAS"},${String(body.priceTaxMode)},${session.id}::uuid)
-        on conflict(store_id) do update set dine_in_enabled=excluded.dine_in_enabled,takeout_enabled=excluded.takeout_enabled,dine_in_tax_rate=excluded.dine_in_tax_rate,takeout_tax_rate=excluded.takeout_tax_rate,external_payment_terminal_brand=excluded.external_payment_terminal_brand,price_tax_mode=excluded.price_tax_mode,updated_by=excluded.updated_by,updated_at=now()`,
+        sql`insert into pos_store_settings(store_id,dine_in_enabled,takeout_enabled,dine_in_tax_rate,takeout_tax_rate,external_payment_terminal_brand,price_tax_mode,payment_rounding,updated_by)
+        values(${storeId}::uuid,${body.dineInEnabled},${body.takeoutEnabled},${normalizeRate(body.dineInTaxRate,10)},${normalizeRate(body.takeoutTaxRate,8)},${normalizeText(body.externalPaymentTerminalBrand)||"PayCAS"},${String(body.priceTaxMode)},${JSON.stringify(normalizePosPaymentRounding(body.paymentRounding))}::jsonb,${session.id}::uuid)
+        on conflict(store_id) do update set dine_in_enabled=excluded.dine_in_enabled,takeout_enabled=excluded.takeout_enabled,dine_in_tax_rate=excluded.dine_in_tax_rate,takeout_tax_rate=excluded.takeout_tax_rate,external_payment_terminal_brand=excluded.external_payment_terminal_brand,price_tax_mode=excluded.price_tax_mode,payment_rounding=case when ${body.paymentRounding !== undefined} then excluded.payment_rounding else pos_store_settings.payment_rounding end,updated_by=excluded.updated_by,updated_at=now()`,
         ...brandSettings.map(setting=>sql`update store_brands set pos_pricing_mode=${setting.posPricingMode},pos_weight_unit=${setting.posWeightUnit},pos_weight_unit_price=${setting.posPricingMode==="weight"?setting.posWeightUnitPrice:null} where store_id::text=${storeId} and brand_id::text=${setting.brandId}`)]);
     } catch (error) {
       if (body.priceTaxMode === "tax_excluded" && (error as { code?: string }).code === "22012") return Response.json({ error: sharedMenuBlocksTaxExcluded }, { status: 409 });
@@ -410,26 +416,38 @@ export async function POST(request: Request) {
   if (body.section === "printing") {
     if (!access.stores.some(store => store.id === storeId)) return Response.json({ error: "権限がありません。" }, { status: 403 });
     const validation = validatePosPrintingSettings(body.printerSettings);
-    if (validation.error) return Response.json({ error: validation.error }, { status: 400 });
+    if (!validation.settings) return Response.json({ error: validation.error }, { status: 400 });
+    if (body.kitchenEmphasisVersion !== 1 && hasKitchenEmphasis(validation.settings.bowlTickets.kitchen)) {
+      return Response.json({ error: staleKitchenEmphasisEditor }, { status: 409 });
+    }
+    const current = (await getSettings(storeId))?.printerSettings;
+    const invalidSelection = await validateKitchenEmphasisSelection(storeId, validation.settings.bowlTickets.kitchen, current?.bowlTickets.kitchen);
+    if (invalidSelection) return Response.json({ error: invalidSelection }, { status: 400 });
     // Only the explicit six print fields are owned here. Merging inside the
     // upsert preserves concurrent connection, display, scale and other saves.
-    await sql`insert into pos_store_settings(store_id, printer_settings, updated_by)
+    const saved = await sql`insert into pos_store_settings(store_id, printer_settings, updated_by)
       values(${storeId}::uuid, ${JSON.stringify(validation.settings)}::jsonb, ${session.id}::uuid)
       on conflict(store_id) do update set printer_settings = (case when jsonb_typeof(pos_store_settings.printer_settings) = 'object'
         then pos_store_settings.printer_settings else '{}'::jsonb end) || excluded.printer_settings,
-        updated_by = excluded.updated_by, updated_at = now()`;
+        updated_by = excluded.updated_by, updated_at = now()
+      where ${body.kitchenEmphasisVersion === 1} or not coalesce(jsonb_path_exists(pos_store_settings.printer_settings, ${kitchenEmphasisJsonPath}::jsonpath), false)
+      returning store_id`;
+    if (!saved.length) return Response.json({ error: staleKitchenEmphasisEditor }, { status: 409 });
     return Response.json({ ok: true, selectedStoreId: storeId, settings: await getSettings(storeId) }, { headers: { "Cache-Control": "no-store" } });
   }
 
   if (body.section === "discount") {
     if (!access.stores.some(store => store.id === storeId)) return Response.json({ error: "権限がありません。" }, { status: 403 });
-    if (body.discountCampaignVersion !== 5 && (await getSettings(storeId))?.discountPresets.some(p => p.bowlDefaultChoice === "discount")) return Response.json({error:"特典の初期選択を保護するため、画面を更新してください。"},{status:409});
-    if (![2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(p => p.campaignBasis === "bowl_choice")) return Response.json({ error:"1杯ごとの特典設定を保護するため、画面を更新してください。" }, {status:409});
-    if (![3, 4, 5].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(p => (p.giftOptionIds?.length ?? 0) > 0 || (p.giftOptionGroupIds?.length ?? 0) > 0)) return Response.json({error:"選択肢のプレゼント設定を保護するため、画面を更新してください。"}, {status:409});
-    if (![4, 5].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(p => p.campaignBasis === "bowl_choice" && p.bowlBenefitMode !== undefined && p.bowlBenefitMode !== "choice")) return Response.json({error:"特典の種類を保護するため、画面を更新してください。"}, {status:409});
+    if (body.discountCampaignVersion !== 6 && (await getSettings(storeId))?.discountPresets.some(p => (p.takeoutPackagingDiscount ?? 0) > 0)) {
+      return Response.json({ error: "容器代キャンペーンの設定を保護するため、画面を更新してください。" }, { status: 409 });
+    }
+    if ((body.discountCampaignVersion !== 5 && body.discountCampaignVersion !== 6) && (await getSettings(storeId))?.discountPresets.some(p => p.bowlDefaultChoice === "discount")) return Response.json({error:"特典の初期選択を保護するため、画面を更新してください。"},{status:409});
+    if (![2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(p => p.campaignBasis === "bowl_choice")) return Response.json({ error:"1杯ごとの特典設定を保護するため、画面を更新してください。" }, {status:409});
+    if (![3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(p => (p.giftOptionIds?.length ?? 0) > 0 || (p.giftOptionGroupIds?.length ?? 0) > 0)) return Response.json({error:"選択肢のプレゼント設定を保護するため、画面を更新してください。"}, {status:409});
+    if (![4, 5, 6].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(p => p.campaignBasis === "bowl_choice" && p.bowlBenefitMode !== undefined && p.bowlBenefitMode !== "choice")) return Response.json({error:"特典の種類を保護するため、画面を更新してください。"}, {status:409});
     const campaignError = validatePosCampaignPresets(body.discountPresets);
     if (campaignError) return Response.json({ error: campaignError }, { status: 400 });
-    if (![1, 2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(preset => preset.applicationMode === "campaign")) {
+    if (![1, 2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0) && (await getSettings(storeId))?.discountPresets.some(preset => preset.applicationMode === "campaign")) {
       return Response.json({ error: "キャンペーン設定を保護するため、画面を更新してから保存してください。" }, { status: 409 });
     }
     // Saving a discount must not republish a stale printing form from another tab.
@@ -437,11 +455,12 @@ export async function POST(request: Request) {
       values(${storeId}::uuid, ${JSON.stringify(normalizeDiscountPresets(body.discountPresets))}::jsonb, ${session.id}::uuid)
       on conflict(store_id) do update set discount_presets = excluded.discount_presets,
         updated_by = excluded.updated_by, updated_at = now()
-      where (${[1, 2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'applicationMode' = 'campaign'))
-        and (${body.discountCampaignVersion === 5} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'bowlDefaultChoice' = 'discount'))
-        and (${[2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice'))
-        and (${[3, 4, 5].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where jsonb_array_length(coalesce(r->'giftOptionIds', '[]'::jsonb)) > 0 or jsonb_array_length(coalesce(r->'giftOptionGroupIds', '[]'::jsonb)) > 0))
-        and (${[4, 5].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice' and coalesce(r->>'bowlBenefitMode','choice') <> 'choice'))
+      where (${[1, 2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'applicationMode' = 'campaign'))
+        and (${body.discountCampaignVersion === 6} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r ? 'takeoutPackagingDiscount'))
+        and (${(body.discountCampaignVersion === 5 || body.discountCampaignVersion === 6)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'bowlDefaultChoice' = 'discount'))
+        and (${[2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice'))
+        and (${[3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where jsonb_array_length(coalesce(r->'giftOptionIds', '[]'::jsonb)) > 0 or jsonb_array_length(coalesce(r->'giftOptionGroupIds', '[]'::jsonb)) > 0))
+        and (${[4, 5, 6].includes(body.discountCampaignVersion ?? 0)} or not exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice' and coalesce(r->>'bowlBenefitMode','choice') <> 'choice'))
       returning store_id`;
     if (!saved.length) return Response.json({ error: "キャンペーン設定を保護するため、画面を更新してから保存してください。" }, { status: 409 });
     return Response.json({ ok: true, selectedStoreId: storeId, settings: await getSettings(storeId) }, { headers: { "Cache-Control": "no-store" } });
@@ -528,13 +547,16 @@ export async function POST(request: Request) {
   const externalPaymentTerminalBrand = normalizeText(body.externalPaymentTerminalBrand) || "PayCAS";
   const savedDiscounts = (await getSettings(storeId))?.discountPresets ?? defaultDiscountPresets;
   const discountInput = body.discountPresets ?? savedDiscounts;
-  if (body.discountPresets !== undefined && body.discountCampaignVersion !== 5 && savedDiscounts.some(p => p.bowlDefaultChoice === "discount")) return Response.json({error:"特典の初期選択を保護するため、画面を更新してください。"},{status:409});
-  if (body.discountPresets !== undefined && ![2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(p => p.campaignBasis === "bowl_choice")) return Response.json({error:"1杯ごとの特典設定を保護するため、画面を更新してください。"}, {status:409});
-  if (body.discountPresets !== undefined && ![3, 4, 5].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(p => (p.giftOptionIds?.length ?? 0) > 0 || (p.giftOptionGroupIds?.length ?? 0) > 0)) return Response.json({error:"選択肢のプレゼント設定を保護するため、画面を更新してください。"}, {status:409});
-  if (body.discountPresets !== undefined && ![4, 5].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(p => p.campaignBasis === "bowl_choice" && p.bowlBenefitMode !== undefined && p.bowlBenefitMode !== "choice")) return Response.json({error:"特典の種類を保護するため、画面を更新してください。"}, {status:409});
+  if (body.discountPresets !== undefined && body.discountCampaignVersion !== 6 && savedDiscounts.some(p => (p.takeoutPackagingDiscount ?? 0) > 0)) {
+    return Response.json({ error: "容器代キャンペーンの設定を保護するため、画面を更新してください。" }, { status: 409 });
+  }
+  if (body.discountPresets !== undefined && (body.discountCampaignVersion !== 5 && body.discountCampaignVersion !== 6) && savedDiscounts.some(p => p.bowlDefaultChoice === "discount")) return Response.json({error:"特典の初期選択を保護するため、画面を更新してください。"},{status:409});
+  if (body.discountPresets !== undefined && ![2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(p => p.campaignBasis === "bowl_choice")) return Response.json({error:"1杯ごとの特典設定を保護するため、画面を更新してください。"}, {status:409});
+  if (body.discountPresets !== undefined && ![3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(p => (p.giftOptionIds?.length ?? 0) > 0 || (p.giftOptionGroupIds?.length ?? 0) > 0)) return Response.json({error:"選択肢のプレゼント設定を保護するため、画面を更新してください。"}, {status:409});
+  if (body.discountPresets !== undefined && ![4, 5, 6].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(p => p.campaignBasis === "bowl_choice" && p.bowlBenefitMode !== undefined && p.bowlBenefitMode !== "choice")) return Response.json({error:"特典の種類を保護するため、画面を更新してください。"}, {status:409});
   const campaignError = validatePosCampaignPresets(discountInput);
   if (campaignError) return Response.json({ error: campaignError }, { status: 400 });
-  if (body.discountPresets !== undefined && ![1, 2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(preset => preset.applicationMode === "campaign")) {
+  if (body.discountPresets !== undefined && ![1, 2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0) && savedDiscounts.some(preset => preset.applicationMode === "campaign")) {
     return Response.json({ error: "キャンペーン設定を保護するため、画面を更新してから保存してください。" }, { status: 409 });
   }
   const discountPresets = normalizeDiscountPresets(discountInput);
@@ -560,6 +582,16 @@ export async function POST(request: Request) {
   const hasShowPrintQueue = Object.prototype.hasOwnProperty.call(printerSettingsSource, "showPrintQueue");
   const hasBowlTickets = Object.prototype.hasOwnProperty.call(printerSettingsSource, "bowlTickets");
   const hasReceiptCopies = Object.prototype.hasOwnProperty.call(printerSettingsSource, "receiptCopies");
+  if (body.kitchenEmphasisVersion === 1 && hasBowlTickets) {
+    if (!access.stores.some(store => store.id === storeId)) return Response.json({ error: "権限がありません。" }, { status: 403 });
+    const validation = validatePosPrintingSettings(body.printerSettings);
+    if (!validation.settings) return Response.json({ error: validation.error }, { status: 400 });
+    const current = (await getSettings(storeId))?.printerSettings;
+    const invalidSelection = await validateKitchenEmphasisSelection(storeId, validation.settings.bowlTickets.kitchen, current?.bowlTickets.kitchen);
+    if (invalidSelection) return Response.json({ error: invalidSelection }, { status: 400 });
+  } else {
+    printerSettings.bowlTickets.kitchen = omitKitchenEmphasis(printerSettings.bowlTickets.kitchen);
+  }
   const brandSettings = normalizeBrandSettings(body.posBrandSettings);
   try {
     await sql.transaction([posMenuLock(storeId), ...(priceTaxMode === "tax_excluded" ? [posCounterMenuTaxIncludedGuard(storeId)] : []),
@@ -605,17 +637,22 @@ export async function POST(request: Request) {
       external_payment_terminal_brand = excluded.external_payment_terminal_brand,
       price_tax_mode = excluded.price_tax_mode,
       discount_presets = case when not ${body.discountPresets !== undefined} then pos_store_settings.discount_presets
-        when ${body.discountCampaignVersion !== 5} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'bowlDefaultChoice' = 'discount') then pos_store_settings.discount_presets
-        when ${![4, 5].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice' and coalesce(r->>'bowlBenefitMode','choice') <> 'choice') then pos_store_settings.discount_presets
-        when ${![3, 4, 5].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where jsonb_array_length(coalesce(r->'giftOptionIds', '[]'::jsonb)) > 0 or jsonb_array_length(coalesce(r->'giftOptionGroupIds', '[]'::jsonb)) > 0) then pos_store_settings.discount_presets
-        when ${![2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice') then pos_store_settings.discount_presets
-        when ${![1, 2, 3, 4, 5].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'applicationMode' = 'campaign') then pos_store_settings.discount_presets
+        when ${body.discountCampaignVersion !== 6} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r ? 'takeoutPackagingDiscount') then pos_store_settings.discount_presets
+        when ${(body.discountCampaignVersion !== 5 && body.discountCampaignVersion !== 6)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'bowlDefaultChoice' = 'discount') then pos_store_settings.discount_presets
+        when ${![4, 5, 6].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice' and coalesce(r->>'bowlBenefitMode','choice') <> 'choice') then pos_store_settings.discount_presets
+        when ${![3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where jsonb_array_length(coalesce(r->'giftOptionIds', '[]'::jsonb)) > 0 or jsonb_array_length(coalesce(r->'giftOptionGroupIds', '[]'::jsonb)) > 0) then pos_store_settings.discount_presets
+        when ${![2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'campaignBasis' = 'bowl_choice') then pos_store_settings.discount_presets
+        when ${![1, 2, 3, 4, 5, 6].includes(body.discountCampaignVersion ?? 0)} and exists(select 1 from jsonb_array_elements(pos_store_settings.discount_presets) r where r->>'applicationMode' = 'campaign') then pos_store_settings.discount_presets
         else excluded.discount_presets end,
       customer_display_media_settings = (case when jsonb_typeof(pos_store_settings.customer_display_media_settings) = 'object'
         then pos_store_settings.customer_display_media_settings else '{}'::jsonb end) || excluded.customer_display_media_settings,
       printer_settings = excluded.printer_settings
         || case when not ${hasBowlTickets} and pos_store_settings.printer_settings ? 'bowlTickets'
           then jsonb_build_object('bowlTickets', pos_store_settings.printer_settings->'bowlTickets') else '{}'::jsonb end
+        || case when ${hasBowlTickets} and ${body.kitchenEmphasisVersion !== 1}
+            and jsonb_path_exists(pos_store_settings.printer_settings, ${kitchenEmphasisJsonPath}::jsonpath)
+          then jsonb_build_object('bowlTickets', jsonb_set(excluded.printer_settings->'bowlTickets', '{kitchen}', pos_store_settings.printer_settings#>'{bowlTickets,kitchen}', true))
+          else '{}'::jsonb end
         || case when not ${hasReceiptCopies} and pos_store_settings.printer_settings ? 'receiptCopies'
           then jsonb_build_object('receiptCopies', pos_store_settings.printer_settings->'receiptCopies') else '{}'::jsonb end
         || case when ${hasFulfillmentWorkspace} then jsonb_build_object('fulfillmentWorkspace', excluded.printer_settings->'fulfillmentWorkspace')

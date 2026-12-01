@@ -366,15 +366,17 @@ export default function TimecardWorkloadPage() {
               storeTimecardSelection(event.target.value, selectedStoreId);
               void loadWorkload(event.target.value, selectedStoreId);
             }} />
-            <select value={selectedStoreId} onChange={(event) => {
-              setSelectedStoreId(event.target.value);
-              storeTimecardSelection(month, event.target.value);
-              void loadWorkload(month, event.target.value);
-            }}>
-              {data?.stores.map((store) => (
-                <option value={store.id} key={store.id}>{store.name}</option>
-              ))}
-            </select>
+            {(data?.stores.length ?? 0) > 1 ? (
+              <select value={selectedStoreId} onChange={(event) => {
+                setSelectedStoreId(event.target.value);
+                storeTimecardSelection(month, event.target.value);
+                void loadWorkload(month, event.target.value);
+              }}>
+                {data?.stores.map((store) => (
+                  <option value={store.id} key={store.id}>{store.name}</option>
+                ))}
+              </select>
+            ) : null}
           </div>
         </header>
 

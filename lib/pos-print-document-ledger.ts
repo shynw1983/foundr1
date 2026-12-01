@@ -1,23 +1,30 @@
+import { publishStoreRelayWakeAfterResponse } from './store-relay-realtime';
 import { invoiceRecipientStem } from './pos-invoice';
 import { createHash, randomUUID } from 'node:crypto';
 import { sql } from './db';
 import type { EmployeeSession } from './auth';
 import type { PosPrintDocumentSnapshot } from './pos-print-document-builder';
-import type { PosCheckoutPrintDocuments, PosPrintDocument, PosPrintDocumentClaim, PosPrintDocumentMutation, PosPrintDocumentQueue, PosPrintMode } from './pos-print-document-contract';
+import { POS_STANDALONE_KITCHEN_KEY_PREFIX, type PosCheckoutPrintDocuments, type PosPrintDocument, type PosPrintDocumentClaim, type PosPrintDocumentMutation, type PosPrintDocumentQueue, type PosPrintMode } from './pos-print-document-contract';
 import { getKitchenPrinterForBrand, getReceiptPrinter, hasPosPrinterDestination, normalizePosPrinterSettings, type PosPrintPayload } from './pos-printer';
 import { ownerGuardSql, relayStations, requireRelayOwner } from './store-relay';
 import { relayPrintLock, relayReceiptWithRefundNotice } from './store-relay-print-policy';
 
 // Eligibility and state fragments are fixed SQL, shared by reads and guarded writes.
+const standaloneKitchenDocument = `d.document_key like '${POS_STANDALONE_KITCHEN_KEY_PREFIX}%'`;
 export const posPrintDocumentEligibleSql = `(o.payment_status in ('paid','partial_refunded')
   and o.status not in ('cancelled','refund_pending') and (d.kind='receipt' or (
     o.status in ('new','preparing','ready') and (
       (d.item_id is not null and exists(select 1 from store_customer_order_items pi
         where pi.id=d.item_id and pi.order_id=o.id and pi.refund_status<>'refunded' and cardinality(pi.refunded_option_keys)=0)
         and not exists(select 1 from order_production_tasks pt where pt.order_item_id=d.item_id and pt.handed_off_at is not null))
-      or (d.item_id is null and not exists(select 1 from store_customer_order_items pi where pi.order_id=o.id and (pi.refund_status='refunded' or cardinality(pi.refunded_option_keys)>0))
+      or (d.item_id is null and not exists(select 1 from store_customer_order_items pi where pi.order_id=o.id and (
+          case when ${standaloneKitchenDocument} then
+            o.customer_summary->'items'->(pi.sort_order)->>'posTicketMode'='kitchen_only'
+            and (pi.refund_status='refunded' or pi.refunded_quantity>0 or cardinality(pi.refunded_option_keys)>0)
+          else pi.refund_status='refunded' or cardinality(pi.refunded_option_keys)>0 end))
         and not exists(select 1 from order_production_tasks pt where pt.order_id=o.id
-          and (d.brand_id is null or pt.brand_id=d.brand_id) and pt.handed_off_at is not null))
+          and (d.brand_id is null or pt.brand_id=d.brand_id) and pt.handed_off_at is not null
+          and (not (${standaloneKitchenDocument}) or pt.order_item_id is null)))
     )
   )))`;
 // Transport ownership is encoded in the immutable job key, including superseded
@@ -277,6 +284,7 @@ export async function mutatePosPrintDocument(body: PosPrintDocumentMutation, ses
     if (body.action === 'claim') return { document: document(row), transport: row.transport === 'relay' ? 'relay' : 'direct', shouldPrint: false, alreadyDone: true };
     return { ok: true, document: document(row), alreadyDone: true };
   }
+  if (relayId && body.relayOwner) publishStoreRelayWakeAfterResponse(storeId, body.relayOwner.stationId);
   row = (await readRow(storeId, documentId))!;
   if (body.action !== 'claim') return { ok: true, document: document(row) };
   return { document: document(row), transport: relayId ? 'relay' : 'direct', shouldPrint: !relayId, queued: Boolean(relayId),

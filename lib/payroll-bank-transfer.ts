@@ -178,6 +178,6 @@ export function buildGmoPayrollCsv(items: PayrollTransferItem[]) {
   return [headers, ...rows].map((row) => row.map(csvEscape).join(",")).join("\r\n") + "\r\n";
 }
 
-export function sha256Hex(content: string) {
-  return createHash("sha256").update(content, "utf8").digest("hex");
+export function sha256Hex(content: string | Uint8Array) {
+  return createHash("sha256").update(content).digest("hex");
 }

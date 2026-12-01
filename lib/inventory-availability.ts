@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {selectInventoryIdentity} from './inventory-target-identity';
 import { assertNoWholeStoreSync, withInventoryOperationLock } from "./inventory-operation-lock";
 import { sql } from "./db";
+import { isDemaeManualOnly } from "./bridge-manual-platform";
+import { notifyBridgeInventorySync } from "./bridge-menu-sync-notifications";
 import { reconcileInventoryCommandsSql } from "./inventory-command-supersession";
 import {
   publishBridgeCommandAvailable,
@@ -136,6 +138,7 @@ async function applyInventoryAvailabilityUnlocked(input: {
 }) {
   const { storeId, resolution, isAvailable } = input;
   await assertNoWholeStoreSync(storeId);
+  const manualDemae = await isDemaeManualOnly(storeId);
   const syncRunId = randomUUID();
   const syncSource = input.syncSource ?? (input.statusSource === "Siri" ? "siri" : "store");
   const feedbackLabel = input.feedbackLabel?.trim() || resolution.ingredientLabel;
@@ -378,6 +381,8 @@ async function applyInventoryAvailabilityUnlocked(input: {
   } else {
     configuredPlatforms = platforms;
   }
+  const manualPlatforms = manualDemae && configuredPlatforms.includes("demae_can") ? ["demae_can"] : [];
+  if (manualPlatforms.length) configuredPlatforms = configuredPlatforms.filter(platform => platform !== "demae_can");
   const commandRows: Array<{ id: string; platform: string; status: "pending" | "succeeded"; error: string }> = [];
   const externalIdMappings = await loadInventoryPlatformExternalIdMap(storeId, resolution.targets);
   for (const platform of configuredPlatforms) {
@@ -486,6 +491,7 @@ async function applyInventoryAvailabilityUnlocked(input: {
         isAvailable,
         persistOverall: input.persistOverall !== false,
         platforms: configuredPlatforms,
+        ...(manualPlatforms.length ? { manualPlatforms } : {}),
         platformStates: input.platformStates ?? {},
         platformOverride: input.platformOverride ?? null,
         targetCount: resolution.targets.length
@@ -493,12 +499,18 @@ async function applyInventoryAvailabilityUnlocked(input: {
     )
     on conflict (id) do nothing
   `;
+  const lastCommandId = commandRows.at(-1)?.id;
+  if (manualPlatforms.length && lastCommandId) {
+    await notifyBridgeInventorySync(storeId, lastCommandId)
+      .catch(() => console.error("bridge_inventory_sync_completion_notification_failed", lastCommandId));
+  }
   const syncRun = {
     id: syncRunId,
     itemLabel: feedbackLabel,
     isAvailable,
     source: syncSource,
     createdAt: new Date().toISOString(),
+    ...(manualPlatforms.length ? { manualPlatforms } : {}),
     platforms: [
       { commandId: `${syncRunId}-foundr1`, platform: "foundr1", status: "succeeded", error: "" },
       ...commandRows.map((command) => ({

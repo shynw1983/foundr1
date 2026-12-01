@@ -665,7 +665,19 @@ export default function SalesPage() {
   }
 
   useEffect(() => {
-    void loadSales(getStoredSalesMonth(), getStoredSalesStoreId(), getStoredSalesRange());
+    const query = new URLSearchParams(window.location.search);
+    const startDate = query.get("startDate") ?? "";
+    const endDate = query.get("endDate") ?? "";
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const requestedRange = datePattern.test(startDate) && datePattern.test(endDate) && startDate <= endDate
+      ? { preset: "custom" as const, startDate, endDate }
+      : null;
+    const requestedMonth = requestedRange ? requestedRange.endDate.slice(0, 7) : getStoredSalesMonth();
+    if (requestedRange) {
+      setMonth(requestedMonth);
+      setRange(requestedRange);
+    }
+    void loadSales(requestedMonth, query.get("storeId") || getStoredSalesStoreId(), requestedRange ?? getStoredSalesRange());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -891,16 +903,18 @@ export default function SalesPage() {
               storeSalesRange("month", nextRange.startDate, nextRange.endDate);
               void loadSales(nextMonth, selectedStoreId, { preset: "month", ...nextRange });
             }} />
-            <select value={selectedStoreId} onChange={(event) => {
-              setSelectedStoreId(event.target.value);
-              setFilesBySource({});
-              storeSalesSelection(month, event.target.value);
-              void loadSales(month, event.target.value, range);
-            }}>
-              {(summary?.stores.length ? summary.stores : importState.stores).map((store) => (
-                <option value={store.id} key={store.id}>{store.name}</option>
-              ))}
-            </select>
+            {(summary?.stores.length ? summary.stores : importState.stores).length > 1 ? (
+              <select value={selectedStoreId} onChange={(event) => {
+                setSelectedStoreId(event.target.value);
+                setFilesBySource({});
+                storeSalesSelection(month, event.target.value);
+                void loadSales(month, event.target.value, range);
+              }}>
+                {(summary?.stores.length ? summary.stores : importState.stores).map((store) => (
+                  <option value={store.id} key={store.id}>{store.name}</option>
+                ))}
+              </select>
+            ) : null}
           </div>
         </header>
 

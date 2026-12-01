@@ -21,6 +21,21 @@ export function getOrderPushConfig() {
   };
 }
 
+export function getHqSupplyPushConfig() {
+  const projectId = process.env.FCM_PROJECT_ID || "";
+  const applicationId = process.env.FCM_OS_ANDROID_APP_ID || "";
+  const apiKey = process.env.FCM_OS_ANDROID_API_KEY || "";
+  const senderId = process.env.FCM_SENDER_ID || "";
+  const enabled = process.env.HQ_SUPPLY_PUSH_ENABLED === "true"
+    && Boolean(projectId && applicationId && apiKey && senderId && getServerIdentity().valid);
+  return { enabled, firebase: enabled ? { projectId, applicationId, apiKey, senderId } : null };
+}
+
+export function getStoreSupplyPushConfig() {
+  const config = getOrderPushConfig();
+  return { enabled: process.env.HQ_SUPPLY_PUSH_ENABLED === "true" && config.fcm, firebase: config.firebase };
+}
+
 let accessToken: { value: string; expiresAt: number } | null = null;
 let pendingAccessToken: Promise<string> | null = null;
 
@@ -82,7 +97,6 @@ export class OrderPushTransportError extends Error {
 }
 
 async function sendFcmMessage(message: object, validateOnly = false) {
-  if (!getOrderPushConfig().fcm) throw new OrderPushTransportError("FCM_NOT_CONFIGURED");
   const response = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(process.env.FCM_PROJECT_ID!)}/messages:send`, {
     method: "POST",
     headers: { Authorization: `Bearer ${await getFcmAccessToken()}`, "Content-Type": "application/json" },
@@ -99,11 +113,32 @@ async function sendFcmMessage(message: object, validateOnly = false) {
 
 // Deployment check: Firebase validates authorization and payload without delivering a message.
 export async function verifyOrderPushTransport() {
+  if (!getOrderPushConfig().fcm) throw new OrderPushTransportError("FCM_NOT_CONFIGURED");
   await sendFcmMessage({
     topic: "foundr1-store-transport-validation",
     data: { type: "store_push_transport_validation" },
     android: { priority: "high", ttl: "60s", restricted_package_name: "jp.foundr1.store" }
   }, true);
+}
+
+export async function sendHqSupplyPush(token: string, payload: Record<string, string>, ttlSeconds: number) {
+  if (!getHqSupplyPushConfig().enabled) throw new OrderPushTransportError("FCM_OS_NOT_CONFIGURED");
+  await sendFcmMessage({
+    token,
+    // The OS APK validates the active local session/scope before posting an Android notification.
+    data: payload,
+    android: { priority: "high", ttl: `${Math.max(1, Math.min(600, Math.floor(ttlSeconds)))}s`, restricted_package_name: "jp.foundr1.os.mobile" }
+  });
+}
+
+export async function sendStoreSupplyPush(token: string, payload: Record<string, string>, ttlSeconds: number) {
+  if (!getStoreSupplyPushConfig().enabled) throw new OrderPushTransportError("FCM_STORE_SUPPLY_NOT_CONFIGURED");
+  await sendFcmMessage({
+    token,
+    // Store supply updates have no location dependency and never prepare/accept an order.
+    data: payload,
+    android: { priority: "high", ttl: `${Math.max(1, Math.min(600, Math.floor(ttlSeconds)))}s`, restricted_package_name: "jp.foundr1.store" }
+  });
 }
 
 export async function sendOrderPush(device: OrderPushDevice, payload: Record<string, string>, options: { ttlSeconds?: number } = {}) {

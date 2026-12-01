@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import type { GbpPeriod } from './google-business-hours-policy';
+import type { GbpPeriod, GbpRegularPeriod } from './google-business-hours-policy';
 
 export const gbpScope = 'https://www.googleapis.com/auth/business.manage';
 export const gbpCallbackPath = '/api/os/google-business/oauth';
@@ -42,7 +42,7 @@ export async function googleAccessToken(storeId: string, ciphertext: string) {
   const token = await exchangeGoogleToken({ grant_type: 'refresh_token', refresh_token: openGoogleSecret(ciphertext, storeId) });
   return token.access_token!;
 }
-export type GoogleLocation = { name: string; title: string; storefrontAddress?: { addressLines?: string[]; locality?: string; administrativeArea?: string }; regularHours?: { periods?: unknown[] }; specialHours?: { specialHourPeriods?: GbpPeriod[] }; metadata?: { hasPendingEdits?: boolean } };
+export type GoogleLocation = { name: string; title: string; storefrontAddress?: { addressLines?: string[]; locality?: string; administrativeArea?: string }; regularHours?: { periods?: GbpRegularPeriod[] }; specialHours?: { specialHourPeriods?: GbpPeriod[] }; metadata?: { hasPendingEdits?: boolean } };
 export async function googleRequest<T>(token: string, url: string, body?: unknown): Promise<T> {
   const response = await fetch(url, {
     method: body ? 'PATCH' : 'GET', headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },

@@ -700,6 +700,22 @@ drop index if exists employee_work_store_payroll_history_effective_idx;
 create index if not exists employee_work_store_payroll_history_effective_revision_idx
   on employee_work_store_payroll_history(employee_id, store_id, wage_valid_from, commute_valid_from, updated_at desc);
 
+alter table employee_work_stores add column if not exists payroll_baseline jsonb;
+alter table employee_work_store_payroll_history add column if not exists wage_superseded_by uuid;
+alter table employee_work_store_payroll_history add column if not exists commute_superseded_by uuid;
+
+create or replace function lock_employee_payroll_revision(target_employee uuid, expected_updated_at timestamptz)
+returns void language plpgsql as $$
+begin
+  perform 1 from employees
+    where id = target_employee and updated_at = expected_updated_at
+    for update;
+  if not found then
+    raise exception 'employee payroll revision changed' using errcode = '40001';
+  end if;
+end;
+$$;
+
 create table if not exists employee_lifecycle_cases (
   id uuid primary key default gen_random_uuid(),
   employee_id uuid not null references employees(id) on delete cascade,
@@ -2308,6 +2324,8 @@ create table if not exists pos_store_settings (
   updated_at timestamptz not null default now()
 );
 
+alter table pos_store_settings add column if not exists payment_rounding jsonb not null default '{}'::jsonb;
+
 alter table pos_store_settings add column if not exists dine_in_enabled boolean not null default true;
 alter table pos_store_settings add column if not exists takeout_enabled boolean not null default true;
 alter table pos_store_settings add column if not exists external_payment_terminal_brand text not null default 'PayCAS';
@@ -3345,6 +3363,21 @@ create table if not exists pos_cash_sessions (
 alter table pos_cash_sessions add column if not exists opening_cash_breakdown jsonb not null default '{}'::jsonb;
 alter table pos_cash_sessions add column if not exists counted_cash_breakdown jsonb not null default '{}'::jsonb;
 
+create table if not exists pos_cash_session_corrections (
+  id uuid primary key default gen_random_uuid(),
+  store_id uuid not null references stores(id) on delete cascade,
+  session_id uuid not null,
+  business_date date not null,
+  expected_cash_amount integer not null,
+  previous_counted_cash_amount integer check (previous_counted_cash_amount >= 0),
+  previous_counted_cash_breakdown jsonb not null default '{}'::jsonb,
+  counted_cash_amount integer not null check (counted_cash_amount between 0 and 99999999),
+  reason text not null check (char_length(btrim(reason)) between 1 and 500),
+  created_by uuid references employees(id) on delete set null,
+  created_by_name text not null default '',
+  created_at timestamptz not null default now()
+);
+
 create table if not exists pos_cash_movements (
   id uuid primary key default gen_random_uuid(),
   session_id uuid not null references pos_cash_sessions(id) on delete cascade,
@@ -4289,6 +4322,8 @@ create unique index if not exists idx_pos_cash_sessions_one_open_per_store
   on pos_cash_sessions(store_id)
   where status = 'open';
 create index if not exists idx_pos_cash_movements_session on pos_cash_movements(session_id, created_at desc);
+create index if not exists idx_pos_cash_session_corrections_store_date on pos_cash_session_corrections(store_id, business_date, created_at desc);
+create index if not exists idx_pos_cash_session_corrections_session on pos_cash_session_corrections(session_id, created_at desc);
 create index if not exists idx_pos_order_corrections_store_date on pos_order_corrections(store_id, business_date, created_at desc);
 create index if not exists idx_pos_order_corrections_order on pos_order_corrections(order_id, created_at desc);
 create index if not exists idx_sales_orders_store_channel_paid on sales_orders(store_id, channel, paid_at desc);
@@ -4991,6 +5026,23 @@ create table if not exists store_relay_events (
 alter table store_relay_stations add column if not exists scale_tare_context jsonb not null default '{}'::jsonb;
 alter table store_relay_stations add column if not exists scale_filter_state jsonb not null default '{}'::jsonb;
 
+create table if not exists store_relay_scale_diagnostics (
+  station_id uuid not null references store_relay_stations(id) on delete cascade,
+  source text not null check (source in ('android', 'pos', 'server')),
+  id uuid not null,
+  occurred_at timestamptz not null,
+  received_at timestamptz not null default clock_timestamp(),
+  code text not null check (char_length(code) between 1 and 80),
+  session_id uuid,
+  client_version integer check (client_version > 0),
+  detail integer check (detail between 0 and 3600000),
+  primary key(station_id, source, id)
+);
+create index if not exists store_relay_scale_diagnostics_station_time
+  on store_relay_scale_diagnostics(station_id, occurred_at desc, id);
+create index if not exists store_relay_scale_diagnostics_expiry
+  on store_relay_scale_diagnostics(received_at);
+
 create table if not exists store_relay_scale_captures (
   id uuid primary key default gen_random_uuid(),
   station_id uuid not null references store_relay_stations(id),
@@ -5229,8 +5281,11 @@ create table if not exists local_bridge_execution_routes (
   platform text not null,
   device_id uuid not null references local_bridge_devices(id),
   probe_command_id uuid references local_bridge_commands(id) on delete set null,
+  execution_enabled boolean not null default false,
   primary key (store_id, platform)
 );
+alter table local_bridge_execution_routes
+  add column if not exists execution_enabled boolean not null default false;
 
 -- Apply before deploying the Google Business hours integration. No existing shift/business-hour data is rewritten.
 alter table timecard_shift_publications add column if not exists shift_snapshot jsonb;
@@ -5370,3 +5425,1446 @@ do $$ declare item record; begin
 end $$;
 alter table google_business_connections drop constraint if exists google_business_connection_ready;
 alter table google_business_connections add constraint google_business_connection_ready check(not enabled or(token_ciphertext is not null and location_name is not null));
+
+-- Headquarters supply orders and franchise receivables
+
+create table if not exists hq_supply_offers (
+  store_id uuid not null references stores(id),
+  product_id uuid not null references products(id) on delete cascade,
+  unit text not null check (btrim(unit) <> ''),
+  unit_price integer not null check (unit_price between 1 and 100000000),
+  active boolean not null default true,
+  updated_by uuid references employees(id) on delete set null,
+  updated_at timestamptz not null default now(),
+  primary key (store_id, product_id)
+);
+
+create table if not exists hq_supply_orders (
+  id uuid primary key default gen_random_uuid(),
+  store_id uuid not null references stores(id),
+  requested_by uuid references employees(id) on delete set null,
+  request_id uuid not null,
+  request_items jsonb not null,
+  status text not null default 'requested' check (status in ('requested', 'accepted', 'declined')),
+  expected_date date,
+  confirmed_by uuid references employees(id) on delete set null,
+  confirmed_at timestamptz,
+  created_at timestamptz not null default now(),
+  unique (store_id, request_id)
+);
+create index if not exists hq_supply_orders_store_created_idx on hq_supply_orders (store_id, created_at desc);
+
+create table if not exists hq_supply_order_items (
+  id uuid primary key default gen_random_uuid(),
+  order_id uuid not null references hq_supply_orders(id),
+  product_id uuid not null, -- SKU snapshot remains stable when the master is removed
+  name text not null,
+  unit text not null,
+  unit_price integer not null check (unit_price between 1 and 100000000),
+  requested_quantity integer not null check (requested_quantity between 1 and 999),
+  accepted_quantity integer check (accepted_quantity between 0 and requested_quantity)
+);
+create index if not exists hq_supply_order_items_order_idx on hq_supply_order_items (order_id);
+
+create table if not exists hq_supply_deliveries (
+  id uuid primary key default gen_random_uuid(),
+  order_item_id uuid not null references hq_supply_order_items(id),
+  request_id uuid not null unique,
+  quantity integer not null check (quantity between 1 and 999),
+  shipped_by uuid references employees(id) on delete set null,
+  shipped_at timestamptz not null default clock_timestamp(),
+  received_quantity integer check (received_quantity between 0 and quantity),
+  received_by uuid references employees(id) on delete set null,
+  received_at timestamptz,
+  check ((received_quantity is null) = (received_at is null))
+);
+create index if not exists hq_supply_deliveries_item_idx on hq_supply_deliveries (order_item_id);
+
+create table if not exists hq_supply_invoices (
+  id uuid primary key default gen_random_uuid(),
+  store_id uuid not null references stores(id),
+  billing_month date not null check (extract(day from billing_month) = 1),
+  issued_by uuid references employees(id) on delete set null,
+  issued_at timestamptz not null default clock_timestamp(),
+  paid_by uuid references employees(id) on delete set null,
+  paid_at timestamptz,
+  unique (store_id, billing_month)
+);
+
+create table if not exists hq_supply_invoice_deliveries (
+  invoice_id uuid not null references hq_supply_invoices(id),
+  delivery_id uuid primary key references hq_supply_deliveries(id)
+);
+create index if not exists hq_supply_invoice_deliveries_invoice_idx on hq_supply_invoice_deliveries (invoice_id);
+
+-- A supply offer requires the SKU's current publication and orderability at that store.
+create or replace function hq_supply_eligible_products(target_store uuid)
+returns table (product_id uuid, name text, unit text)
+language sql stable as $$
+  select p.id, p.name, p.unit
+  from products p
+  left join lateral (
+    select count(*) as total, bool_or(usage.is_orderable) as enabled
+    from product_brand_usages usage
+    join store_brands sb on sb.brand_id = usage.brand_id and sb.store_id = target_store
+    where usage.product_id = p.id
+  ) brand on true
+  where p.is_orderable and btrim(p.unit) <> ''
+    and (p.brand_scope = 'common' or (p.brand_scope = 'specific' and brand.total > 0))
+    and (brand.total = 0 or brand.enabled)
+    and (p.catalog_visibility = 'brand_stores' or (
+      p.catalog_visibility = 'selected_stores' and exists (
+        select 1 from product_catalog_store_grants g where g.store_id = target_store and g.product_id = p.id
+      )
+    ))
+$$;
+
+create or replace function hq_supply_billable_deliveries(target_store uuid)
+returns table (delivery_id uuid, received_at timestamptz, quantity integer, amount bigint)
+language sql stable as $$
+  select d.id, d.received_at, d.received_quantity, d.received_quantity::bigint * i.unit_price
+  from hq_supply_deliveries d
+  join hq_supply_order_items i on i.id = d.order_item_id
+  join hq_supply_orders o on o.id = i.order_id
+  where o.store_id = target_store and d.received_quantity > 0
+    and not exists (select 1 from hq_supply_invoice_deliveries b where b.delivery_id = d.id)
+$$;
+
+-- Called after application authorization. A store lock serializes acceptance,
+-- shipments, receipt confirmation and billing, including concurrent retry requests.
+create or replace function hq_supply_apply(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  result_id uuid;
+  target_id uuid;
+  requested_qty integer;
+  billing_period date;
+  promise_date date;
+  expected_lines integer;
+  actual_lines integer;
+  order_row hq_supply_orders%rowtype;
+  delivery_row hq_supply_deliveries%rowtype;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+
+  case operation
+    when 'catalog' then
+      target_id := (payload->>'productId')::uuid;
+      if not (payload->>'active')::boolean then
+        update hq_supply_offers set active = false, updated_by = actor, updated_at = clock_timestamp()
+          where store_id = target_store and product_id = target_id returning product_id into result_id;
+        return result_id;
+      end if;
+      perform 1 from products where id = target_id for share;
+      insert into hq_supply_offers(store_id, product_id, unit, unit_price, active, updated_by)
+        select target_store, p.product_id, p.unit, (payload->>'unitPrice')::integer, true, actor
+        from hq_supply_eligible_products(target_store) p where p.product_id = target_id
+        on conflict (store_id, product_id) do update
+          set unit = excluded.unit, unit_price = excluded.unit_price, active = true,
+              updated_by = actor, updated_at = clock_timestamp()
+        returning product_id into result_id;
+
+    when 'order' then
+      select * into order_row from hq_supply_orders
+        where store_id = target_store and request_id = (payload->>'requestId')::uuid;
+      if found then
+        if order_row.requested_by = actor and order_row.request_items = payload->'items' then return order_row.id; end if;
+        return null;
+      end if;
+      expected_lines := jsonb_array_length(payload->'items');
+      perform 1 from products p where p.id in (
+        select (entry->>'productId')::uuid from jsonb_array_elements(payload->'items') entry
+      ) order by p.id for share;
+      insert into hq_supply_orders(store_id, requested_by, request_id, request_items)
+        values (target_store, actor, (payload->>'requestId')::uuid, payload->'items')
+        returning id into result_id;
+      insert into hq_supply_order_items(order_id, product_id, name, unit, unit_price, requested_quantity)
+        select result_id, p.product_id, p.name, offer.unit, offer.unit_price, (entry->>'quantity')::integer
+        from jsonb_array_elements(payload->'items') entry
+        join hq_supply_offers offer on offer.store_id = target_store and offer.product_id = (entry->>'productId')::uuid
+        join hq_supply_eligible_products(target_store) p on p.product_id = offer.product_id and p.unit = offer.unit
+        where offer.active and offer.unit_price = (entry->>'unitPrice')::integer and offer.unit = entry->>'unit';
+      get diagnostics actual_lines = row_count;
+      if actual_lines <> expected_lines then
+        raise exception 'hq_supply_catalog_changed' using errcode = 'P0001';
+      end if;
+
+    when 'accept' then
+      target_id := (payload->>'orderId')::uuid;
+      promise_date := (payload->>'expectedDate')::date;
+      select * into order_row from hq_supply_orders where store_id = target_store and id = target_id;
+      if not found then return null; end if;
+      expected_lines := (select count(*) from hq_supply_order_items where order_id = target_id);
+      if expected_lines <> jsonb_array_length(payload->'items') then return null; end if;
+      select count(*) into actual_lines
+      from jsonb_array_elements(payload->'items') entry
+      join hq_supply_order_items i on i.id = (entry->>'itemId')::uuid and i.order_id = target_id
+      where (entry->>'quantity')::integer between 0 and i.requested_quantity
+        and (order_row.status = 'requested' or i.accepted_quantity = (entry->>'quantity')::integer);
+      if actual_lines <> expected_lines then return null; end if;
+      if order_row.status <> 'requested' then
+        if order_row.expected_date is not distinct from promise_date then return target_id; end if;
+        return null;
+      end if;
+      update hq_supply_order_items i set accepted_quantity = (entry->>'quantity')::integer
+        from jsonb_array_elements(payload->'items') entry where i.order_id = target_id and i.id = (entry->>'itemId')::uuid;
+      update hq_supply_orders
+        set status = case when exists (select 1 from hq_supply_order_items where order_id = target_id and accepted_quantity > 0)
+                          then 'accepted' else 'declined' end,
+            expected_date = promise_date, confirmed_at = clock_timestamp(), confirmed_by = actor
+        where id = target_id returning id into result_id;
+
+    when 'ship' then
+      target_id := (payload->>'itemId')::uuid;
+      requested_qty := (payload->>'quantity')::integer;
+      perform 1 from hq_supply_order_items i join hq_supply_orders o on o.id = i.order_id
+        where i.id = target_id and o.store_id = target_store and o.status = 'accepted';
+      if not found then return null; end if;
+      select * into delivery_row from hq_supply_deliveries where request_id = (payload->>'requestId')::uuid;
+      if found then
+        if delivery_row.order_item_id = target_id and delivery_row.quantity = requested_qty and delivery_row.shipped_by = actor
+          then return delivery_row.id; end if;
+        return null;
+      end if;
+      insert into hq_supply_deliveries(order_item_id, request_id, quantity, shipped_by)
+        select i.id, (payload->>'requestId')::uuid, requested_qty, actor
+        from hq_supply_order_items i where i.id = target_id and requested_qty <= i.accepted_quantity - coalesce((
+          select sum(coalesce(d.received_quantity, d.quantity)) from hq_supply_deliveries d where d.order_item_id = i.id
+        ), 0) returning id into result_id;
+
+    when 'receive' then
+      target_id := (payload->>'deliveryId')::uuid;
+      requested_qty := (payload->>'quantity')::integer;
+      select d.* into delivery_row
+      from hq_supply_deliveries d join hq_supply_order_items i on i.id = d.order_item_id
+      join hq_supply_orders o on o.id = i.order_id where o.store_id = target_store and d.id = target_id;
+      if not found or requested_qty > delivery_row.quantity then return null; end if;
+      if delivery_row.received_at is not null then
+        if delivery_row.received_quantity = requested_qty then return delivery_row.id; end if;
+        return null;
+      end if;
+      update hq_supply_deliveries set received_quantity = requested_qty, received_by = actor, received_at = clock_timestamp()
+        where id = target_id returning id into result_id;
+
+    when 'invoice' then
+      billing_period := (payload->>'month' || '-01')::date;
+      if billing_period >= date_trunc('month', clock_timestamp() at time zone 'Asia/Tokyo')::date then return null; end if;
+      select id into result_id from hq_supply_invoices where store_id = target_store and billing_month = billing_period;
+      if found then return result_id; end if;
+      if exists (select 1 from hq_supply_invoices where store_id = target_store and billing_month > billing_period)
+        then return null; end if;
+      insert into hq_supply_invoices(store_id, billing_month, issued_by)
+        select target_store, billing_period, actor where exists (
+          select 1 from hq_supply_billable_deliveries(target_store)
+          where received_at < ((billing_period + interval '1 month') at time zone 'Asia/Tokyo')
+        ) returning id into result_id;
+      if result_id is not null then
+        insert into hq_supply_invoice_deliveries(invoice_id, delivery_id)
+          select result_id, delivery_id from hq_supply_billable_deliveries(target_store)
+          where received_at < ((billing_period + interval '1 month') at time zone 'Asia/Tokyo');
+      end if;
+
+    when 'paid' then
+      update hq_supply_invoices
+        set paid_by = case when paid_at is null then actor else paid_by end,
+            paid_at = coalesce(paid_at, clock_timestamp())
+        where store_id = target_store and id = (payload->>'invoiceId')::uuid returning id into result_id;
+
+    else return null;
+  end case;
+  return result_id;
+end
+$$;
+
+alter table hq_supply_orders
+  add column if not exists fulfillment_method text check (fulfillment_method in ('delivery', 'pickup')),
+  add column if not exists preferred_at timestamp without time zone
+    check (preferred_at is null or fulfillment_method is not null),
+  add column if not exists scheduled_at timestamp without time zone;
+
+-- The timestamps are Japanese local date/times. Keep the schedule and the
+-- existing order or acceptance in one transaction and under the same lock.
+create or replace function hq_supply_apply_with_schedule(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  previous_order hq_supply_orders%rowtype;
+  result_id uuid;
+  method text;
+  preference timestamp without time zone;
+  schedule timestamp without time zone;
+begin
+  if operation not in ('order', 'accept') then
+    return hq_supply_apply(target_store, actor, operation, payload);
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  if operation = 'order' then
+    method := payload->>'fulfillmentMethod';
+    preference := (payload->>'preferredAt')::timestamp;
+    select * into previous_order from hq_supply_orders
+      where store_id = target_store and request_id = (payload->>'requestId')::uuid;
+    if found and (previous_order.fulfillment_method is distinct from method
+      or previous_order.preferred_at is distinct from preference) then
+      return null;
+    end if;
+  else
+    schedule := (payload->>'scheduledAt')::timestamp;
+    select * into previous_order from hq_supply_orders
+      where store_id = target_store and id = (payload->>'orderId')::uuid;
+    if found then
+      if previous_order.fulfillment_method = 'pickup' and payload->>'expectedDate' is not null then return null; end if;
+      if previous_order.status <> 'requested' and previous_order.scheduled_at is distinct from schedule then return null; end if;
+    end if;
+  end if;
+
+  result_id := hq_supply_apply(target_store, actor, operation, payload);
+  if result_id is null then return null; end if;
+
+  if operation = 'order' and previous_order.id is null then
+    update hq_supply_orders set fulfillment_method = method, preferred_at = preference where id = result_id;
+  elsif operation = 'accept' and previous_order.status = 'requested' then
+    update hq_supply_orders set scheduled_at = schedule where id = result_id and status = 'accepted';
+  end if;
+  return result_id;
+end
+$$;
+
+-- Native OS HQ supply notifications. Store phone-alert registration and data are separate.
+create table if not exists hq_supply_push_devices (
+  installation_id uuid primary key,
+  employee_id uuid not null references employees(id) on delete cascade,
+  session_id uuid not null references employee_sessions(id) on delete cascade,
+  scope_store_id uuid references stores(id) on delete cascade,
+  token text not null check (length(token) between 20 and 4096),
+  token_hash text not null unique,
+  binding_id uuid not null default gen_random_uuid(),
+  revoked_at timestamptz
+);
+
+-- The owner permission is locked on; manager is allowed unless disabled explicitly.
+-- Mirror module.hq_supply_orders in lib/role-permissions.ts; check current DB state at send time.
+create or replace view hq_supply_push_active_sessions as
+select s.id as session_id, e.id as employee_id
+from employee_sessions s
+join employees e on e.id = s.employee_id
+where s.revoked_at is null and s.expires_at > now()
+  and e.status = 'active' and e.session_version = s.session_version
+  and (e.role = 'owner' or (e.role = 'manager' and not exists (
+    select 1 from role_permissions p
+    where p.role = 'manager' and p.permission_key = 'module.hq_supply_orders' and not p.is_enabled
+  )));
+
+create table if not exists hq_supply_push_outbox (
+  order_id uuid primary key references hq_supply_orders(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  fanout_at timestamptz
+);
+create index if not exists hq_supply_push_outbox_due_idx
+  on hq_supply_push_outbox(created_at) where fanout_at is null;
+create index if not exists hq_supply_push_outbox_retention_idx on hq_supply_push_outbox(created_at);
+
+create table if not exists hq_supply_push_deliveries (
+  order_id uuid not null references hq_supply_push_outbox(order_id) on delete cascade,
+  installation_id uuid not null references hq_supply_push_devices(installation_id) on delete cascade,
+  binding_id uuid not null,
+  -- A replacement worker can recover a crashed claim without overwriting the replacement.
+  claim_id uuid,
+  attempts integer not null default 0,
+  next_attempt_at timestamptz not null default now(),
+  finished_at timestamptz,
+  primary key (order_id, installation_id)
+);
+create index if not exists hq_supply_push_delivery_due_idx
+  on hq_supply_push_deliveries(next_attempt_at) where finished_at is null and attempts < 3;
+create unique index if not exists hq_supply_push_delivery_claim_idx
+  on hq_supply_push_deliveries(claim_id) where claim_id is not null;
+create index if not exists hq_supply_push_device_session_idx on hq_supply_push_devices(session_id);
+create index if not exists hq_supply_push_delivery_installation_idx on hq_supply_push_deliveries(installation_id);
+
+create or replace function hq_supply_enqueue_new_order_push() returns trigger language plpgsql as $$
+begin
+  if current_setting('foundr1.hq_supply_push', true) = 'on' then
+    insert into hq_supply_push_outbox(order_id) values (new.id) on conflict do nothing;
+  end if;
+  return new;
+end
+$$;
+
+drop trigger if exists hq_supply_enqueue_new_order_push on hq_supply_orders;
+create trigger hq_supply_enqueue_new_order_push after insert on hq_supply_orders
+for each row when (new.status = 'requested') execute function hq_supply_enqueue_new_order_push();
+
+-- Enable the insert trigger only for production app writes with the feature enabled.
+-- Set the flag only within this transaction and restore its previous value after the call.
+create or replace function hq_supply_order_with_push(target_store uuid, actor uuid, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  previous_push text := current_setting('foundr1.hq_supply_push', true);
+  result_id uuid;
+begin
+  perform set_config('foundr1.hq_supply_push', 'on', true);
+  result_id := hq_supply_apply_with_schedule(target_store, actor, 'order', payload);
+  perform set_config('foundr1.hq_supply_push', coalesce(previous_push, ''), true);
+  return result_id;
+end
+$$;
+
+alter table hq_supply_orders
+  add column if not exists revision integer not null default 0 check (revision >= 0),
+  add column if not exists close_reason text check (close_reason in ('cancelled', 'replaced')),
+  add column if not exists replaces_order_id uuid references hq_supply_orders(id);
+
+alter table hq_supply_order_items
+  add column if not exists effective_quantity integer check (effective_quantity between 0 and 999);
+
+create table if not exists hq_supply_order_changes (
+  id uuid primary key,
+  order_id uuid not null references hq_supply_orders(id),
+  source text not null check (source in ('store', 'headquarters')),
+  kind text not null check (kind in ('amend', 'cancel', 'replace')),
+  reason text not null check (length(btrim(reason)) between 1 and 240),
+  lines jsonb not null check (jsonb_typeof(lines) = 'array'),
+  request_payload jsonb not null,
+  status text not null check (status in ('pending', 'applied', 'rejected')),
+  requested_by uuid references employees(id) on delete set null,
+  requested_at timestamptz not null default clock_timestamp(),
+  expected_revision integer not null check (expected_revision >= 0),
+  resolved_by uuid references employees(id) on delete set null,
+  resolved_at timestamptz,
+  resolution_reason text,
+  replacement_order_id uuid references hq_supply_orders(id),
+  check ((status = 'pending') = (resolved_at is null))
+);
+create index if not exists hq_supply_order_changes_order_idx
+  on hq_supply_order_changes(order_id, requested_at desc);
+create unique index if not exists hq_supply_order_changes_pending_idx
+  on hq_supply_order_changes(order_id) where status = 'pending';
+create unique index if not exists hq_supply_orders_replaces_idx
+  on hq_supply_orders(replaces_order_id) where replaces_order_id is not null;
+
+-- Plans describe only quantities still awaiting handover. Actual handovers and
+-- store confirmations remain immutable records in hq_supply_deliveries.
+create table if not exists hq_supply_delivery_plans (
+  id uuid primary key default gen_random_uuid(),
+  order_item_id uuid not null references hq_supply_order_items(id),
+  scheduled_at timestamp without time zone,
+  quantity integer not null check (quantity between 1 and 999)
+);
+create index if not exists hq_supply_delivery_plans_item_idx
+  on hq_supply_delivery_plans(order_item_id, scheduled_at, id);
+
+-- Enforce the effective quantity for old and new app deployments alike. A
+-- pending handover reserves its whole quantity until the store confirms it.
+create or replace function hq_supply_guard_delivery_insert() returns trigger language plpgsql as $$
+declare
+  target_store uuid;
+  order_row hq_supply_orders%rowtype;
+  item_row hq_supply_order_items%rowtype;
+  accounted integer;
+  unplanned integer;
+  consumed integer;
+  plan_row hq_supply_delivery_plans%rowtype;
+begin
+  select o.store_id into target_store from hq_supply_order_items i
+    join hq_supply_orders o on o.id = i.order_id where i.id = new.order_item_id;
+  if target_store is null then return new; end if;
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+
+  select * into item_row from hq_supply_order_items where id = new.order_item_id;
+  select * into order_row from hq_supply_orders where id = item_row.order_id;
+  select coalesce(sum(coalesce(received_quantity, quantity)), 0)::integer into accounted
+    from hq_supply_deliveries where order_item_id = item_row.id;
+  if order_row.status <> 'accepted' or order_row.close_reason is not null
+    or new.quantity > coalesce(item_row.effective_quantity, item_row.accepted_quantity, item_row.requested_quantity) - accounted then
+    raise exception 'hq_supply_quantity_changed' using errcode = 'P0001';
+  end if;
+
+  unplanned := new.quantity;
+  for plan_row in select * from hq_supply_delivery_plans where order_item_id = item_row.id
+    order by scheduled_at nulls last, id for update
+  loop
+    exit when unplanned = 0;
+    consumed := least(unplanned, plan_row.quantity);
+    if consumed = plan_row.quantity then
+      delete from hq_supply_delivery_plans where id = plan_row.id;
+    else
+      update hq_supply_delivery_plans set quantity = quantity - consumed where id = plan_row.id;
+    end if;
+    unplanned := unplanned - consumed;
+  end loop;
+  return new;
+end
+$$;
+
+drop trigger if exists hq_supply_guard_delivery_insert on hq_supply_deliveries;
+create trigger hq_supply_guard_delivery_insert before insert on hq_supply_deliveries
+for each row execute function hq_supply_guard_delivery_insert();
+
+create or replace function hq_supply_change_action(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  order_row hq_supply_orders%rowtype;
+  item_row hq_supply_order_items%rowtype;
+  change_row hq_supply_order_changes%rowtype;
+  delivery_row hq_supply_deliveries%rowtype;
+  line jsonb;
+  batch jsonb;
+  change_lines jsonb;
+  request_document jsonb;
+  action_id uuid;
+  target_order_id uuid;
+  target_item_id uuid;
+  replacement_id uuid;
+  replacement_item_id uuid;
+  mode text;
+  change_reason text;
+  decision text;
+  scheduled timestamp without time zone;
+  expected integer;
+  expected_status text;
+  accounted integer;
+  requested integer;
+  batch_quantity integer;
+  remaining integer;
+  total_remaining integer := 0;
+  total_effective integer := 0;
+  new_order_items jsonb := '[]'::jsonb;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+
+  if operation = 'ship' then
+    target_item_id := (payload->>'itemId')::uuid;
+    action_id := (payload->>'requestId')::uuid;
+    requested := (payload->>'quantity')::integer;
+    select * into item_row from hq_supply_order_items where id = target_item_id;
+    select * into order_row from hq_supply_orders where id = item_row.order_id and store_id = target_store;
+    if not found then return null; end if;
+    select * into delivery_row from hq_supply_deliveries d where d.request_id = action_id;
+    if found then
+      if delivery_row.order_item_id = target_item_id and delivery_row.quantity = requested and delivery_row.shipped_by = actor then
+        return delivery_row.id;
+      end if;
+      return null;
+    end if;
+    if order_row.status <> 'accepted' or order_row.close_reason is not null or requested not between 1 and 999 then return null; end if;
+    select coalesce(sum(coalesce(received_quantity, quantity)), 0)::integer into accounted
+      from hq_supply_deliveries where order_item_id = target_item_id;
+    if requested > coalesce(item_row.effective_quantity, item_row.accepted_quantity, item_row.requested_quantity) - accounted then
+      return null;
+    end if;
+    insert into hq_supply_deliveries(order_item_id, request_id, quantity, shipped_by)
+      values (target_item_id, action_id, requested, actor) returning id into action_id;
+    return action_id;
+  end if;
+
+  if operation = 'resolveChange' then
+    action_id := (payload->>'changeId')::uuid;
+    decision := payload->>'decision';
+    if decision is null or decision not in ('approve', 'reject') then return null; end if;
+    select c.* into change_row from hq_supply_order_changes c
+      join hq_supply_orders o on o.id = c.order_id
+      where c.id = action_id and o.store_id = target_store and c.source = 'store';
+    if not found then return null; end if;
+    if change_row.status <> 'pending' then
+      if (decision = 'approve' and change_row.status = 'applied') or (decision = 'reject' and change_row.status = 'rejected') then
+        return action_id;
+      end if;
+      return null;
+    end if;
+    if decision = 'reject' then
+      update hq_supply_order_changes set status = 'rejected', resolved_by = actor, resolved_at = clock_timestamp()
+        where id = action_id;
+      return action_id;
+    end if;
+    target_order_id := change_row.order_id;
+    mode := change_row.kind;
+    change_reason := change_row.reason;
+    expected := change_row.expected_revision;
+    expected_status := change_row.request_payload->>'expectedStatus';
+    change_lines := change_row.lines;
+    request_document := change_row.request_payload;
+  elsif operation in ('requestChange', 'applyChange') then
+    action_id := (payload->>'requestId')::uuid;
+    target_order_id := (payload->>'orderId')::uuid;
+    mode := payload->>'mode';
+    change_reason := btrim(payload->>'reason');
+    expected := (payload->>'expectedRevision')::integer;
+    expected_status := payload->>'expectedStatus';
+    change_lines := payload->'items';
+    if action_id is null or target_order_id is null or mode is null or mode not in ('amend', 'cancel', 'replace')
+      or change_reason is null or length(change_reason) not between 1 and 240 or expected is null or expected < 0
+      or expected_status is null or expected_status not in ('requested', 'accepted')
+      or jsonb_typeof(change_lines) is distinct from 'array' then return null; end if;
+    request_document := jsonb_build_object('orderId', target_order_id, 'requestId', action_id, 'mode', mode,
+      'reason', change_reason, 'expectedRevision', expected, 'expectedStatus', expected_status, 'items', change_lines);
+    select c.* into change_row from hq_supply_order_changes c join hq_supply_orders o on o.id = c.order_id
+      where c.id = action_id and o.store_id = target_store;
+    if found then
+      if change_row.order_id = target_order_id and change_row.requested_by = actor and change_row.request_payload = request_document
+        and change_row.source = (case when operation = 'requestChange' then 'store' else 'headquarters' end) then
+        return action_id;
+      end if;
+      return null;
+    end if;
+  else
+    return null;
+  end if;
+
+  select * into order_row from hq_supply_orders o where o.id = target_order_id and o.store_id = target_store;
+  if not found or order_row.close_reason is not null or order_row.status = 'declined'
+    or order_row.revision <> expected or order_row.status <> expected_status then return null; end if;
+  if jsonb_array_length(change_lines) <> (select count(*) from hq_supply_order_items i where i.order_id = target_order_id)
+    or (select count(distinct entry->>'itemId') from jsonb_array_elements(change_lines) entry) <> jsonb_array_length(change_lines)
+    then return null; end if;
+
+  -- The accounted snapshot protects both confirmed receipts and handovers still
+  -- awaiting confirmation. A changed receipt invalidates an older proposal.
+  for line in select value from jsonb_array_elements(change_lines)
+  loop
+    target_item_id := (line->>'itemId')::uuid;
+    select * into item_row from hq_supply_order_items i where i.id = target_item_id and i.order_id = target_order_id;
+    if not found or jsonb_typeof(line->'batches') is distinct from 'array'
+      or coalesce(line->>'accountedQuantity', '') !~ '^[0-9]{1,3}$' then return null; end if;
+    if jsonb_array_length(line->'batches') > 12 then return null; end if;
+    select coalesce(sum(coalesce(received_quantity, quantity)), 0)::integer into accounted
+      from hq_supply_deliveries where order_item_id = target_item_id;
+    if accounted <> (line->>'accountedQuantity')::integer then return null; end if;
+    remaining := 0;
+    for batch in select value from jsonb_array_elements(line->'batches')
+    loop
+      if coalesce(batch->>'quantity', '') !~ '^[0-9]{1,3}$' then return null; end if;
+      batch_quantity := (batch->>'quantity')::integer;
+      if batch_quantity < 1 then return null; end if;
+      if batch->>'scheduledAt' is not null then
+        if batch->>'scheduledAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$' then return null; end if;
+        scheduled := (batch->>'scheduledAt')::timestamp;
+        if to_char(scheduled, 'YYYY-MM-DD"T"HH24:MI') <> batch->>'scheduledAt' then return null; end if;
+      end if;
+      remaining := remaining + batch_quantity;
+    end loop;
+    if remaining + (case when mode = 'replace' then 0 else accounted end) > 999
+      or (mode = 'cancel' and remaining <> 0) then return null; end if;
+    total_remaining := total_remaining + remaining;
+    total_effective := total_effective + accounted + remaining;
+    if mode = 'replace' and remaining > 0 then
+      new_order_items := new_order_items || jsonb_build_array(jsonb_build_object(
+        'productId', item_row.product_id, 'quantity', remaining, 'unitPrice', item_row.unit_price, 'unit', item_row.unit));
+    end if;
+  end loop;
+  if mode = 'replace' and (total_remaining = 0 or exists (
+    select 1 from hq_supply_orders o where o.store_id = target_store and o.request_id = action_id
+  )) then return null; end if;
+
+  if operation = 'requestChange' then
+    if exists (select 1 from hq_supply_order_changes c where c.order_id = target_order_id and c.status = 'pending') then return null; end if;
+    insert into hq_supply_order_changes(id, order_id, source, kind, reason, lines, request_payload, status, requested_by, expected_revision)
+      values (action_id, target_order_id, 'store', mode, change_reason, change_lines, request_document, 'pending', actor, expected);
+    return action_id;
+  end if;
+
+  if mode = 'replace' then
+    insert into hq_supply_orders(store_id, requested_by, request_id, request_items, status, fulfillment_method,
+      confirmed_by, confirmed_at, revision, replaces_order_id)
+      values (target_store, coalesce(order_row.requested_by, actor), action_id, new_order_items, 'accepted', order_row.fulfillment_method,
+        actor, clock_timestamp(), 1, target_order_id) returning id into replacement_id;
+  end if;
+
+  delete from hq_supply_delivery_plans p using hq_supply_order_items i where p.order_item_id = i.id and i.order_id = target_order_id;
+  for line in select value from jsonb_array_elements(change_lines)
+  loop
+    target_item_id := (line->>'itemId')::uuid;
+    accounted := (line->>'accountedQuantity')::integer;
+    select coalesce(sum((b->>'quantity')::integer), 0)::integer into remaining from jsonb_array_elements(line->'batches') b;
+    select * into item_row from hq_supply_order_items i where i.id = target_item_id;
+    update hq_supply_order_items i
+      set effective_quantity = accounted + case when mode = 'amend' then remaining else 0 end
+      where i.id = target_item_id;
+    if mode = 'replace' and remaining > 0 then
+      insert into hq_supply_order_items(order_id, product_id, name, unit, unit_price, requested_quantity, accepted_quantity, effective_quantity)
+        values (replacement_id, item_row.product_id, item_row.name, item_row.unit, item_row.unit_price, remaining, remaining, remaining)
+        returning id into replacement_item_id;
+    end if;
+    if mode = 'amend' or (mode = 'replace' and remaining > 0) then
+      for batch in select value from jsonb_array_elements(line->'batches')
+      loop
+        insert into hq_supply_delivery_plans(order_item_id, scheduled_at, quantity)
+          values (case when mode = 'amend' then target_item_id else replacement_item_id end,
+            (batch->>'scheduledAt')::timestamp, (batch->>'quantity')::integer);
+      end loop;
+    end if;
+  end loop;
+
+  update hq_supply_orders o set revision = revision + 1,
+    close_reason = case mode when 'cancel' then 'cancelled' when 'replace' then 'replaced' else null end,
+    status = case when order_row.status = 'requested' then
+      case when mode = 'amend' and total_effective > 0 then 'accepted' else 'declined' end else o.status end,
+    confirmed_by = case when order_row.status = 'requested' then actor else o.confirmed_by end,
+    confirmed_at = case when order_row.status = 'requested' then clock_timestamp() else o.confirmed_at end
+    where o.id = target_order_id;
+
+  if operation = 'applyChange' then
+    update hq_supply_order_changes c set status = 'rejected', resolved_by = actor, resolved_at = clock_timestamp(),
+      resolution_reason = 'superseded_by_headquarters' where c.order_id = target_order_id and c.status = 'pending';
+    insert into hq_supply_order_changes(id, order_id, source, kind, reason, lines, request_payload, status,
+      requested_by, expected_revision, resolved_by, resolved_at, replacement_order_id)
+      values (action_id, target_order_id, 'headquarters', mode, change_reason, change_lines, request_document, 'applied',
+        actor, expected, actor, clock_timestamp(), replacement_id);
+  else
+    update hq_supply_order_changes set status = 'applied', resolved_by = actor, resolved_at = clock_timestamp(),
+      replacement_order_id = replacement_id where id = action_id;
+  end if;
+  return action_id;
+end
+$$;
+
+create index if not exists hq_supply_notification_source_idx on os_notifications(source_key);
+
+-- Default preserves registrations created by already published OS clients.
+alter table hq_supply_push_devices
+  add column if not exists surface text not null default 'os' check (surface in ('os', 'store')),
+  add column if not exists last_test_at timestamptz;
+
+-- Inbox visibility is independent of whether any phone is enrolled or push is enabled.
+-- Store inbox rows belong to scoped franchise managers; HQ inbox rows use HQ rights.
+create or replace function hq_supply_notice_recipients(target_store uuid, target_surface text)
+returns table(employee_id uuid) language sql stable as $$
+  select e.id from employees e join stores s on s.id = target_store and s.status = 'active'
+  where e.status = 'active' and (
+    (target_surface = 'os' and (
+      e.role = 'owner' or (e.role = 'manager' and not exists (
+        select 1 from role_permissions p
+        where p.role = e.role and p.permission_key = 'module.hq_supply_orders' and not p.is_enabled
+      ))
+    ))
+    or (target_surface = 'store' and e.role in ('store_owner', 'store_manager')
+      and not exists (
+        select 1 from role_permissions p where p.role = e.role and p.permission_key = 'module.orders' and not p.is_enabled
+      ) and exists (
+        select 1 from employee_scopes scope
+        where scope.employee_id = e.id and scope.scope_type = 'store' and scope.store_id = target_store
+      )
+    )
+  )
+$$;
+
+-- The existing INSERT trigger applies equally to old and new app writers.
+-- Completed/replayed old orders never fire it, so this creates no historical backfill.
+create or replace function hq_supply_enqueue_new_order_push() returns trigger language plpgsql as $$
+begin
+  insert into os_notifications(recipient_employee_id, notification_type, title, message, href, source_key)
+  select recipient.employee_id, 'hq_supply_order', '本部発注', '新しい発注が届きました。',
+    '/os/supply-orders?storeId=' || new.store_id::text || '&orderId=' || new.id::text, 'hq-supply-order:' || new.id::text
+  from hq_supply_notice_recipients(new.store_id, 'os') recipient
+  on conflict (recipient_employee_id, source_key) where source_key <> '' do nothing;
+  if current_setting('foundr1.hq_supply_push', true) = 'on' then
+    insert into hq_supply_push_outbox(order_id) values (new.id) on conflict do nothing;
+  end if;
+  return new;
+end
+$$;
+
+-- The Store enrollment is independent of customer-order geofence/away alerts.
+-- Mirror module.orders defaults/owner lock and getSessionStoreScope on every send.
+create or replace view hq_supply_push_active_store_sessions as
+select s.id as session_id, e.id as employee_id, store.id as store_id
+from employee_sessions s
+join employees e on e.id = s.employee_id
+join stores store on store.status = 'active'
+where s.revoked_at is null and s.expires_at > now()
+  and e.status = 'active' and e.session_version = s.session_version
+  and e.role in ('owner', 'manager', 'store_owner', 'store_manager')
+  and (e.role = 'owner' or not exists (
+    select 1 from role_permissions p where p.role = e.role and p.permission_key = 'module.orders' and not p.is_enabled
+  ))
+  and (e.role in ('owner', 'manager') or exists (
+    select 1 from employee_scopes scope
+    where scope.employee_id = e.id and scope.scope_type = 'store' and scope.store_id = store.id
+  ));
+
+create or replace view hq_supply_push_eligible_devices as
+select d.* from hq_supply_push_devices d
+join hq_supply_push_active_sessions a on a.employee_id = d.employee_id and a.session_id = d.session_id
+where d.surface = 'os' and d.revoked_at is null
+union all
+select d.* from hq_supply_push_devices d
+join hq_supply_push_active_store_sessions a on a.employee_id = d.employee_id and a.session_id = d.session_id
+  and a.store_id = d.scope_store_id
+where d.surface = 'store' and d.revoked_at is null;
+
+-- Preserve original new-order deliveries, including completed/claimed retry state.
+alter table hq_supply_push_deliveries
+  add column if not exists provider_outcome text
+    check (provider_outcome in ('pending', 'sending', 'sent', 'retry', 'failed', 'expired', 'skipped')),
+  add column if not exists error_code text check (length(error_code) <= 80),
+  add column if not exists last_attempt_at timestamptz;
+alter table hq_supply_push_deliveries alter column provider_outcome set default 'pending';
+
+create table if not exists hq_supply_change_push_outbox (
+  change_id uuid primary key references hq_supply_order_changes(id) on delete cascade,
+  event_type text not null check (event_type in ('hq_supply_change_requested', 'hq_supply_change_applied')),
+  created_at timestamptz not null default now(),
+  fanout_at timestamptz
+);
+create index if not exists hq_supply_change_push_outbox_due_idx
+  on hq_supply_change_push_outbox(created_at) where fanout_at is null;
+create index if not exists hq_supply_change_push_outbox_retention_idx on hq_supply_change_push_outbox(created_at);
+
+create table if not exists hq_supply_change_push_deliveries (
+  change_id uuid not null references hq_supply_change_push_outbox(change_id) on delete cascade,
+  installation_id uuid not null references hq_supply_push_devices(installation_id) on delete cascade,
+  binding_id uuid not null,
+  claim_id uuid,
+  attempts integer not null default 0,
+  next_attempt_at timestamptz not null default now(),
+  finished_at timestamptz,
+  provider_outcome text not null default 'pending'
+    check (provider_outcome in ('pending', 'sending', 'sent', 'retry', 'failed', 'expired', 'skipped')),
+  error_code text check (length(error_code) <= 80),
+  last_attempt_at timestamptz,
+  primary key (change_id, installation_id)
+);
+create index if not exists hq_supply_change_push_delivery_due_idx
+  on hq_supply_change_push_deliveries(next_attempt_at) where finished_at is null and attempts < 3;
+create unique index if not exists hq_supply_change_push_delivery_claim_idx
+  on hq_supply_change_push_deliveries(claim_id) where claim_id is not null;
+create index if not exists hq_supply_change_push_delivery_installation_idx
+  on hq_supply_change_push_deliveries(installation_id);
+
+create or replace function hq_supply_enqueue_change_push() returns trigger language plpgsql as $$
+declare
+  event_type text;
+  target_store uuid;
+  target_surface text;
+begin
+  if new.source = 'store' and new.status = 'pending' then
+    event_type := 'hq_supply_change_requested';
+    target_surface := 'os';
+  elsif new.source = 'headquarters' and new.status = 'applied' then
+    event_type := 'hq_supply_change_applied';
+    target_surface := 'store';
+  else
+    return new;
+  end if;
+  if tg_op = 'UPDATE' then
+    if old.source = new.source and old.status = new.status then return new; end if;
+  end if;
+  select store_id into target_store from hq_supply_orders where id = new.order_id;
+  insert into os_notifications(recipient_employee_id, notification_type, title, message, href, source_key)
+  select recipient.employee_id, event_type, '本部発注',
+    case when target_surface = 'os' then '発注の変更申請が届きました。'
+      else '本部が発注内容を変更しました。確認してください。' end,
+    '/' || target_surface || '/supply-orders?storeId=' || target_store::text || '&orderId=' || new.order_id::text,
+    'hq-supply-change:' || new.id::text
+  from hq_supply_notice_recipients(target_store, target_surface) recipient
+  on conflict (recipient_employee_id, source_key) where source_key <> '' do nothing;
+  if current_setting('foundr1.hq_supply_change_push', true) = 'on' then
+    insert into hq_supply_change_push_outbox(change_id, event_type) values (new.id, event_type)
+      on conflict do nothing;
+  end if;
+  return new;
+end
+$$;
+
+drop trigger if exists hq_supply_enqueue_change_push on hq_supply_order_changes;
+create trigger hq_supply_enqueue_change_push after insert or update on hq_supply_order_changes
+for each row execute function hq_supply_enqueue_change_push();
+
+-- Old server deployments still use hq_supply_change_action unchanged. A feature-disabled
+-- writer does not enqueue, and no historical requests are backfilled at migration time.
+create or replace function hq_supply_change_with_push(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  previous_push text := current_setting('foundr1.hq_supply_change_push', true);
+  result_id uuid;
+begin
+  perform set_config('foundr1.hq_supply_change_push', 'on', true);
+  result_id := hq_supply_change_action(target_store, actor, operation, payload);
+  perform set_config('foundr1.hq_supply_change_push', coalesce(previous_push, ''), true);
+  return result_id;
+end
+$$;
+
+begin;
+
+-- Actual order time remains created_at; entry/audit time is separate. Do not
+-- stamp legacy records with the migration clock: readers fall back to created_at.
+alter table hq_supply_orders
+  add column if not exists source text not null default 'store' check (source in ('store', 'headquarters_manual')),
+  add column if not exists entered_at timestamptz,
+  add column if not exists entered_by uuid references employees(id) on delete set null,
+  add column if not exists manual_reason text check (manual_reason is null or length(btrim(manual_reason)) between 1 and 240),
+  add column if not exists manual_request jsonb check (manual_request is null or jsonb_typeof(manual_request) = 'object');
+alter table hq_supply_orders alter column entered_at set default clock_timestamp();
+
+-- Explicit actual handover/receipt times must not impersonate the moment an
+-- operator entered the record. Old rows retain NULL and their original clocks.
+alter table hq_supply_deliveries
+  add column if not exists shipped_recorded_at timestamptz,
+  add column if not exists received_recorded_at timestamptz;
+alter table hq_supply_deliveries alter column shipped_recorded_at set default clock_timestamp();
+
+-- The API and schedules use Japanese local minute inputs, regardless of the
+-- connection's timezone. Reject normalized/overflow dates instead of guessing.
+create or replace function hq_supply_jst_minute(value text)
+returns timestamptz language plpgsql immutable strict as $$
+declare
+  local_time timestamp without time zone;
+begin
+  if value !~ '^[2-9][0-9]{3}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]$' then return null; end if;
+  local_time := value::timestamp without time zone;
+  if to_char(local_time, 'YYYY-MM-DD"T"HH24:MI') <> value then return null; end if;
+  return local_time at time zone 'Asia/Tokyo';
+exception when invalid_datetime_format or datetime_field_overflow then
+  return null;
+end
+$$;
+
+-- Called only after current HQ permission and target-store authorization.
+-- Enter the outside-system agreement already accepted; the existing new-order
+-- notification trigger runs only for INSERT status=requested, so this emits none.
+create or replace function hq_supply_manual_order(target_store uuid, actor uuid, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  previous_order hq_supply_orders%rowtype;
+  result_id uuid;
+  entry_time timestamptz := clock_timestamp();
+  actual_order_time timestamptz;
+  schedule_time timestamptz;
+  method text := payload->>'fulfillmentMethod';
+  reason text := nullif(btrim(payload->>'reason'), '');
+  canonical_items jsonb;
+  request_document jsonb;
+  expected_lines integer;
+  actual_lines integer;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+  if actor is null or method is null or method not in ('pickup', 'delivery')
+    or coalesce(payload->>'requestId', '') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    or jsonb_typeof(payload->'items') is distinct from 'array'
+    or (payload->>'reason' is not null and jsonb_typeof(payload->'reason') <> 'string')
+    or length(coalesce(reason, '')) > 240 then return null; end if;
+  expected_lines := jsonb_array_length(payload->'items');
+  if expected_lines not between 1 and 100 then return null; end if;
+  if exists (
+    select 1 from jsonb_array_elements(payload->'items') entry
+    where jsonb_typeof(entry) is distinct from 'object'
+      or coalesce(entry->>'productId', '') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      or jsonb_typeof(entry->'quantity') is distinct from 'number'
+      or coalesce(entry->>'quantity', '') !~ '^[1-9][0-9]{0,2}$'
+      or jsonb_typeof(entry->'unitPrice') is distinct from 'number'
+      or coalesce(entry->>'unitPrice', '') !~ '^[1-9][0-9]{0,8}$'
+      or jsonb_typeof(entry->'unit') is distinct from 'string'
+      or length(btrim(coalesce(entry->>'unit', ''))) not between 1 and 200
+  ) then return null; end if;
+  if exists (
+    select 1 from jsonb_array_elements(payload->'items') entry
+    where (entry->>'unitPrice')::integer > 100000000
+  ) or (
+    select count(distinct (entry->>'productId')::uuid) from jsonb_array_elements(payload->'items') entry
+  ) <> expected_lines then return null; end if;
+
+  actual_order_time := case when payload->>'orderedAt' is null then entry_time
+    else hq_supply_jst_minute(payload->>'orderedAt') end;
+  schedule_time := hq_supply_jst_minute(payload->>'scheduledAt');
+  if actual_order_time is null or actual_order_time > clock_timestamp()
+    or (payload->>'scheduledAt' is not null and schedule_time is null) then return null; end if;
+
+  select jsonb_agg(jsonb_build_object(
+      'productId', (entry->>'productId')::uuid, 'quantity', (entry->>'quantity')::integer,
+      'unitPrice', (entry->>'unitPrice')::integer, 'unit', entry->>'unit'
+    ) order by (entry->>'productId')::uuid)
+    into canonical_items from jsonb_array_elements(payload->'items') entry;
+  request_document := jsonb_build_object('items', canonical_items, 'orderedAt', payload->>'orderedAt',
+    'fulfillmentMethod', method, 'scheduledAt', payload->>'scheduledAt', 'reason', reason);
+  select * into previous_order from hq_supply_orders
+    where store_id = target_store and request_id = (payload->>'requestId')::uuid;
+  if found then
+    if previous_order.source = 'headquarters_manual' and previous_order.entered_by = actor
+      and previous_order.manual_request = request_document then return previous_order.id; end if;
+    return null;
+  end if;
+
+  perform 1 from products p where p.id in (
+    select (entry->>'productId')::uuid from jsonb_array_elements(canonical_items) entry
+  ) order by p.id for share;
+  insert into hq_supply_orders(store_id, requested_by, request_id, request_items, status,
+    fulfillment_method, scheduled_at, confirmed_by, confirmed_at, created_at,
+    source, entered_at, entered_by, manual_reason, manual_request)
+  values (target_store, actor, (payload->>'requestId')::uuid, canonical_items, 'accepted',
+    method, schedule_time at time zone 'Asia/Tokyo', actor, entry_time, actual_order_time,
+    'headquarters_manual', entry_time, actor, reason, request_document)
+  returning id into result_id;
+
+  insert into hq_supply_order_items(order_id, product_id, name, unit, unit_price,
+    requested_quantity, accepted_quantity, effective_quantity)
+  select result_id, p.product_id, p.name, offer.unit, offer.unit_price,
+    (entry->>'quantity')::integer, (entry->>'quantity')::integer, (entry->>'quantity')::integer
+  from jsonb_array_elements(canonical_items) entry
+  join hq_supply_offers offer on offer.store_id = target_store and offer.product_id = (entry->>'productId')::uuid
+  join hq_supply_eligible_products(target_store) p on p.product_id = offer.product_id and p.unit = offer.unit
+  where offer.active and offer.unit_price = (entry->>'unitPrice')::integer and offer.unit = entry->>'unit';
+  get diagnostics actual_lines = row_count;
+  if actual_lines <> expected_lines then
+    raise exception 'hq_supply_catalog_changed' using errcode = 'P0001';
+  end if;
+  return result_id;
+end
+$$;
+
+-- Explicit event times only. Omitted/null input delegates to the original writer,
+-- retaining its full-precision clock and legacy replay behavior.
+create or replace function hq_supply_record_delivery(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  delivery_row hq_supply_deliveries%rowtype;
+  result_id uuid;
+  target_id uuid;
+  event_request_id uuid;
+  event_quantity integer;
+  actual_time timestamptz;
+begin
+  if operation not in ('ship', 'receive') then return null; end if;
+  if operation = 'ship' and payload->>'shippedAt' is null then
+    return hq_supply_change_action(target_store, actor, operation, payload);
+  elsif operation = 'receive' and payload->>'receivedAt' is null then
+    return hq_supply_apply(target_store, actor, operation, payload);
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+  if coalesce(payload->>'quantity', '') !~ '^[0-9]{1,3}$' then return null; end if;
+  event_quantity := (payload->>'quantity')::integer;
+  actual_time := hq_supply_jst_minute(payload->>(case when operation = 'ship' then 'shippedAt' else 'receivedAt' end));
+  if actual_time is null or actual_time > clock_timestamp() then return null; end if;
+
+  if operation = 'ship' then
+    if event_quantity not between 1 and 999 then return null; end if;
+    target_id := (payload->>'itemId')::uuid;
+    event_request_id := (payload->>'requestId')::uuid;
+    select * into delivery_row from hq_supply_deliveries d where d.request_id = event_request_id for update;
+    if found then
+      if delivery_row.order_item_id = target_id and delivery_row.quantity = event_quantity and delivery_row.shipped_by = actor
+        and delivery_row.shipped_at = actual_time and exists (
+          select 1 from hq_supply_order_items i join hq_supply_orders o on o.id = i.order_id
+          where i.id = target_id and o.store_id = target_store
+        ) then return delivery_row.id; end if;
+      return null;
+    end if;
+    -- The original writer and insert guard own remaining-quantity, closed-order
+    -- and plan-consumption rules. Only this new, still-locked row gets actual time.
+    result_id := hq_supply_change_action(target_store, actor, operation, payload);
+    if result_id is null then return null; end if;
+    update hq_supply_deliveries d set shipped_at = actual_time,
+      shipped_recorded_at = coalesce(d.shipped_recorded_at, clock_timestamp())
+      where d.id = result_id;
+    return result_id;
+  end if;
+
+  target_id := (payload->>'deliveryId')::uuid;
+  select d.* into delivery_row from hq_supply_deliveries d
+    join hq_supply_order_items i on i.id = d.order_item_id
+    join hq_supply_orders o on o.id = i.order_id
+    where d.id = target_id and o.store_id = target_store for update of d;
+  if not found or event_quantity > delivery_row.quantity then return null; end if;
+  if actual_time < (date_trunc('minute', delivery_row.shipped_at at time zone 'Asia/Tokyo') at time zone 'Asia/Tokyo')
+    then return null; end if;
+  -- An existing full-precision handover at 10:00:40 and a user selecting 10:00
+  -- refer to the same minute. Preserve chronology by retaining the later instant.
+  actual_time := greatest(actual_time, delivery_row.shipped_at);
+  if actual_time > clock_timestamp() then return null; end if;
+  if delivery_row.received_at is not null then
+    if delivery_row.received_quantity = event_quantity and delivery_row.received_by = actor
+      and delivery_row.received_at = actual_time then return delivery_row.id; end if;
+    return null;
+  end if;
+  if exists (select 1 from hq_supply_invoice_deliveries where delivery_id = target_id) then return null; end if;
+  result_id := hq_supply_apply(target_store, actor, operation, payload);
+  if result_id is null then return null; end if;
+  -- We checked it was unconfirmed before calling the original receipt writer.
+  -- Replays and issued invoice records never enter this update.
+  update hq_supply_deliveries d set received_at = actual_time, received_recorded_at = clock_timestamp()
+    where d.id = result_id;
+  -- No existing invoice is changed. Backdated, still-unbilled receipts retain the
+  -- established cutoff rule and are collected by the next eligible invoice.
+  return result_id;
+end
+$$;
+
+commit;
+
+begin;
+
+alter table hq_supply_order_changes
+  drop constraint if exists hq_supply_order_changes_reason_check,
+  add constraint hq_supply_order_changes_reason_check
+    check (length(btrim(reason)) <= 240 and (source = 'headquarters' or btrim(reason) <> ''));
+
+create or replace function hq_supply_change_action(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  order_row hq_supply_orders%rowtype;
+  item_row hq_supply_order_items%rowtype;
+  change_row hq_supply_order_changes%rowtype;
+  delivery_row hq_supply_deliveries%rowtype;
+  line jsonb;
+  batch jsonb;
+  change_lines jsonb;
+  request_document jsonb;
+  action_id uuid;
+  target_order_id uuid;
+  target_item_id uuid;
+  replacement_id uuid;
+  replacement_item_id uuid;
+  mode text;
+  change_reason text;
+  decision text;
+  scheduled timestamp without time zone;
+  expected integer;
+  expected_status text;
+  accounted integer;
+  requested integer;
+  batch_quantity integer;
+  remaining integer;
+  total_remaining integer := 0;
+  total_effective integer := 0;
+  new_order_items jsonb := '[]'::jsonb;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+
+  if operation = 'ship' then
+    target_item_id := (payload->>'itemId')::uuid;
+    action_id := (payload->>'requestId')::uuid;
+    requested := (payload->>'quantity')::integer;
+    select * into item_row from hq_supply_order_items where id = target_item_id;
+    select * into order_row from hq_supply_orders where id = item_row.order_id and store_id = target_store;
+    if not found then return null; end if;
+    select * into delivery_row from hq_supply_deliveries d where d.request_id = action_id;
+    if found then
+      if delivery_row.order_item_id = target_item_id and delivery_row.quantity = requested and delivery_row.shipped_by = actor then
+        return delivery_row.id;
+      end if;
+      return null;
+    end if;
+    if order_row.status <> 'accepted' or order_row.close_reason is not null or requested not between 1 and 999 then return null; end if;
+    select coalesce(sum(coalesce(received_quantity, quantity)), 0)::integer into accounted
+      from hq_supply_deliveries where order_item_id = target_item_id;
+    if requested > coalesce(item_row.effective_quantity, item_row.accepted_quantity, item_row.requested_quantity) - accounted then
+      return null;
+    end if;
+    insert into hq_supply_deliveries(order_item_id, request_id, quantity, shipped_by)
+      values (target_item_id, action_id, requested, actor) returning id into action_id;
+    return action_id;
+  end if;
+
+  if operation = 'resolveChange' then
+    action_id := (payload->>'changeId')::uuid;
+    decision := payload->>'decision';
+    if decision is null or decision not in ('approve', 'reject') then return null; end if;
+    select c.* into change_row from hq_supply_order_changes c
+      join hq_supply_orders o on o.id = c.order_id
+      where c.id = action_id and o.store_id = target_store and c.source = 'store';
+    if not found then return null; end if;
+    if change_row.status <> 'pending' then
+      if (decision = 'approve' and change_row.status = 'applied') or (decision = 'reject' and change_row.status = 'rejected') then
+        return action_id;
+      end if;
+      return null;
+    end if;
+    if decision = 'reject' then
+      update hq_supply_order_changes set status = 'rejected', resolved_by = actor, resolved_at = clock_timestamp()
+        where id = action_id;
+      return action_id;
+    end if;
+    target_order_id := change_row.order_id;
+    mode := change_row.kind;
+    change_reason := change_row.reason;
+    expected := change_row.expected_revision;
+    expected_status := change_row.request_payload->>'expectedStatus';
+    change_lines := change_row.lines;
+    request_document := change_row.request_payload;
+  elsif operation in ('requestChange', 'applyChange') then
+    action_id := (payload->>'requestId')::uuid;
+    target_order_id := (payload->>'orderId')::uuid;
+    mode := payload->>'mode';
+    change_reason := coalesce(btrim(payload->>'reason'), '');
+    expected := (payload->>'expectedRevision')::integer;
+    expected_status := payload->>'expectedStatus';
+    change_lines := payload->'items';
+    if action_id is null or target_order_id is null or mode is null or mode not in ('amend', 'cancel', 'replace')
+      or (operation = 'requestChange' and change_reason = '') or length(change_reason) > 240
+      or expected is null or expected < 0
+      or expected_status is null or expected_status not in ('requested', 'accepted')
+      or jsonb_typeof(change_lines) is distinct from 'array' then return null; end if;
+    request_document := jsonb_build_object('orderId', target_order_id, 'requestId', action_id, 'mode', mode,
+      'reason', change_reason, 'expectedRevision', expected, 'expectedStatus', expected_status, 'items', change_lines);
+    select c.* into change_row from hq_supply_order_changes c join hq_supply_orders o on o.id = c.order_id
+      where c.id = action_id and o.store_id = target_store;
+    if found then
+      if change_row.order_id = target_order_id and change_row.requested_by = actor and change_row.request_payload = request_document
+        and change_row.source = (case when operation = 'requestChange' then 'store' else 'headquarters' end) then
+        return action_id;
+      end if;
+      return null;
+    end if;
+  else
+    return null;
+  end if;
+
+  select * into order_row from hq_supply_orders o where o.id = target_order_id and o.store_id = target_store;
+  if not found or order_row.close_reason is not null or order_row.status = 'declined'
+    or order_row.revision <> expected or order_row.status <> expected_status then return null; end if;
+  if jsonb_array_length(change_lines) <> (select count(*) from hq_supply_order_items i where i.order_id = target_order_id)
+    or (select count(distinct entry->>'itemId') from jsonb_array_elements(change_lines) entry) <> jsonb_array_length(change_lines)
+    then return null; end if;
+
+  -- The accounted snapshot protects both confirmed receipts and handovers still
+  -- awaiting confirmation. A changed receipt invalidates an older proposal.
+  for line in select value from jsonb_array_elements(change_lines)
+  loop
+    target_item_id := (line->>'itemId')::uuid;
+    select * into item_row from hq_supply_order_items i where i.id = target_item_id and i.order_id = target_order_id;
+    if not found or jsonb_typeof(line->'batches') is distinct from 'array'
+      or coalesce(line->>'accountedQuantity', '') !~ '^[0-9]{1,3}$' then return null; end if;
+    if jsonb_array_length(line->'batches') > 12 then return null; end if;
+    select coalesce(sum(coalesce(received_quantity, quantity)), 0)::integer into accounted
+      from hq_supply_deliveries where order_item_id = target_item_id;
+    if accounted <> (line->>'accountedQuantity')::integer then return null; end if;
+    remaining := 0;
+    for batch in select value from jsonb_array_elements(line->'batches')
+    loop
+      if coalesce(batch->>'quantity', '') !~ '^[0-9]{1,3}$' then return null; end if;
+      batch_quantity := (batch->>'quantity')::integer;
+      if batch_quantity < 1 then return null; end if;
+      if batch->>'scheduledAt' is not null then
+        if batch->>'scheduledAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$' then return null; end if;
+        scheduled := (batch->>'scheduledAt')::timestamp;
+        if to_char(scheduled, 'YYYY-MM-DD"T"HH24:MI') <> batch->>'scheduledAt' then return null; end if;
+      end if;
+      remaining := remaining + batch_quantity;
+    end loop;
+    if remaining + (case when mode = 'replace' then 0 else accounted end) > 999
+      or (mode = 'cancel' and remaining <> 0) then return null; end if;
+    total_remaining := total_remaining + remaining;
+    total_effective := total_effective + accounted + remaining;
+    if mode = 'replace' and remaining > 0 then
+      new_order_items := new_order_items || jsonb_build_array(jsonb_build_object(
+        'productId', item_row.product_id, 'quantity', remaining, 'unitPrice', item_row.unit_price, 'unit', item_row.unit));
+    end if;
+  end loop;
+  if mode = 'replace' and (total_remaining = 0 or exists (
+    select 1 from hq_supply_orders o where o.store_id = target_store and o.request_id = action_id
+  )) then return null; end if;
+
+  if operation = 'requestChange' then
+    if exists (select 1 from hq_supply_order_changes c where c.order_id = target_order_id and c.status = 'pending') then return null; end if;
+    insert into hq_supply_order_changes(id, order_id, source, kind, reason, lines, request_payload, status, requested_by, expected_revision)
+      values (action_id, target_order_id, 'store', mode, change_reason, change_lines, request_document, 'pending', actor, expected);
+    return action_id;
+  end if;
+
+  if mode = 'replace' then
+    insert into hq_supply_orders(store_id, requested_by, request_id, request_items, status, fulfillment_method,
+      confirmed_by, confirmed_at, revision, replaces_order_id)
+      values (target_store, coalesce(order_row.requested_by, actor), action_id, new_order_items, 'accepted', order_row.fulfillment_method,
+        actor, clock_timestamp(), 1, target_order_id) returning id into replacement_id;
+  end if;
+
+  delete from hq_supply_delivery_plans p using hq_supply_order_items i where p.order_item_id = i.id and i.order_id = target_order_id;
+  for line in select value from jsonb_array_elements(change_lines)
+  loop
+    target_item_id := (line->>'itemId')::uuid;
+    accounted := (line->>'accountedQuantity')::integer;
+    select coalesce(sum((b->>'quantity')::integer), 0)::integer into remaining from jsonb_array_elements(line->'batches') b;
+    select * into item_row from hq_supply_order_items i where i.id = target_item_id;
+    update hq_supply_order_items i
+      set effective_quantity = accounted + case when mode = 'amend' then remaining else 0 end
+      where i.id = target_item_id;
+    if mode = 'replace' and remaining > 0 then
+      insert into hq_supply_order_items(order_id, product_id, name, unit, unit_price, requested_quantity, accepted_quantity, effective_quantity)
+        values (replacement_id, item_row.product_id, item_row.name, item_row.unit, item_row.unit_price, remaining, remaining, remaining)
+        returning id into replacement_item_id;
+    end if;
+    if mode = 'amend' or (mode = 'replace' and remaining > 0) then
+      for batch in select value from jsonb_array_elements(line->'batches')
+      loop
+        insert into hq_supply_delivery_plans(order_item_id, scheduled_at, quantity)
+          values (case when mode = 'amend' then target_item_id else replacement_item_id end,
+            (batch->>'scheduledAt')::timestamp, (batch->>'quantity')::integer);
+      end loop;
+    end if;
+  end loop;
+
+  update hq_supply_orders o set revision = revision + 1,
+    close_reason = case mode when 'cancel' then 'cancelled' when 'replace' then 'replaced' else null end,
+    status = case when order_row.status = 'requested' then
+      case when mode = 'amend' and total_effective > 0 then 'accepted' else 'declined' end else o.status end,
+    confirmed_by = case when order_row.status = 'requested' then actor else o.confirmed_by end,
+    confirmed_at = case when order_row.status = 'requested' then clock_timestamp() else o.confirmed_at end
+    where o.id = target_order_id;
+
+  if operation = 'applyChange' then
+    update hq_supply_order_changes c set status = 'rejected', resolved_by = actor, resolved_at = clock_timestamp(),
+      resolution_reason = 'superseded_by_headquarters' where c.order_id = target_order_id and c.status = 'pending';
+    insert into hq_supply_order_changes(id, order_id, source, kind, reason, lines, request_payload, status,
+      requested_by, expected_revision, resolved_by, resolved_at, replacement_order_id)
+      values (action_id, target_order_id, 'headquarters', mode, change_reason, change_lines, request_document, 'applied',
+        actor, expected, actor, clock_timestamp(), replacement_id);
+  else
+    update hq_supply_order_changes set status = 'applied', resolved_by = actor, resolved_at = clock_timestamp(),
+      replacement_order_id = replacement_id where id = action_id;
+  end if;
+  return action_id;
+end
+$$;
+
+commit;
+
+begin;
+
+-- Preserve the value recorded by the initial shipment so an earlier shipment
+-- request can be replayed exactly even after a date correction.
+alter table hq_supply_deliveries add column if not exists original_shipped_at timestamptz;
+
+create or replace function hq_supply_correct_handover_time(target_store uuid, actor uuid, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  delivery_row hq_supply_deliveries%rowtype;
+  target_delivery uuid := (payload->>'deliveryId')::uuid;
+  action_id uuid := (payload->>'requestId')::uuid;
+  expected_time timestamptz := (payload->>'expectedShippedAt')::timestamptz;
+  actual_time timestamptz := hq_supply_jst_minute(payload->>'shippedAt');
+  audit_action constant text := 'hq_supply.handover_time_corrected';
+begin
+  if actor is null or action_id is null or expected_time is null or actual_time is null
+    or actual_time > clock_timestamp() then return null; end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+  select d.* into delivery_row from hq_supply_deliveries d
+    join hq_supply_order_items i on i.id = d.order_item_id
+    join hq_supply_orders o on o.id = i.order_id
+    where d.id = target_delivery and o.store_id = target_store for update of d;
+  if not found then return null; end if;
+
+  if exists (select 1 from os_audit_logs where id = action_id) then
+    if exists (
+      select 1 from os_audit_logs a where a.id = action_id and a.action = audit_action
+        and a.actor_employee_id = actor and a.target_type = 'hq_supply_delivery'
+        and a.target_id = target_delivery::text and a.metadata->>'storeId' = target_store::text
+        and (a.metadata->>'previousShippedAt')::timestamptz = expected_time
+        and (a.metadata->>'shippedAt')::timestamptz = actual_time
+    ) then return target_delivery; end if;
+    return null;
+  end if;
+
+  if delivery_row.shipped_at <> expected_time then return null; end if;
+  -- Minute precision is intentional. Selecting the displayed minute again
+  -- does not rewrite the originally recorded seconds.
+  if actual_time = date_trunc('minute', delivery_row.shipped_at) then return target_delivery; end if;
+  if actual_time > delivery_row.received_at then
+    raise exception 'hq_supply_handover_after_receipt' using errcode = 'P0001';
+  end if;
+
+  update hq_supply_deliveries set shipped_at = actual_time,
+    original_shipped_at = coalesce(delivery_row.original_shipped_at, delivery_row.shipped_at)
+    where id = target_delivery;
+  insert into os_audit_logs(id, actor_employee_id, action, target_type, target_id, metadata)
+    values (action_id, actor, audit_action, 'hq_supply_delivery', target_delivery::text,
+      jsonb_build_object('storeId', target_store, 'previousShippedAt', delivery_row.shipped_at, 'shippedAt', actual_time));
+  return target_delivery;
+end
+$$;
+
+create or replace function hq_supply_record_delivery(target_store uuid, actor uuid, operation text, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  delivery_row hq_supply_deliveries%rowtype;
+  result_id uuid;
+  target_id uuid;
+  event_request_id uuid;
+  event_quantity integer;
+  actual_time timestamptz;
+begin
+  if operation not in ('ship', 'receive') then return null; end if;
+  if operation = 'ship' and payload->>'shippedAt' is null then
+    return hq_supply_change_action(target_store, actor, operation, payload);
+  elsif operation = 'receive' and payload->>'receivedAt' is null then
+    return hq_supply_apply(target_store, actor, operation, payload);
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+  if coalesce(payload->>'quantity', '') !~ '^[0-9]{1,3}$' then return null; end if;
+  event_quantity := (payload->>'quantity')::integer;
+  actual_time := hq_supply_jst_minute(payload->>(case when operation = 'ship' then 'shippedAt' else 'receivedAt' end));
+  if actual_time is null or actual_time > clock_timestamp() then return null; end if;
+
+  if operation = 'ship' then
+    if event_quantity not between 1 and 999 then return null; end if;
+    target_id := (payload->>'itemId')::uuid;
+    event_request_id := (payload->>'requestId')::uuid;
+    select * into delivery_row from hq_supply_deliveries d where d.request_id = event_request_id for update;
+    if found then
+      if delivery_row.order_item_id = target_id and delivery_row.quantity = event_quantity and delivery_row.shipped_by = actor
+        and coalesce(delivery_row.original_shipped_at, delivery_row.shipped_at) = actual_time and exists (
+          select 1 from hq_supply_order_items i join hq_supply_orders o on o.id = i.order_id
+          where i.id = target_id and o.store_id = target_store
+        ) then return delivery_row.id; end if;
+      return null;
+    end if;
+    -- The original writer and insert guard own remaining-quantity, closed-order
+    -- and plan-consumption rules. Only this new, still-locked row gets actual time.
+    result_id := hq_supply_change_action(target_store, actor, operation, payload);
+    if result_id is null then return null; end if;
+    update hq_supply_deliveries d set shipped_at = actual_time,
+      shipped_recorded_at = coalesce(d.shipped_recorded_at, clock_timestamp())
+      where d.id = result_id;
+    return result_id;
+  end if;
+
+  target_id := (payload->>'deliveryId')::uuid;
+  select d.* into delivery_row from hq_supply_deliveries d
+    join hq_supply_order_items i on i.id = d.order_item_id
+    join hq_supply_orders o on o.id = i.order_id
+    where d.id = target_id and o.store_id = target_store for update of d;
+  if not found or event_quantity > delivery_row.quantity then return null; end if;
+  if actual_time < (date_trunc('minute', delivery_row.shipped_at at time zone 'Asia/Tokyo') at time zone 'Asia/Tokyo')
+    then return null; end if;
+  if delivery_row.received_at is not null then
+    -- An explicit receipt replay still matches its selected minute after a later
+    -- correction to the handover, including receipts clamped to the old seconds.
+    if delivery_row.received_quantity = event_quantity and delivery_row.received_by = actor
+      and (delivery_row.received_at = greatest(actual_time, delivery_row.shipped_at)
+        or (delivery_row.received_recorded_at is not null
+          and actual_time = date_trunc('minute', delivery_row.received_at))) then return delivery_row.id; end if;
+    return null;
+  end if;
+  -- An existing full-precision handover at 10:00:40 and a user selecting 10:00
+  -- refer to the same minute. Preserve chronology by retaining the later instant.
+  actual_time := greatest(actual_time, delivery_row.shipped_at);
+  if actual_time > clock_timestamp() then return null; end if;
+  if exists (select 1 from hq_supply_invoice_deliveries where delivery_id = target_id) then return null; end if;
+  result_id := hq_supply_apply(target_store, actor, operation, payload);
+  if result_id is null then return null; end if;
+  -- We checked it was unconfirmed before calling the original receipt writer.
+  -- Replays and issued invoice records never enter this update.
+  update hq_supply_deliveries d set received_at = actual_time, received_recorded_at = clock_timestamp()
+    where d.id = result_id;
+  -- No existing invoice is changed. Backdated, still-unbilled receipts retain the
+  -- established cutoff rule and are collected by the next eligible invoice.
+  return result_id;
+end
+$$;
+
+commit;

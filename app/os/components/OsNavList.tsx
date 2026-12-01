@@ -48,6 +48,7 @@ const orderModulePaths = new Set([
   "/os/replenishment",
   "/os/orders",
   "/os/procurement",
+  "/os/supply-orders",
   "/os/history",
   "/os/vouchers",
   "/os/suppliers",
@@ -65,6 +66,7 @@ export const canonicalNavItems: OsNavItem[] = [
   { label: "補充依頼", href: "/os/replenishment", icon: PackageSearch },
   { label: "発注依頼", href: "/os/orders", icon: PackageCheck },
   { label: "購入管理", href: "/os/procurement", icon: ClipboardList },
+  { label: "本部受注", href: "/os/supply-orders", icon: PackageCheck },
   { label: "発注履歴", href: "/os/history", icon: FileText },
   { label: "証憑管理", href: "/os/vouchers", icon: ReceiptText },
   { label: "経営分析", href: "/os/analytics", icon: LineChart },
@@ -131,6 +133,7 @@ export const navModules: OsNavModule[] = [
       { href: "/os/replenishment" },
       { href: "/os/orders" },
       { href: "/os/procurement" },
+      { href: "/os/supply-orders" },
       { href: "/os/history" },
       { href: "/os/vouchers" },
       { href: "/os/suppliers" },
@@ -250,6 +253,7 @@ function canShowInCurrentModule(pathname: string, item: OsNavItem) {
 function canShowNavItem(role: string, item: OsNavItem, permittedNavPaths: Set<string>) {
   if (item.href === "/os/logout") return false;
   if (item.href === "/os") return Boolean(role);
+  if (item.href === "/os/supply-orders" && role !== "owner" && role !== "manager") return false;
   return permittedNavPaths.has(item.href);
 }
 

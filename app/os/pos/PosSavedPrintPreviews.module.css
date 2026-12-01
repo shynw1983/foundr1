@@ -16,6 +16,9 @@
 .pair > span + span { flex-shrink:0; }
 .item { margin-block:5px; }
 .option { font-size:.85em; white-space:pre-wrap; }
+.optionSoup { font-weight:800; }
+.optionQuantityRow { display:grid; grid-template-columns:minmax(0,1fr) max-content; align-items:baseline; gap:.45em; }
+.optionQuantity { font-size:1.55em; line-height:1; text-align:right; white-space:nowrap; }
 .total,.receiptTitle { font-weight:650; margin-block:7px; }
 .receiptTitle { text-align:center; }
 .qr { max-width:46% !important; }

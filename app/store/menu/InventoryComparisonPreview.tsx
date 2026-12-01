@@ -8,13 +8,14 @@ export function InventoryComparisonPreview({comparison,language}:{comparison:Inv
  const names:Record<string,string>={uber_eats:'Uber',foundr1:'OS',rocket_now:label('Rocket Now','火箭','火箭'),demae_can:label('出前館','出前馆','出前館')};
  const referencePlatform=comparison.referencePlatform??'uber_eats';
  const referenceName=names[referencePlatform]??referencePlatform;
- const cellLabel=(cell:ComparisonCell)=>cell.state==='staged'?label('同期済み・未公開','已同步・未上架','已同步・未上架'):cell.state==='excluded'?label('対象外','不参与同步','不參與同步'):cell.state==='unknown'?({mapping_missing:label('対応未登録','缺少对应关系','缺少對應關係'),read_failed:label('読取失敗','读取失败','讀取失敗'),reading:label('読取中','读取中','讀取中'),not_found:label('状態不明','状态未知','狀態未知')}[cell.reason??'']??label('不明','未知')):cell.state==='available'?label('販売中','可售'):label('売切','缺货','缺貨');
+ const cellLabel=(cell:ComparisonCell)=>cell.state==='staged'?label('同期済み・未公開','已同步・未上架','已同步・未上架'):cell.state==='excluded'?(cell.reason==='demae_mapping_missing_held'?label('対応未確認・出前館の在庫を維持','未核实对应关系 · 保留出前館库存','未核實對應關係 · 保留出前館庫存'):label('対象外','不参与同步','不參與同步')):cell.state==='unknown'?({mapping_missing:label('対応未登録','缺少对应关系','缺少對應關係'),read_failed:label('読取失敗','读取失败','讀取失敗'),reading:label('読取中','读取中','讀取中'),not_found:label('状態不明','状态未知','狀態未知')}[cell.reason??'']??label('不明','未知')):cell.state==='available'?label('販売中','可售'):label('売切','缺货','缺貨');
  const unknown=(r:ComparisonRow)=>Object.values(r.cells).some(c=>c.state==='unknown');
  const excluded=(r:ComparisonRow)=>Object.values(r.cells).some(c=>c.state==='excluded');
  const staged=(r:ComparisonRow)=>Object.values(r.cells).some(c=>c.state==='staged');
  const releaseBlocked=(r:ComparisonRow)=>r.referenceAvailable===true&&Object.values(r.cells).some(c=>c.state==='staged'&&!c.releaseReady);
  const columns=['uber_eats','foundr1',...comparison.platforms];
  const unchanged=comparison.rows.filter(r=>r.referenceAvailable!==null&&!r.changes.length&&!unknown(r)&&!excluded(r)&&!staged(r));
+ const demaeUnbound=comparison.rows.filter(r=>r.cells.demae_can?.reason==='demae_mapping_missing_held');
  const rows=comparison.rows.filter(r=>filter==='release-blocked'?releaseBlocked(r):filter==='release'?r.changes.some(p=>r.cells[p].state==='staged'):filter==='staged'?staged(r):filter==='unknown'?unknown(r):filter==='excluded'?excluded(r):filter==='differences'?r.changes.length>0:r.changes.includes(filter));
  const render=(data:ComparisonRow[])=><div className="inventory-comparison-list">{data.map(r=><article key={`${r.kind}:${r.targetId}`} className="inventory-comparison-row">
   <div className="inventory-comparison-name">{r.label}<small>{r.kind==='option'?label('オプション','选项','選項'):label('商品','商品')}</small>{r.referenceAvailable===null&&<small>{label('今回は校正しません','本次不参与校正','本次不參與校正')}</small>}</div>
@@ -25,6 +26,8 @@ export function InventoryComparisonPreview({comparison,language}:{comparison:Inv
   <p>{Object.entries(comparison.counts).filter(([p])=>p!==referencePlatform).map(([p,n])=>`${names[p]}: ${n}`).join(' · ')} {label('件を変更予定','项待修改','項待修改')}</p>
   <p>{label('新品の公開','新品上架','新品上架')}: {comparison.rows.reduce((n,r)=>n+r.changes.filter(p=>r.cells[p].state==='staged').length,0)} · {label('販売再開','恢复销售','恢復銷售')}: {comparison.rows.reduce((n,r)=>n+r.changes.filter(p=>r.cells[p].state==='sold_out'&&r.referenceAvailable===true).length,0)} · {label('売切に設定','设置缺货','設定缺貨')}: {comparison.rows.reduce((n,r)=>n+r.changes.filter(()=>r.referenceAvailable===false).length,0)}</p>
   {comparison.referenceSkippedCount>0&&<p className="inventory-reference-warning">{label(`${referenceName} で販売状態を確認できない ${comparison.referenceSkippedCount} 件は、今回は校正しません。`,`${referenceName}中 ${comparison.referenceSkippedCount} 项未确认可售／缺货，本次不参与校正。`,`${referenceName}中 ${comparison.referenceSkippedCount} 項未確認可售／缺貨，本次不參與校正。`)}</p>}
+  {demaeUnbound.length>0&&<details><summary>{label('対応未確認のため出前館の在庫を維持','未核实对应关系，保留出前館库存','未核實對應關係，保留出前館庫存')} ({demaeUnbound.length})</summary>
+    <p>{demaeUnbound.map(row=>row.label).join('、')}</p></details>}
   <label>{label('表示','显示','顯示')} <select value={filter} onChange={e=>setFilter(e.target.value)}>
    <option value="differences">{label('差分のみ','只看差异','只看差異')}</option>
    {columns.filter(p=>p!==referencePlatform).map(p=><option key={p} value={p}>{names[p]} · {comparison.counts[p]}</option>)}

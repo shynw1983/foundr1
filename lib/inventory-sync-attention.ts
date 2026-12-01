@@ -51,6 +51,7 @@ function projectionSql(alias: string) {
 
 function retryEligibleSql(alias: string) {
   return `${alias}.status = 'failed' and parts.identified and jsonb_array_length(parts.remaining) > 0
+    and (${alias}.platform<>'demae_can' or coalesce(${alias}.last_error,'') not in ('demae_vps_write_result_unknown','bridge_vps_write_result_unknown'))
     and ${alias}.platform in ('uber_eats', 'rocket_now', 'demae_can')
     and ${runSql(alias)} is not null and jsonb_typeof(${alias}.payload->'isAvailable') = 'boolean'
     and coalesce(${alias}.payload->>'mappingBlocked', 'false') <> 'true'
@@ -166,6 +167,7 @@ function inventorySyncProjectionSql(commandParameter?: "$7") {
       ))) as "needsAttention",
       ('inventory-sync:' || c.id::text) as "attentionKey",
       coalesce((c.status = 'failed' and parts.identified and jsonb_array_length(parts.remaining) > 0
+        and (c.platform<>'demae_can' or coalesce(c.last_error,'') not in ('demae_vps_write_result_unknown','bridge_vps_write_result_unknown'))
         and c.platform in ('uber_eats', 'rocket_now', 'demae_can') and c.run_id is not null
         and jsonb_typeof(c.payload->'isAvailable') = 'boolean' and coalesce(c.payload->>'mappingBlocked', 'false') <> 'true'
         and (c.platform <> 'demae_can' or c.payload->>'isAvailable' <> 'true'

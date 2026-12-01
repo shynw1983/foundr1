@@ -7,9 +7,11 @@ import {
   Radar,
   WalletCards
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { useOsTranslation } from "../components/OsTranslationProvider";
 import { AnalyticsShell } from "./components/AnalyticsShell";
+import { StoreOperationsOverview } from "./components/StoreOperationsOverview";
 
 type StoreOption = { id: string; name: string };
 type SalesSummary = {
@@ -137,7 +139,7 @@ function storeAnalyticsSelection(nextMonth: string, nextStoreId: string) {
   if (nextStoreId) window.localStorage.setItem(analyticsStoreStorageKey, nextStoreId);
 }
 
-export default function AnalyticsPage() {
+function MonthlyAnalytics({ initialStoreId, overviewHref }: { initialStoreId: string; overviewHref: string }) {
   const { t } = useOsTranslation();
   const [month, setMonth] = useState(getStoredAnalyticsMonth);
   const [selectedStoreId, setSelectedStoreId] = useState("");
@@ -181,8 +183,8 @@ export default function AnalyticsPage() {
   }
 
   useEffect(() => {
-    void loadAnalytics(getStoredAnalyticsMonth(), getStoredAnalyticsStoreId());
-  }, []);
+    void loadAnalytics(getStoredAnalyticsMonth(), initialStoreId || getStoredAnalyticsStoreId());
+  }, [initialStoreId]);
 
   const salesTotals = state.sales?.totals;
   const payrollTotals = state.timecard?.payrollTotals;
@@ -225,21 +227,24 @@ export default function AnalyticsPage() {
                 }}
               />
             </label>
-            <label>
-              <span>店舗</span>
-              <select
-                value={selectedStoreId}
-                onChange={(event) => {
-                  setSelectedStoreId(event.target.value);
-                  storeAnalyticsSelection(month, event.target.value);
-                  void loadAnalytics(month, event.target.value);
-                }}
-              >
-                {stores.map((store) => (
-                  <option value={store.id} key={store.id}>{store.name}</option>
-                ))}
-              </select>
-            </label>
+            {stores.length > 1 ? (
+              <label>
+                <span>店舗</span>
+                <select
+                  value={selectedStoreId}
+                  onChange={(event) => {
+                    setSelectedStoreId(event.target.value);
+                    storeAnalyticsSelection(month, event.target.value);
+                    void loadAnalytics(month, event.target.value);
+                  }}
+                >
+                  {stores.map((store) => (
+                    <option value={store.id} key={store.id}>{store.name}</option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <a className="secondary-button" href={overviewHref}>店舗サマリーに戻る</a>
             <a className="secondary-button" href="/os/analytics/sales">売上分析を開く</a>
           </div>
           {state.error ? <p className="empty-state-text">{state.error}</p> : null}
@@ -371,4 +376,18 @@ export default function AnalyticsPage() {
         </section>
     </AnalyticsShell>
   );
+}
+
+function AnalyticsRoute() {
+  const search = useSearchParams();
+  if (search.get("view") !== "monthly") return <StoreOperationsOverview initialSearch={search.toString()} />;
+
+  const overview = new URLSearchParams(search.toString());
+  overview.delete("view");
+  const query = overview.toString();
+  return <MonthlyAnalytics initialStoreId={search.get("storeId") ?? ""} overviewHref={`/os/analytics${query ? `?${query}` : ""}`} />;
+}
+
+export default function AnalyticsPage() {
+  return <Suspense fallback={null}><AnalyticsRoute /></Suspense>;
 }

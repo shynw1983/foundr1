@@ -4,6 +4,7 @@
       "main": false
     }
   },
+  "buildCommand": "npm run build -- --webpack",
   "crons": [
     {
       "path": "/api/cron/replenishment-demands",
@@ -41,12 +42,12 @@
   "redirects": [
     {
       "source": "/downloads/studio/latest.apk",
-      "destination": "/downloads/studio/foundr1-studio-1.13.0.apk",
+      "destination": "/downloads/studio/foundr1-studio-1.16.10.apk",
       "permanent": false
     },
     {
       "source": "/downloads/foundr1-studio-latest.apk",
-      "destination": "/downloads/studio/foundr1-studio-1.13.0.apk",
+      "destination": "/downloads/studio/foundr1-studio-1.16.10.apk",
       "permanent": false
     }
   ]

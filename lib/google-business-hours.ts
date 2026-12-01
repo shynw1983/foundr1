@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { sql } from './db';
 import { googleAccessToken, getGoogleLocation, patchGoogleHours } from './google-business-client';
-import { mergeSpecialHours, canonicalPeriods, periodsByDate, dateKey, HoursConflict, type GbpPeriod } from './google-business-hours-policy';
+import { mergeSpecialHours, matchesRegularHours, inheritRegularHours, canonicalPeriods, periodsByDate, dateKey, HoursConflict, type GbpPeriod } from './google-business-hours-policy';
 
 export async function runGoogleHoursJob(storeId: string) {
   const leaseId = randomUUID();
@@ -27,7 +27,9 @@ export async function runGoogleHoursJob(storeId: string) {
       )
     `;
     const jobs = await sql`
-      select j.id::text,j.schedule_month as month,j.intended_periods as intended,j.work_date::text as date,j.day_revision as revision,p.business_periods as periods
+      select j.id::text,j.intended_periods as intended,j.work_date::text as date,j.day_revision as revision,p.business_periods as periods,
+        exists(select 1 from business_calendar_events e where e.source_type='holiday' and e.is_active
+          and e.source_key='jp-holiday:' || to_char(j.work_date,'YYYY-MM-DD')) as holiday
       from google_business_hours_jobs j join timecard_shift_publications p on p.id=j.publication_id
       where j.store_id::text=${storeId} and j.status in ('pending','failed') and j.attempts<5 and j.next_attempt_at<=now()
       order by j.sequence limit 1
@@ -45,12 +47,37 @@ export async function runGoogleHoursJob(storeId: string) {
     const current = await getGoogleLocation(token, String(connection.location));
     if (!current.regularHours?.periods?.length) throw new HoursConflict('先に Google の通常営業時間を設定してください。');
     const actual = current.specialHours?.specialHourPeriods ?? [];
+    const date = String(job.date);
+    const overlapsFromPreviousDay = actual.some(period =>
+      !period.closed && dateKey(period.startDate) < date && period.endDate && dateKey(period.endDate) === date
+      && !!(period.closeTime?.hours || period.closeTime?.minutes || period.closeTime?.seconds || period.closeTime?.nanos)
+    );
+    const regular = !job.holiday && !overlapsFromPreviousDay && matchesRegularHours(date, desired, current.regularHours.periods);
     // Recover an accepted PATCH whose HTTP response or local DB acknowledgement was lost.
     const recovering = Array.isArray(job.intended) && canonicalPeriods(actual) === canonicalPeriods(job.intended as GbpPeriod[]);
-    const merged = recovering
-      ? { periods: actual, owned: { ...connection.owned as Record<string,GbpPeriod[]>, ...periodsByDate(desired) } }
-      : mergeSpecialHours(actual, desired, connection.owned as Record<string,GbpPeriod[]>);
-    if (!recovering && canonicalPeriods(actual)!==canonicalPeriods(merged.periods)) {
+    const owned = { ...connection.owned as Record<string,GbpPeriod[]> };
+    const live = periodsByDate(actual)[date] ?? [];
+    if (recovering) {
+      if (live.length) owned[date] = live;
+      else delete owned[date];
+    }
+    let lastWritten: GbpPeriod[] = [];
+    if (regular && live.length && owned[date]) {
+      if (recovering) lastWritten = live;
+      else {
+        const [previous] = await sql`
+          select intended_periods from google_business_hours_jobs
+          where store_id=${storeId}::uuid and work_date=${date}::date and location_name=${connection.location}
+            and status='synced' and intended_periods is not null
+          order by sequence desc limit 1
+        `;
+        if (previous) lastWritten = periodsByDate(previous.intended_periods as GbpPeriod[])[date] ?? [];
+      }
+    }
+    const merged = regular
+      ? inheritRegularHours(actual, desired, owned, date, lastWritten)
+      : mergeSpecialHours(actual, desired, owned);
+    if (canonicalPeriods(actual)!==canonicalPeriods(merged.periods)) {
       await sql`update google_business_hours_jobs set intended_periods=${JSON.stringify(merged.periods)}::jsonb where id=${jobId}::uuid`;
       const valid=await sql`select d.store_id from timecard_schedule_days d join google_business_connections c on c.store_id=d.store_id
         where d.store_id::text=${storeId} and d.work_date=${job.date}::date and d.revision=${job.revision}
@@ -61,6 +88,9 @@ export async function runGoogleHoursJob(storeId: string) {
     }
     const readback = await getGoogleLocation(token, String(connection.location));
     if (canonicalPeriods(readback.specialHours?.specialHourPeriods ?? [])!==canonicalPeriods(merged.periods)) throw new Error('Google の保存結果を確認できませんでした。');
+    if (regular && !periodsByDate(merged.periods)[date]?.length && !matchesRegularHours(date, desired, readback.regularHours?.periods ?? [])) {
+      throw new Error('Google の通常営業時間が変更されました。');
+    }
     await sql.transaction([
       sql`update google_business_connections set applied_dates=${JSON.stringify(merged.owned)}::jsonb where store_id::text=${storeId} and lease_id=${leaseId}::uuid`,
       sql`update google_business_hours_jobs set status='synced',synced_at=now(),last_error=null where id=${jobId}::uuid`

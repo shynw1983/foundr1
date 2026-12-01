@@ -65,6 +65,12 @@ export function menuSyncIssue(error = '',language='ja',context:MenuIssueContext=
   const names=[...new Set([...details.map(row=>row.sourceName||row.name||row.targetName),context.targetName,contentName].filter((name):name is string=>typeof name==='string'&&!!name.trim()))];
   const target=names.length?label(`対象：${names.join('、')}。`,`对象：${names.join('、')}。`,`對象：${names.join('、')}。`):'';
   const action=(ja:string,cn:string,tw=cn)=>target+label(ja,cn,tw);
+  if (error==='demae_vps_write_result_unknown') return {kind:'verify',retry:false,
+    title:label('出前館の保存結果が未確認です','出前館的保存结果待核实','出前館的儲存結果待核實'),
+    action:action('出前館の管理画面で結果を確認してください。確認するまで同じ変更の再送は保留します。','请在出前館商户后台回读。核实前会暂停重复提交相同变更。','請在出前館商戶後台回讀。核實前會暫停重複提交相同變更。')};
+  if (error==='demae_vps_confirmed_failed') return {kind:'verify',retry:false,
+    title:label('東京 VPS が書き込み前に停止しました','东京 VPS 已确认在写入前停止','東京 VPS 已確認於寫入前停止'),
+    action:action('Android Bridge で対象を確認し、必要な変更のみ手動で反映してください。','请在 Android Bridge 核对任务，只手动应用所需变更。','請在 Android Bridge 核對工作，只手動套用所需變更。')};
   if(error.includes('uber_publication_reconcile_active'))return {kind:'verify',title:label('メニューの確認・同期を実行中です','正在核对或同步菜单','正在核對或同步菜單'),action:action('現在の処理が終わるまでお待ちください。状態を更新すると各プラットフォームの進捗を確認できます。','请等待当前任务完成，刷新状态可查看各平台进度。','請等待目前工作完成，重新整理狀態可查看各平台進度。'),retry:false};
   if(error.includes('uber_publication_reconcile_disabled'))return {kind:'verify',title:label('この店舗のメニュー自動反映は無効です','此门店尚未启用菜单自动同步','此門店尚未啟用菜單自動同步'),action:action('対象店舗と連携設定を確認してください。無効な連携への書き込みは行いません。','请核对目标门店和菜单同步设置，系统不会写入已停用的关联。','請核對目標門店及菜單同步設定，系統不會寫入已停用的關聯。'),retry:false};
   if(error.includes('uber_publication_reconcile_scheduled_limit'))return {kind:'verify',title:label('自動再試行を一時停止しています','自动重试已暂停','自動重試已暫停'),action:action('繰り返す失敗を避けるため自動再試行を制限しました。失敗理由を確認し、Uber の最新メニューを手動で確認してください。','为避免重复失败，已暂停继续自动重试。请查看失败原因，再手动检查 Uber 最新菜单。','為避免重複失敗，已暫停繼續自動重試。請查看失敗原因，再手動檢查 Uber 最新菜單。'),retry:true};

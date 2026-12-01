@@ -1,9 +1,16 @@
 import {randomUUID} from 'node:crypto';
 import {sql} from './db.ts';
+import {isDemaeManualOnlyConfig} from './bridge-manual-platform.ts';
+import {demaeVpsScope, demaeVpsWriteResultUnknown, hasDemaeVpsFullPolicy} from './demae-vps-execution.ts';
+import { demaeMenuOrderCommand } from './demae-menu-order-command.ts';
+import { rocketMenuOrderCommand } from './rocket-menu-order-command.ts';
+
 import {buildUberPublication,type UberPublicationNode,type UberPublicationMapping,type UberMenuNameAdaptation} from './uber-menu-publication.ts';
 import {splitUberName,type UberSourceCatalog} from './uber-menu-authority.ts';
 import {menuSyncIssue} from './menu-sync-status.ts';
 import {loadVerifiedCreationHoldReleases} from './uber-creation-hold-releases.ts';
+
+const orderOnlyCommands=[demaeMenuOrderCommand,rocketMenuOrderCommand];
 
 type Row=Record<string,any>;
 type Platform='rocket_now'|'demae_can';
@@ -112,7 +119,7 @@ async function freshPayload(state:Row,platform:Platform,nodes:UberPublicationNod
     optionMigrationPolicy:config.optionMigrationPolicy,nameAdaptations:config.nameAdaptations as Record<string,UberMenuNameAdaptation>,nodes,
     mappings,creationHoldReleases,
     creationIdentities:receipts.map(row=>({sourceKey:row.source_key,status:row.status,externalId:row.external_id,externalParentId:row.external_parent_id}))});
-  return {...payload,pendingRemovals:[],authorityState:Object.fromEntries(receipts.map(row=>[row.source_key,{sourceKey:row.source_key,status:row.status,externalId:row.external_id,externalParentId:row.external_parent_id}])),
+  return {...payload,pendingRemovals:[],...(isDemaeManualOnlyConfig(state.publish_config)?{manualPlatforms:['demae_can']}:{}),authorityState:Object.fromEntries(receipts.map(row=>[row.source_key,{sourceKey:row.source_key,status:row.status,externalId:row.external_id,externalParentId:row.external_parent_id}])),
     migrationState:Object.fromEntries((state.migrations as Row[]).filter(row=>row.platform===platform).map(row=>[row.migration_key,row.state]))} as Row;
 }
 
@@ -190,6 +197,7 @@ export async function reconcileUberPublications(input:UberPublicationReconcileIn
     const activeRows=await sql`select jsonb_build_object('id',c.id,'platform',c.platform,'command_type',c.command_type,'status',c.status,
       'payload',jsonb_build_object('sourceId',c.payload->>'sourceId','authoritativeSource',c.payload->'authoritativeSource')) as data
       from local_bridge_commands c where c.store_id::text=${input.storeId} and c.payload->>'sourceId'=${input.sourceId}
+      and (c.command_type<>all(${orderOnlyCommands}::text[]) or (c.command_type=${rocketMenuOrderCommand} and c.status='processing'))
       and (c.status in ('pending','processing') or c.id::text=${input.captureCommandId??''})`;
     const activeCommands=activeRows.map(row=>row.data as Row);
     const capture=input.captureCommandId?activeCommands.find(row=>row.id===input.captureCommandId):undefined;
@@ -207,16 +215,25 @@ export async function reconcileUberPublications(input:UberPublicationReconcileIn
     const plans:Array<{platform:Platform;old?:Row;head?:Row;payload:Row;id:string;key?:string}>=[];
     const result:UberPublicationReconcileResult={queued:0,blocked:[],jobs:[]};
     for(const platform of platforms) {
+      if(platform==='demae_can'&&isDemaeManualOnlyConfig(state.publish_config))continue;
       const latest=commands.find(row=>row.platform===platform&&row.command_type==='publish_menu_changes');
       if(input.jobId&&latest?.id!==input.jobId)continue;
       if(!(state.platforms as Row[]).some(row=>row.platform_key===platform&&row.is_active===true)) {result.blocked.push({platform,code:'uber_publication_reconcile_not_configured'});continue;}
       const current=latest&&Number(latest.payload?.revision)===input.revision?latest:undefined;
+      const scheduledDemaeRecheck=platform==='demae_can'&&input.mode==='scheduled'&&Boolean(input.captureCommandId)
+        && input.sourceId===demaeVpsScope.sourceId&&input.storeId===demaeVpsScope.storeId
+        && hasDemaeVpsFullPolicy(record(state.publish_config?.demae_can));
+      if(current?.status==='failed'&&platform==='demae_can'
+        && [demaeVpsWriteResultUnknown,'bridge_vps_write_result_unknown'].includes(String(current.last_error??''))) {
+        result.blocked.push({platform,code:demaeVpsWriteResultUnknown});continue;
+      }
       if(input.jobId&&(!current||current.status!=='failed')) {result.blocked.push({platform,code:'uber_publication_reconcile_conflict'});continue;}
       if(current&&!['failed','succeeded'].includes(current.status)) {result.blocked.push({platform,code:'uber_publication_reconcile_conflict'});continue;}
       if(current&&input.captureCommandId&&current.payload.publicationReconciliation?.captureCommandId===input.captureCommandId)continue;
-      if(input.mode==='scheduled'&&current?.status==='succeeded')continue;
+      if(input.mode==='scheduled'&&current?.status==='succeeded'&&!scheduledDemaeRecheck)continue;
       const scheduledRetries=Number(current?.payload.publicationReconciliation?.scheduledRetries??0);
-      if(input.mode==='scheduled'&&current&&(menuSyncIssue(String(current.last_error??''))?.kind!=='network'||scheduledRetries>=2)) {
+      if(input.mode==='scheduled'&&current&&!(scheduledDemaeRecheck&&current.status==='succeeded')
+        &&(menuSyncIssue(String(current.last_error??''))?.kind!=='network'||scheduledRetries>=2)) {
         result.blocked.push({platform,code:scheduledRetries>=2?'uber_publication_reconcile_scheduled_limit':'uber_publication_reconcile_manual_required'});continue;
       }
       try {
@@ -224,9 +241,10 @@ export async function reconcileUberPublications(input:UberPublicationReconcileIn
         const payload:Row=current?mergePayload(current.payload,fresh):fresh;
         payload.publicationReconciliation={...record(current?.payload.publicationReconciliation),
           ...(input.captureCommandId?{captureCommandId:input.captureCommandId}:{}),mode:input.mode,
-          scheduledRetries:scheduledRetries+(input.mode==='scheduled'&&current?1:0)};
+          scheduledRetries:scheduledRetries+(input.mode==='scheduled'&&current?.status==='failed'?1:0)};
         if(current)payload.manualRetryHistory=[...(Array.isArray(current.payload.manualRetryHistory)?current.payload.manualRetryHistory:[]),
-          {at:new Date().toISOString(),error:current.last_error,attempts:current.attempts,status:current.status,reason:input.mode==='manual'?'manual_source_verification':'scheduled_network_recovery'}];
+          {at:new Date().toISOString(),error:current.last_error,attempts:current.attempts,status:current.status,
+            reason:input.mode==='manual'?'manual_source_verification':scheduledDemaeRecheck&&current.status==='succeeded'?'scheduled_public_price_verification':'scheduled_network_recovery'}];
         plans.push({platform,old:current,head:latest,payload,id:current?.id??randomUUID(),...(!current?{key:`uber-publish:${input.sourceId}:${input.revision}:${platform}`}:{})});
       } catch(error) {result.blocked.push({platform,code:error instanceof Error?error.message:'uber_publication_reconcile_conflict'});}
     }
@@ -238,7 +256,7 @@ export async function reconcileUberPublications(input:UberPublicationReconcileIn
         and s.brand_id::text=${String(state.brand_id)} and s.revision=${input.revision} and s.enabled=true and s.auto_publish=true
         and s.publish_config=${JSON.stringify(state.publish_config)}::jsonb and s.last_catalog=${JSON.stringify(state.last_catalog)}::jsonb
         and s.last_content_hash is not distinct from ${state.last_content_hash??null} and s.missing_keys=${state.missing_keys??[]}
-        and not exists(select 1 from local_bridge_commands c where c.store_id=s.store_id and c.payload->>'sourceId'=s.id::text and c.status in ('pending','processing') and c.id::text<>${input.captureCommandId??''})
+        and not exists(select 1 from local_bridge_commands c where c.store_id=s.store_id and c.payload->>'sourceId'=s.id::text and (c.command_type<>all(${orderOnlyCommands}::text[]) or (c.command_type=${rocketMenuOrderCommand} and c.status='processing')) and c.status in ('pending','processing') and c.id::text<>${input.captureCommandId??''})
         and (${!input.captureCommandId} or exists(select 1 from local_bridge_commands c where c.id::text=${input.captureCommandId??''} and c.store_id=s.store_id
           and c.payload->>'sourceId'=s.id::text and c.platform='uber_eats' and c.command_type='capture_menu_snapshot' and c.payload->>'authoritativeSource'='true' and c.status in ('processing','succeeded')))
         for update of s) guard`,
@@ -253,7 +271,9 @@ export async function reconcileUberPublications(input:UberPublicationReconcileIn
         and coalesce((select jsonb_agg(to_jsonb(a) order by a.platform,a.source_key) from menu_uber_creation_attempts a where a.source_id=s.id),'[]'::jsonb)=${JSON.stringify(state.receipts)}::jsonb
         and coalesce((select jsonb_agg(to_jsonb(m) order by m.platform,m.migration_key) from menu_uber_option_migrations m where m.source_id=s.id),'[]'::jsonb)=${JSON.stringify(state.migrations)}::jsonb`,
       ...plans.map(plan=>plan.old?sql`with updated as (update local_bridge_commands c set status='pending',attempts=0,available_at=now(),completed_at=null,claimed_by_device_id=null,claimed_at=null,claim_expires_at=null,
-        payload=${JSON.stringify(plan.payload)}::jsonb,last_error='',updated_at=now()
+        payload=${JSON.stringify(plan.payload)}::jsonb,last_error='',updated_at=now(),
+        result=case when c.platform='demae_can' then c.result-'demaeVpsWriteGrantedAt'-'demaeVpsPublicPriceEvidence'-'demaeVpsFailure'
+          else c.result end
         where c.id::text=${plan.id} and c.store_id::text=${input.storeId} and c.platform=${plan.platform} and c.command_type='publish_menu_changes'
           and c.status=${plan.old.status} and c.attempts=${plan.old.attempts} and c.last_error=${plan.old.last_error}
           and c.payload=${JSON.stringify(plan.old.payload)}::jsonb and coalesce(c.result,'null'::jsonb)=${JSON.stringify(plan.old.result)}::jsonb

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  getEffectivePayrollSetting,
   summarizeTimecardDays,
   summarizePayroll,
   type SocialInsuranceRow,
@@ -300,4 +301,84 @@ test("a future payroll setting does not replace the setting effective for the cl
 
   assert.equal(row.socialInsurance, 28640);
   assert.equal(row.residentTax, 5000);
+});
+
+test("a backdated wage correction wins only within its effective month for pay, travel and deductions", () => {
+  const october = setting({
+    validFrom: "2026-10-01", wageValidFrom: "2026-10-01", commuteValidFrom: "2026-10-01",
+    hourlyWage: 1050, commuteAllowancePerWorkday: 300, revisionOrder: 1
+  });
+  const november = { ...october, validFrom: "2026-11-01", wageValidFrom: "2026-11-01", commuteValidFrom: "2026-11-01",
+    hourlyWage: 1200, commuteAllowancePerWorkday: 600, revisionOrder: 2 };
+  const correctedOctober = { ...october, hourlyWage: 1150, commuteAllowancePerWorkday: 500,
+    applySocialInsurance: false, revisionOrder: 3 };
+  for (const snapshots of [[october, november, correctedOctober], [correctedOctober, november, october]]) {
+    const employee: TimecardEmployee = {
+      id: workday.employeeId, name: workday.employeeName, role: "staff", status: "active",
+      storeIds: [october.storeId], storePayrollSettings: snapshots
+    };
+    const forMonth = (month: string) => {
+      const day = { ...workday, workDate: month + "-10", clockIn: month + "-10T09:00:00+09:00", clockOut: month + "-10T17:00:00+09:00" };
+      return summarizePayroll([employee], [day], { month, socialInsuranceRows }).rows[0];
+    };
+    const octPay = forMonth("2026-10");
+    assert.deepEqual([octPay.regularPay, octPay.commuteAllowance, octPay.socialInsurance], [9200, 500, 0]);
+    const novPay = forMonth("2026-11");
+    assert.deepEqual([novPay.regularPay, novPay.commuteAllowance, novPay.socialInsurance], [9600, 600, 28640]);
+  }
+});
+
+test("wage and travel resolve their own dates and revisions independently and preserve the base fallback", () => {
+  const base = setting({ revisionOrder: 0 });
+  const first = setting({ validFrom: "2026-06-01", wageValidFrom: "2026-06-01", commuteValidFrom: "2026-07-01", revisionOrder: 1 });
+  const correction = setting({ validFrom: "2026-05-01", wageValidFrom: "2026-06-01", commuteValidFrom: "2026-05-01", revisionOrder: 2 });
+  const otherStore = { ...correction, storeId: "store-2", revisionOrder: 99 };
+  const employee = { storePayrollSettings: [otherStore, base, first, correction] };
+  assert.equal(getEffectivePayrollSetting(employee, "store-1", "2026-07-01"), correction);
+  assert.equal(getEffectivePayrollSetting(employee, "store-1", "2026-07-01", "commuteValidFrom"), first);
+  assert.equal(getEffectivePayrollSetting(employee, "store-1", "2026-04-01"), base);
+  assert.equal(getEffectivePayrollSetting({ storePayrollSettings: [first] }, "store-1", "2026-04-01"), undefined);
+});
+
+test("social insurance uses the first eligible rate for each prefecture across old and current workbook names", () => {
+  const employee: TimecardEmployee = {
+    id: workday.employeeId, name: workday.employeeName, role: "staff", status: "active",
+    storeIds: [workday.storeId], storePayrollSettings: []
+  };
+  for (const [canonical, legacy] of [["東京都", "東京県"], ["京都府", "京都"], ["大阪府", "大阪県"]]) {
+    for (const [store, latest, older] of [[canonical, legacy, canonical], [legacy, canonical, legacy], [canonical, canonical, legacy]]) {
+      const rates = [
+        { ...socialInsuranceRows[0], prefecture: "福岡県", healthHalfWithoutCare: 999 },
+        { ...socialInsuranceRows[0], prefecture: latest, healthHalfWithoutCare: 2100 },
+        { ...socialInsuranceRows[0], prefecture: older, healthHalfWithoutCare: 900 }
+      ];
+      const person = { ...employee, storePayrollSettings: [setting({ socialInsurancePrefecture: store })] };
+      const result = summarizePayroll([person], [workday], { month: "2026-06", socialInsuranceRows: rates });
+      assert.equal(result.rows[0].socialInsurance, 2100 + 230 + 18300);
+    }
+  }
+});
+
+test("moved wage and travel settings stop independently across the affected interval", () => {
+  const revised = setting({ wageValidFrom: "2026-09-01", commuteValidFrom: "2026-10-01", hourlyWage: 1300, commuteAllowancePerWorkday: 500 });
+  const oldOctober = setting({ wageValidFrom: "2026-10-01", commuteValidFrom: "2026-09-01", wageApplicable: false, commuteAllowancePerWorkday: 200 });
+  const oldNovember = setting({ wageValidFrom: "2026-11-01", commuteValidFrom: "2026-10-01", wageApplicable: false, commuteApplicable: false, revisionOrder: 9 });
+  const future = setting({ wageValidFrom: "2026-12-01", commuteValidFrom: "2026-12-01", hourlyWage: 1400 });
+  const base = setting({ wageApplicable: false, commuteApplicable: false });
+  const person = { storePayrollSettings: [base, oldNovember, oldOctober, revised, future] };
+  assert.equal(getEffectivePayrollSetting(person, "store-1", "2026-08-15"), undefined);
+  assert.equal(getEffectivePayrollSetting(person, "store-1", "2026-09-15", "commuteValidFrom"), oldOctober);
+  for (const date of ["2026-09-15", "2026-10-15", "2026-11-15"]) {
+    assert.equal(getEffectivePayrollSetting(person, "store-1", date), revised);
+  }
+  assert.equal(getEffectivePayrollSetting(person, "store-1", "2026-11-15", "commuteValidFrom"), revised);
+  assert.equal(getEffectivePayrollSetting(person, "store-1", "2026-12-15"), future);
+});
+
+test("travel from a separate revision uses the effective wage setting for payroll eligibility and employment insurance", () => {
+  const wage = setting({ commuteApplicable: false, applyEmploymentInsurance: true, employmentInsuranceDeductionFrom: "2026-01-01" });
+  const travel = setting({ wageApplicable: false, payrollEnabled: false, commuteAllowancePerWorkday: 500, commuteAllowanceMonthlyCap: 450 });
+  const person = { id: workday.employeeId, name: workday.employeeName, role: "staff", status: "active", storeIds: [workday.storeId], storePayrollSettings: [travel, wage] };
+  const result = summarizePayroll([person], [workday], { month: "2026-06", employmentInsuranceRateRows: [{ businessType: "general", employeeRate: 0.01 }] }).rows[0];
+  assert.deepEqual([result.regularPay, result.commuteAllowance, result.employmentInsurance], [8000, 450, 84]);
 });

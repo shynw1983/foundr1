@@ -1,5 +1,6 @@
 import { BellRing, BookOpen, ChefHat, Clock3, ClipboardList, Home, Lightbulb, MessageSquareWarning, Monitor, PackageCheck, PackageSearch, ShoppingCart, Tags, Users } from "lucide-react";
 import { canUseFullStoreWorkbench, canUseStoreInventory } from "../../../lib/store-inventory-policy";
+import { canOrderStoreSupply } from "../../../lib/store-supply-order-policy";
 
 export const storeNavigationItems = [
   { label: "ホーム", href: "/store", icon: Home, group: "home" },
@@ -10,6 +11,7 @@ export const storeNavigationItems = [
   { label: "販売状態", href: "/store/menu", icon: Tags, group: "inventory", description: "売切・販売再開を切り替え。", homeSection: "inventory" },
   { label: "在庫確認", href: "/store/inventory", icon: PackageSearch, group: "inventory", description: "残量を確認し、必要な商品を数える。", homeSection: "inventory" },
   { label: "補充依頼", href: "/store/replenishment", icon: ShoppingCart, group: "inventory", description: "不足を報告し、発注と納品の進み具合を確認。", homeSection: "inventory" },
+  { label: "本部発注", href: "/store/supply-orders", icon: ShoppingCart, group: "inventory", description: "本部の物料を発注し、納品と請求を確認。", homeSection: "inventory" },
   { label: "納品・入庫", href: "/store/receiving", icon: PackageCheck, group: "inventory", description: "届いた数量と入庫を記録。", homeSection: "inventory" },
   { label: "店舗設備", href: "/store/devices", icon: Lightbulb, group: "operations", shortcut: true },
   { label: "タイムカード", href: "/store/timecard", icon: Clock3, group: "operations", shortcut: true },
@@ -31,10 +33,11 @@ export const storeNavigationGroups = [
 ] as const;
 
 /** Preserve the existing Store workbench and inventory execution visibility. */
-export function getVisibleStoreNavigation(role: string | null, canUseInventory: boolean) {
+export function getVisibleStoreNavigation(role: string | null, canUseInventory: boolean, canUseOrders: boolean) {
   const fullWorkbench = canUseFullStoreWorkbench(role ?? "");
   const inventoryAccess = canUseInventory && canUseStoreInventory(role ?? "");
   return storeNavigationItems.filter(item => {
+    if (item.href === "/store/supply-orders") return canUseOrders && canOrderStoreSupply(role ?? "");
     const inventoryExecution = item.href === "/store/inventory" || item.href === "/store/replenishment" || item.href === "/store/receiving";
     return inventoryExecution ? inventoryAccess : fullWorkbench;
   });

@@ -18,7 +18,7 @@
     "menu:import:maamaa-uber": "node scripts/import-maamaa-uber-catalog.mjs",
     "menu:repair:maamaa": "node scripts/repair-maamaa-menu-catalog.mjs",
     "apk:store": "node scripts/publish-android-apk.mjs store",
-    "apk:os": "node scripts/publish-android-apk.mjs os",
+    "apk:os": "node scripts/publish-android-apk.mjs os-mobile",
     "apk:member": "node scripts/publish-android-apk.mjs member",
     "apk:staff": "node scripts/publish-android-apk.mjs staff",
     "apk:bridge": "node scripts/publish-android-apk.mjs bridge",

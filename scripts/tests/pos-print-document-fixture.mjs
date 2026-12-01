@@ -80,7 +80,7 @@ export async function createPrintDocumentFixture(source) {
     const exports = {}; loaded.set(absolute, exports);
     const code = ts.transpileModule(readFileSync(absolute, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
     runInNewContext(code, { exports, Request, Response, URL, structuredClone, performance, console: contextConsole, Error, Date, setTimeout, clearTimeout, process: { env: { NODE_ENV: 'test' } }, require: name => {
-      if (name === 'node:crypto') return require(name);
+      if (name === 'node:crypto' || name === 'node:async_hooks') return require(name);
       if (name === 'next/server') return { after() {} };
       if (name === 'server-only') return {};
       const key = name.split('/').at(-1);

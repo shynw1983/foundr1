@@ -1,6 +1,7 @@
 import { requireMasterOsSession } from "../../../lib/api-auth";
 import { describeOptionChanges, describeStorePromotionChange, scanCompetitorMenuSource, type CompetitorSourceType } from "../../../lib/competitor-menu-monitor";
 import { sql } from "../../../lib/db";
+import { getCompetitorBridgeScheduleEnabled, saveCompetitorBridgeScheduleEnabled } from "../../../lib/module-settings";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -169,7 +170,8 @@ export async function GET() {
   const session = await requireMasterOsSession();
   if (!session) return Response.json({ error: "権限がありません。" }, { status: 403 });
 
-  const [sources, changes, recentRuns, summaryRows, itemRows, ownItemRows, ownGroupRows] = await Promise.all([
+  const [bridgeScheduleEnabled, sources, changes, recentRuns, summaryRows, itemRows, ownItemRows, ownGroupRows] = await Promise.all([
+    getCompetitorBridgeScheduleEnabled(),
     sql`
       select sources.id::text, sources.competitor_name as "competitorName", sources.source_name as "sourceName",
         sources.source_url as "sourceUrl", sources.source_type as "sourceType", sources.is_active as "isActive",
@@ -339,6 +341,7 @@ export async function GET() {
   });
   const visibleChanges = visibleChangeRows(changes as Record<string, unknown>[]);
   return Response.json({
+    bridgeScheduleEnabled,
     sources,
     items,
     ownStore: {
@@ -394,6 +397,13 @@ export async function PATCH(request: Request) {
   const session = await requireMasterOsSession();
   if (!session) return Response.json({ error: "権限がありません。" }, { status: 403 });
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+  if (body?.action === "setBridgeSchedule") {
+    if (typeof body.bridgeScheduleEnabled !== "boolean") {
+      return Response.json({ error: "定期確認の設定が正しくありません。" }, { status: 400 });
+    }
+    await saveCompetitorBridgeScheduleEnabled(body.bridgeScheduleEnabled, session.id);
+    return Response.json({ ok: true, bridgeScheduleEnabled: body.bridgeScheduleEnabled });
+  }
   const id = text(body.id, 50);
   if (!uuidPattern.test(id)) return Response.json({ error: "監視先が見つかりません。" }, { status: 404 });
 

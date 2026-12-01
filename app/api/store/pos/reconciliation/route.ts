@@ -1,3 +1,4 @@
+import { publishStoreRelayWakeAfterResponse } from '../../../../../lib/store-relay-realtime';
 import { randomUUID } from "node:crypto";
 import { requireOsSession } from "../../../../../lib/api-auth";
 import { sql } from "../../../../../lib/db";
@@ -7,13 +8,15 @@ import { getCashBreakdownTotal, normalizeCashBreakdown, type CashBreakdown } fro
 import { syncWebReservationToSalesOrder } from "../../../../../lib/sales-orders";
 import { getStoreCashBusinessDayState } from "../../../../../lib/store-business-hours";
 import { getScopedStoreFilter, getStoreOrderAccess } from "../../../../../lib/store-order-access";
+import { roleHasPermission } from "../../../../../lib/role-permissions";
 import { PosCashSessionChangedError, posCashSessionGuards, posCashStoreLock, posCashFinancialGuard } from "../../../../../lib/pos-bowl-data";
 
 export const dynamic = "force-dynamic";
 
-type CashAction = "open" | "movement" | "close" | "delete_movement" | "delete_session" | "clear_date" | "recalculate" | "refund_order";
+type CashAction = "open" | "movement" | "close" | "correct_counted_cash" | "delete_movement" | "delete_session" | "clear_date" | "recalculate" | "refund_order";
 
 const cashCorrectionRoles = new Set(["owner", "manager"]);
+const cashSessionCorrectionRoles = new Set(["owner", "manager", "store_owner"]);
 
 type CashSessionRow = {
   id: string;
@@ -64,6 +67,10 @@ function toMoney(value: unknown) {
   const amount = Number(value);
   if (!Number.isFinite(amount)) return 0;
   return Math.max(0, Math.min(99999999, Math.round(amount)));
+}
+
+function isWholeCashAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 99999999;
 }
 
 function getSubmittedCashAmount(breakdown: unknown, fallbackAmount: unknown) {
@@ -419,6 +426,24 @@ async function getOrderCorrections(storeId: string, businessDate: string) {
   `;
 }
 
+async function getCashSessionCorrections(storeId: string, businessDate: string) {
+  return sql`
+    select
+      id::text,
+      session_id::text as "sessionId",
+      previous_counted_cash_amount as "previousCountedCashAmount",
+      counted_cash_amount as "countedCashAmount",
+      reason,
+      created_by_name as "createdByName",
+      created_at::text as "createdAt"
+    from pos_cash_session_corrections
+    where store_id::text = ${storeId}
+      and business_date = ${businessDate}::date
+    order by created_at desc, id desc
+    limit 200
+  `;
+}
+
 async function getPaymentTotals(storeId: string, businessDate: string) {
   return sql`
     select
@@ -444,16 +469,19 @@ export async function GET(request: Request) {
   if (forbidden || !selectedStoreId) return Response.json({ error: "権限がありません。" }, { status: 403 });
   const businessState = await getCashBusinessState(selectedStoreId);
   const businessDate = normalizeText(new URL(request.url).searchParams.get("date")) || businessState.businessDate;
+  const canCorrectCashSession = cashSessionCorrectionRoles.has(session.role)
+    && await roleHasPermission(session.role, "module.pos", { fresh: true });
 
   const [activeSession, sessions, previousClosedSession] = await Promise.all([
     getOpenSession(selectedStoreId),
     getSessions(selectedStoreId, businessDate),
     getPreviousClosedSession(selectedStoreId, businessDate)
   ]);
-  const [movements, orders, orderCorrections, paymentTotals, activeCashResponsibleEmployees] = await Promise.all([
+  const [movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, activeCashResponsibleEmployees] = await Promise.all([
     getMovements(selectedStoreId, businessDate),
     getOrders(selectedStoreId, businessDate),
     getOrderCorrections(selectedStoreId, businessDate),
+    canCorrectCashSession ? getCashSessionCorrections(selectedStoreId, businessDate) : Promise.resolve([]),
     getPaymentTotals(selectedStoreId, businessDate),
     getActiveCashResponsibleEmployees(selectedStoreId, activeSession?.businessDate ?? businessDate)
   ]);
@@ -468,7 +496,7 @@ export async function GET(request: Request) {
   }), { openingAmount: 0, expectedCashAmount: 0, countedCashAmount: 0, differenceAmount: 0, cashSales: 0, cashIn: 0, cashOut: 0 });
 
   return Response.json({
-    access: { ...access, canManageCashReconciliation: cashCorrectionRoles.has(session.role) },
+    access: { ...access, canManageCashReconciliation: cashCorrectionRoles.has(session.role), canCorrectCashSession },
     selectedStoreId,
     businessDate,
     businessState,
@@ -478,6 +506,7 @@ export async function GET(request: Request) {
     movements,
     orders,
     orderCorrections,
+    cashSessionCorrections,
     paymentTotals,
     activeCashResponsibleEmployees,
     totals
@@ -495,6 +524,7 @@ export async function POST(request: Request) {
     openingBreakdown?: CashBreakdown;
     openingPickupNumber?: unknown;
     countedCashAmount?: number;
+    previousCountedCashAmount?: number | null;
     countedBreakdown?: CashBreakdown;
     amount?: number;
     movementType?: string;
@@ -516,7 +546,10 @@ export async function POST(request: Request) {
   }
 
   const canManageCashReconciliation = cashCorrectionRoles.has(session.role);
+  const canCorrectCashSession = cashSessionCorrectionRoles.has(session.role)
+    && await roleHasPermission(session.role, "module.pos", { fresh: true });
   const businessState = await getCashBusinessState(storeFilter);
+  let correctedBusinessDate = "";
 
   if (action === "open") {
     const submittedPickupNumber = body.openingPickupNumber;
@@ -582,6 +615,7 @@ export async function POST(request: Request) {
       throw error;
     }
     if (!opened.length) return Response.json({ error: "すでに開いているレジ締めがあります。" }, { status: 400 });
+    publishStoreRelayWakeAfterResponse(storeFilter);
   } else if (action === "movement") {
     const activeSession = await getOpenSession(storeFilter);
     if (!activeSession) return Response.json({ error: "先に日次レジ締めを開始してください。" }, { status: 400 });
@@ -663,6 +697,76 @@ export async function POST(request: Request) {
       }
       throw error;
     }
+    publishStoreRelayWakeAfterResponse(storeFilter);
+  } else if (action === "correct_counted_cash") {
+    if (!canCorrectCashSession) return Response.json({ error: "レジ締め記録を修正する権限がありません。" }, { status: 403 });
+    const targetSessionId = normalizeText(body.sessionId);
+    if (!isUuid(targetSessionId)) return Response.json({ error: "レジ締め記録を選択してください。" }, { status: 400 });
+    const countedCashAmount = body.countedCashAmount;
+    const previousCountedCashAmount = body.previousCountedCashAmount;
+    if (!isWholeCashAmount(countedCashAmount)) {
+      return Response.json({ error: "実際の現金は0〜99,999,999円の整数で入力してください。" }, { status: 400 });
+    }
+    if (previousCountedCashAmount !== null && (
+      typeof previousCountedCashAmount !== "number" || !Number.isInteger(previousCountedCashAmount)
+      || previousCountedCashAmount < 0 || previousCountedCashAmount > 2147483647
+    )) {
+      return Response.json({ error: "修正前の金額を確認できません。画面を更新してください。" }, { status: 400 });
+    }
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    if (!reason || reason.length > 500) {
+      return Response.json({ error: "修正理由を500文字以内で入力してください。" }, { status: 400 });
+    }
+    if (countedCashAmount === previousCountedCashAmount) {
+      return Response.json({ error: "金額が変更されていません。" }, { status: 400 });
+    }
+    const [, outcomes] = await sql.transaction([
+      posCashStoreLock(storeFilter),
+      sql`
+        with target as materialized (
+          select id, store_id, business_date, status, expected_cash_amount,
+            counted_cash_amount, counted_cash_breakdown
+          from pos_cash_sessions
+          where id::text = ${targetSessionId} and store_id::text = ${storeFilter}
+          for update
+        ), audited as (
+          insert into pos_cash_session_corrections (
+            store_id, session_id, business_date, expected_cash_amount,
+            previous_counted_cash_amount, previous_counted_cash_breakdown,
+            counted_cash_amount, reason, created_by, created_by_name
+          )
+          select store_id, id, business_date, expected_cash_amount,
+            counted_cash_amount, counted_cash_breakdown,
+            ${countedCashAmount}, ${reason}, ${session.id}::uuid, ${session.name}
+          from target
+          where status = 'closed'
+            and counted_cash_amount is not distinct from ${previousCountedCashAmount}::integer
+          returning session_id
+        ), corrected as (
+          update pos_cash_sessions s
+          set counted_cash_amount = ${countedCashAmount},
+            counted_cash_breakdown = '{}'::jsonb,
+            difference_amount = ${countedCashAmount} - target.expected_cash_amount,
+            updated_at = now()
+          from target join audited on audited.session_id = target.id
+          where s.id = target.id
+          returning s.id
+        )
+        select exists(select 1 from target) as found,
+          coalesce((select status from target), '') as status,
+          (select business_date::text from target) as "businessDate",
+          exists(select 1 from corrected) as corrected
+      `
+    ]);
+    const outcome = outcomes[0];
+    if (!outcome?.found) return Response.json({ error: "レジ締め記録が見つかりません。" }, { status: 404 });
+    if (outcome.status !== "closed") {
+      return Response.json({ error: "閉店済みのレジ締め記録のみ修正できます。" }, { status: 409 });
+    }
+    if (!outcome.corrected) {
+      return Response.json({ error: "金額が他の端末で更新されました。画面を更新してから修正してください。" }, { status: 409 });
+    }
+    correctedBusinessDate = String(outcome.businessDate);
   } else if (action === "delete_movement") {
     if (!canManageCashReconciliation) return Response.json({ error: "レジ締めを修正する権限がありません。" }, { status: 403 });
     const movementId = normalizeText(body.movementId);
@@ -684,17 +788,20 @@ export async function POST(request: Request) {
       delete from pos_cash_sessions
       where id::text = ${targetSessionId}
         and store_id::text = ${storeFilter}
-      returning id::text
+      returning id::text, status
     `;
     if (!rows[0]) return Response.json({ error: "レジ締め記録が見つかりません。" }, { status: 404 });
+    if (rows[0].status === "open") publishStoreRelayWakeAfterResponse(storeFilter);
   } else if (action === "clear_date") {
     if (!canManageCashReconciliation) return Response.json({ error: "レジ締めを修正する権限がありません。" }, { status: 403 });
     const targetDate = normalizeText(body.businessDate) || businessState.businessDate;
-    await sql`
+    const deleted = await sql`
       delete from pos_cash_sessions
       where store_id::text = ${storeFilter}
         and business_date = ${targetDate}
+      returning status
     `;
+    if (deleted.some(row => row.status === "open")) publishStoreRelayWakeAfterResponse(storeFilter);
   } else if (action === "recalculate") {
     if (!canManageCashReconciliation) return Response.json({ error: "レジ締めを修正する権限がありません。" }, { status: 403 });
     const targetDate = normalizeText(body.businessDate) || businessState.businessDate;
@@ -791,16 +898,17 @@ export async function POST(request: Request) {
     return Response.json({ error: "操作を選択してください。" }, { status: 400 });
   }
 
-  const businessDate = normalizeText(body.businessDate) || businessState.businessDate;
+  const businessDate = correctedBusinessDate || normalizeText(body.businessDate) || businessState.businessDate;
   const [activeSession, sessions, previousClosedSession] = await Promise.all([
     getOpenSession(storeFilter),
     getSessions(storeFilter, businessDate),
     getPreviousClosedSession(storeFilter, businessDate)
   ]);
-  const [movements, orders, orderCorrections, paymentTotals, activeCashResponsibleEmployees] = await Promise.all([
+  const [movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, activeCashResponsibleEmployees] = await Promise.all([
     getMovements(storeFilter, businessDate),
     getOrders(storeFilter, businessDate),
     getOrderCorrections(storeFilter, businessDate),
+    canCorrectCashSession ? getCashSessionCorrections(storeFilter, businessDate) : Promise.resolve([]),
     getPaymentTotals(storeFilter, businessDate),
     getActiveCashResponsibleEmployees(storeFilter, activeSession?.businessDate ?? businessDate)
   ]);
@@ -814,5 +922,5 @@ export async function POST(request: Request) {
     cashOut: sum.cashOut + item.cashOut
   }), { openingAmount: 0, expectedCashAmount: 0, countedCashAmount: 0, differenceAmount: 0, cashSales: 0, cashIn: 0, cashOut: 0 });
   await publishStoreOperationalEvent(storeFilter, "pos.reconciliation.updated").catch(() => undefined);
-  return Response.json({ ok: true, selectedStoreId: storeFilter, businessDate, businessState, activeSession, previousClosedSession, sessions, movements, orders, orderCorrections, paymentTotals, activeCashResponsibleEmployees, totals });
+  return Response.json({ ok: true, selectedStoreId: storeFilter, businessDate, businessState, activeSession, previousClosedSession, sessions, movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, activeCashResponsibleEmployees, totals });
 }

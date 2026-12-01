@@ -2,7 +2,7 @@
 export type RefundOption = { key: string; groupName: string; label: string; quantity: number; grossAmount: number; paidAmount: number };
 export type RefundSnapshot = { version: 1; paidAmount: number; customizations: Record<string, unknown>[]; labels: Record<string, unknown>; options: RefundOption[] };
 export type RefundItem = {
-  id: string; quantity: number; amount: number; grossAmount: number; paidAmount: number;
+  id: string; quantity: number; amount: number; grossAmount: number; paidAmount: number; packagingFeeAmount?: number;
   discountAmount: number; couponDiscountAmount: number; couponId: string; exchangeCoupon?: boolean;
   refundStatus: string; refundedAmount: number; customizations: unknown;
   refundSnapshot: RefundSnapshot | null; refundedOptionKeys: string[];
@@ -40,7 +40,10 @@ export function refundSnapshots(items: RefundItem[], orderAmount: number): Refun
         options.push({ key: `${gi}:${oi}`, groupName: String(group.groupName ?? ''), label, quantity: item.quantity, grossAmount: Math.round(price * item.quantity), paidAmount: 0 });
       });
     });
-    const gross = item.grossAmount || item.amount;
+    // The container charge is included in a whole-bowl refund. Discounts and
+    // add-on refunds only share the paid food amount.
+    const packagingFee = item.packagingFeeAmount ?? 0;
+    const gross = Math.max(0, (item.grossAmount || item.amount) - packagingFee);
     const weights = [Math.max(0, gross - options.reduce((n, o) => n + o.grossAmount, 0)), ...options.map(o => o.grossAmount)];
     const grossShares = allocateRefundYen(Math.max(0, gross), weights);
     const discounts = allocateRefundYen(Math.min(gross, Math.max(0, item.discountAmount)), grossShares);
@@ -52,7 +55,7 @@ export function refundSnapshots(items: RefundItem[], orderAmount: number): Refun
       const base = Math.min(coupon, afterDiscount[0]);
       couponShares = [base, ...allocateRefundYen(coupon - base, afterDiscount.slice(1))];
     } else couponShares = allocateRefundYen(coupon, afterDiscount);
-    const paidShares = allocateRefundYen(taxedPaidAmounts[index], afterDiscount.map((n, i) => Math.max(0, n - couponShares[i])));
+    const paidShares = allocateRefundYen(Math.max(0, taxedPaidAmounts[index] - packagingFee), afterDiscount.map((n, i) => Math.max(0, n - couponShares[i])));
     options.forEach((option, i) => { option.paidAmount = paidShares[i + 1]; });
     return { version: 1, paidAmount: taxedPaidAmounts[index], customizations, options,
       labels: { sizeKey: item.sizeKey, size: item.size, temperature: item.temperature, sweetness: item.sweetness, ice: item.ice, optionKey: item.optionKey, option: item.option, toppingKeys: item.toppingKeys, toppings: item.toppings } };

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import type { RelayStation } from '../../../store/components/useStoreRelay';
+import { ScaleDiagnosticsPanel } from './ScaleDiagnosticsPanel';
 import styles from './DeviceRelaySettings.module.css';
 
 type Draft = { name: string; enabled: boolean; printEnabled: boolean; scaleEnabled: boolean };
@@ -203,6 +204,8 @@ export function DeviceRelaySettings({ storeId, storeName }: { storeId: string; s
         <p className={styles.note}>{status.help}</p>
         <button type="button" className="secondary-button" disabled={!manage || !ready || !statusKnown || !saved?.print_enabled || !saved.device_online} onClick={() => void send('testPrint')}>{busy === 'testPrint' ? '印刷を受け付け中…' : 'テスト印刷'}</button>
       </div>
+
+      {manage && stations.length > 0 ? <ScaleDiagnosticsPanel key={storeId} storeId={storeId} stations={stations} initialStationId={selected} /> : null}
 
       <details className={styles.details}>
         <summary>詳細設定</summary>

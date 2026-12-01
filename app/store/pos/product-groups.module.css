@@ -1,0 +1,64 @@
+.group {
+  min-width: 0;
+}
+
+.group[open] {
+  grid-column: 1 / -1;
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 64px;
+  height: 100%;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+
+.toggle::-webkit-details-marker {
+  display: none;
+}
+
+.toggle:focus-visible {
+  outline: 2px solid var(--store-primary-border, #1f6f55);
+  outline-offset: 1px;
+}
+
+.label {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.toggle small {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.toggle svg {
+  flex: none;
+  color: var(--store-primary-text, #1f6f55);
+}
+
+.group[open] .toggle {
+  min-height: 44px;
+  height: auto;
+  border-color: var(--store-primary-border, #1f6f55);
+  background: var(--green-soft);
+}
+
+.group[open] .toggle svg {
+  transform: rotate(180deg);
+}
+
+.items {
+  margin-top: 8px;
+}

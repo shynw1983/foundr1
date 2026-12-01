@@ -5,11 +5,15 @@ export function buildInventoryComparison(details:Record<string,unknown>,commands
  const platforms=(details.comparisonPlatforms??[]) as string[];
  const referencePlatform=String(details.referencePlatform??'uber_eats');
  const exclusions=(details.comparisonExclusions??[]) as Array<{platform:string;kind:string;targetId:string}>;
+ const demaeUnboundHeld=(details.demaeUnboundHeld??[]) as Array<{kind:string;targetId:string}>;
  const preview=(details.preview??[]) as Array<{kind:string;targetId:string;label:string;isAvailable:boolean;wasAvailable:boolean|null}>;
  const rows:ComparisonRow[]=preview.map(t=>{
   const cells:Record<string,ComparisonCell>={uber_eats:{state:t.isAvailable?'available':'sold_out',readAt:String(details.previewAt??'')},foundr1:{state:t.wasAvailable===null?'unknown':t.wasAvailable?'available':'sold_out',readAt:String(details.previewAt??'')}};
   for(const platform of platforms) {
    if(exclusions.some(e=>e.platform===platform&&e.kind===t.kind&&e.targetId===t.targetId)) {cells[platform]={state:'excluded'};continue;}
+   if(platform==='demae_can'&&demaeUnboundHeld.some(held=>held.kind===t.kind&&held.targetId===t.targetId)) {
+    cells[platform]={state:'excluded',reason:'demae_mapping_missing_held'};continue;
+   }
    const matchingCommands=commands.filter(c=>c.platform===platform&&c.payload?.comparisonAudit===true);
    const command=matchingCommands.length===1?matchingCommands[0]:undefined;
    const targets=(command?.payload?.targets??[]) as Array<{kind:string;targetId:string}>;

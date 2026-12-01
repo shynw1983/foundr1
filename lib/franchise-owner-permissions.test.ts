@@ -126,6 +126,7 @@ test("cash reconciliation returns local ledger totals and blocks another store o
   const prefix="../../../../../lib/";
   const modules:Record<string,unknown>={
     "pos-operator-access":{},"pos-operator-credentials":{},"api-auth":{requireOsSession:async()=>session},"db":{sql},"loyalty":{},"order-realtime":{},"sales-orders":{},
+    "role-permissions":{roleHasPermission:async()=>true},"store-relay-realtime":{},
     "pos-cash-denominations":load("./pos-cash-denominations.ts",{}),
     "store-business-hours":{getStoreCashBusinessDayState:()=>({businessDate:"2026-11-01"})},
     "store-order-access":{getStoreOrderAccess:async()=>assigned?access:{...access,storeIds:[],stores:[]},getScopedStoreFilter:(a:typeof access,storeId:string|null)=>!storeId?null:a.storeIds.includes(storeId)?storeId:"__forbidden__"}
@@ -134,6 +135,7 @@ test("cash reconciliation returns local ledger totals and blocks another store o
   const get=(storeId="")=>route.GET(new Request(`https://example.test/api/store/pos/reconciliation?date=2026-11-01&storeId=${storeId}`));
   const response=await get(id(1));assert.equal(response.status,200);const body=await response.json();
   assert.equal(body.totals.expectedCashAmount,15000);assert.equal(body.totals.countedCashAmount,14900);assert.equal(body.totals.differenceAmount,-100);assert.equal(body.access.canManageCashReconciliation,false);
+  assert.equal(body.access.canCorrectCashSession,true);
   reads=0;assert.equal((await get(id(2))).status,403);assert.equal(reads,0);
   assigned=false;assert.equal((await get()).status,403);assert.equal(reads,0);
 });

@@ -11,15 +11,27 @@ const copyCount = (value: unknown) => typeof value === 'number' && Number.isSafe
 const string = (value: unknown, maximum: number, required = false) => typeof value === 'string'
   && value.trim().length <= maximum && (!required || Boolean(value.trim())) && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
 const enumeration = (value: unknown, values: string[]) => typeof value === 'string' && values.includes(value);
+const menuId = (value: unknown) => typeof value === 'string' && /^[a-zA-Z0-9:_-]{1,160}$/.test(value);
 function order(value: unknown, blocks: string[]) {
   return Array.isArray(value) && value.length === blocks.length && new Set(value).size === value.length
     && value.every(block => typeof block === 'string' && blocks.includes(block));
 }
-function kitchenTemplate(value: unknown): boolean {
+function kitchenTemplate(value: unknown, allowEmphasis: boolean): boolean {
   if (!object(value)) return false;
   const booleans = ['showTitle', 'showStoreName', 'showPickupCode', 'showOrderType', 'showItems', 'showOptions', 'showWeight', 'showOptionGroupNames', 'showNote', 'showTimestamp', 'showAmounts', 'largeText'];
   const allowed = new Set([...booleans, 'language', 'title', 'customMessage', 'blockOrder', 'blockStyles', 'optionGroupVisibility', 'orderTypePosition']);
+  if (allowEmphasis) {
+    allowed.add('standardSoup');
+    allowed.add('quantityHighlightGroupIds');
+  }
   if (Object.keys(value).some(key => !allowed.has(key)) || booleans.some(key => own(value, key) && typeof value[key] !== 'boolean')) return false;
+  if (own(value, 'standardSoup') && value.standardSoup !== null) {
+    const soup = value.standardSoup;
+    if (!object(soup) || Object.keys(soup).length !== 2 || !menuId(soup.groupId) || !menuId(soup.optionId)) return false;
+  }
+  if (own(value, 'quantityHighlightGroupIds') && (!Array.isArray(value.quantityHighlightGroupIds)
+    || value.quantityHighlightGroupIds.length > 100 || new Set(value.quantityHighlightGroupIds).size !== value.quantityHighlightGroupIds.length
+    || !value.quantityHighlightGroupIds.every(menuId))) return false;
   if (own(value, 'orderTypePosition') && !enumeration(value.orderTypePosition, ['below', 'number_right'])) return false;
   if (own(value, 'language') && !enumeration(value.language, ['ja', 'zh'])
     || own(value, 'title') && !string(value.title, 80, true)
@@ -69,14 +81,14 @@ export function validatePosPrintingSettings(value: unknown): { settings?: PosPri
     const role = value.bowlTickets[kind];
     if (!object(role) || Object.keys(role).some(key => !['enabled', 'copies', 'template', 'templateVariants'].includes(key))
       || typeof role.enabled !== 'boolean' || !copyCount(role.copies)
-      || own(role, 'template') && role.template !== null && !kitchenTemplate(role.template)) return invalid;
+      || own(role, 'template') && role.template !== null && !kitchenTemplate(role.template, kind === 'kitchen')) return invalid;
     if (own(role, 'templateVariants')) {
       if (!Array.isArray(role.templateVariants) || role.templateVariants.length > 30) return invalid;
       const seen = new Set<string>();
       for (const variant of role.templateVariants) {
         if (!object(variant) || Object.keys(variant).some(key => !['brandId', 'brandName', 'template'].includes(key))
           || typeof variant.brandId !== 'string' || !uuid.test(variant.brandId) || seen.has(variant.brandId.toLowerCase())
-          || own(variant, 'brandName') && !string(variant.brandName, 120) || !kitchenTemplate(variant.template)) return invalid;
+          || own(variant, 'brandName') && !string(variant.brandName, 120) || !kitchenTemplate(variant.template, kind === 'kitchen')) return invalid;
         seen.add(variant.brandId.toLowerCase());
       }
     }

@@ -1411,15 +1411,17 @@ export default function ProductsPage() {
           </button>
           <div className={isProductFilterOpen ? "product-filter-stack is-open" : "product-filter-stack"}>
             <div className="product-structured-filters" aria-label="商品マスタ詳細フィルター">
-              <label>
-                <span>対象店舗</span>
-                <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
-                  <option value="すべて">すべて</option>
-                  {storeOptions.map((storeName) => (
-                    <option value={storeName} key={storeName}>{storeName}</option>
-                  ))}
-                </select>
-              </label>
+              {storeOptions.length > 1 ? (
+                <label>
+                  <span>対象店舗</span>
+                  <select value={storeFilter} onChange={(event) => setStoreFilter(event.target.value)}>
+                    <option value="すべて">すべて</option>
+                    {storeOptions.map((storeName) => (
+                      <option value={storeName} key={storeName}>{storeName}</option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
               <label>
                 <span>適用ブランド</span>
                 <select value={brandFilter} onChange={(event) => setBrandFilter(event.target.value)}>

@@ -1,10 +1,14 @@
+import { randomUUID } from "node:crypto";
+import { planStaffPayrollEdit, payrollEditConflict, type PayrollEditRevision, type StaffPayrollEditSource } from "../../../../lib/staff-payroll-edit";
 import { requireStaffAdminSession, canAssignStaffRole, canManageTargetRole, filterStoreIdsForStaffAdmin, hasValidScopedStoreSelection, getManageableStaffIds } from "../../../../lib/staff-admin-access";
 import { writeAuditLog } from "../../../../lib/audit-log";
 import { hashPassword, shouldRequirePasswordChangeForRole, validatePasswordStrength } from "../../../../lib/auth";
 import { sql } from "../../../../lib/db";
+import { getStaffSocialInsuranceGradeError } from "../../../../lib/staff-social-insurance-validation";
 import { isStoreTerminalName } from "../../../../lib/store-terminal-names";
 
 type StaffPayload = {
+  expectedUpdatedAt?: string;
   name?: string;
   loginId?: string;
   email?: string;
@@ -50,6 +54,8 @@ type StaffPayload = {
 };
 
 type WorkStoreSettingPayload = {
+  payrollUnchanged?: boolean;
+  payrollEditSource?: StaffPayrollEditSource;
   storeId?: string;
   employeeNumber?: string;
   hireDate?: string;
@@ -257,7 +263,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
   const { id } = await context.params;
   const targetRows = await sql`
-    select role, coalesce(password_must_change, false) as "passwordMustChange"
+    select role, updated_at::text as "staffRevision", coalesce(password_must_change, false) as "passwordMustChange"
     from employees
     where id = ${id}
       and (
@@ -285,6 +291,10 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
   }
 
   const body = await request.json().catch(() => ({})) as StaffPayload;
+  const staffRevision = String(targetRows[0].staffRevision);
+  if (body.expectedUpdatedAt !== undefined && body.expectedUpdatedAt !== staffRevision) {
+    return Response.json({ error: payrollEditConflict }, { status: 409 });
+  }
   const name = String(body.name ?? "").trim();
   const loginId = String(body.loginId ?? "").trim();
   const email = String(body.email ?? "").trim();
@@ -371,77 +381,32 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     return Response.json({ error: "マイナンバーは12桁で入力してください。" }, { status: 400 });
   }
 
-  if (password) {
-    await sql`
-      update employees
-      set name = ${name},
-          login_id = ${loginId},
-          email = ${effectiveEmail || null},
-          gender = ${effectiveGender},
-          name_kana = ${effectiveNameKana},
-          address = ${effectiveAddress},
-          birth_date = ${effectiveBirthDate},
-          my_number = ${effectiveMyNumber},
-          is_foreign_national = ${effectiveIsForeignNational},
-          payroll_bank_code = ${effectivePayrollBankCode},
-          payroll_bank_name = ${effectivePayrollBankName},
-          payroll_branch_code = ${effectivePayrollBranchCode},
-          payroll_branch_name = ${effectivePayrollBranchName},
-          payroll_account_type = ${effectivePayrollAccountType},
-          payroll_account_number = ${effectivePayrollAccountNumber},
-          payroll_account_holder_kana = ${effectivePayrollAccountHolderKana},
-          lark_open_id = ${effectiveLarkOpenId || null},
-          lark_user_id = ${effectiveLarkUserId || null},
-          role = ${role},
-          staff_category = ${effectiveStaffCategory},
-          payroll_subject = ${effectivePayrollSubject},
-          status = ${status},
-          password_hash = ${hashPassword(password)},
-          password_must_change = ${passwordMustChange},
-          privacy_consent_reset_required = ${privacyConsentResetRequired},
-          password_changed_at = case when ${passwordMustChange} then null else password_changed_at end,
-          session_version = session_version + 1,
-          updated_at = now()
-      where id = ${id}
-    `;
-  } else {
-    await sql`
-      update employees
-      set name = ${name},
-          login_id = ${loginId},
-          email = ${effectiveEmail || null},
-          gender = ${effectiveGender},
-          name_kana = ${effectiveNameKana},
-          address = ${effectiveAddress},
-          birth_date = ${effectiveBirthDate},
-          my_number = ${effectiveMyNumber},
-          is_foreign_national = ${effectiveIsForeignNational},
-          payroll_bank_code = ${effectivePayrollBankCode},
-          payroll_bank_name = ${effectivePayrollBankName},
-          payroll_branch_code = ${effectivePayrollBranchCode},
-          payroll_branch_name = ${effectivePayrollBranchName},
-          payroll_account_type = ${effectivePayrollAccountType},
-          payroll_account_number = ${effectivePayrollAccountNumber},
-          payroll_account_holder_kana = ${effectivePayrollAccountHolderKana},
-          lark_open_id = ${effectiveLarkOpenId || null},
-          lark_user_id = ${effectiveLarkUserId || null},
-          role = ${role},
-          staff_category = ${effectiveStaffCategory},
-          payroll_subject = ${effectivePayrollSubject},
-          status = ${status},
-          password_must_change = ${passwordMustChange},
-          privacy_consent_reset_required = ${privacyConsentResetRequired},
-          password_changed_at = case when ${passwordMustChange} then null else password_changed_at end,
-          session_version = session_version + 1,
-          updated_at = now()
-      where id = ${id}
-    `;
-  }
+  const payrollStoreRows = await sql`
+    select
+      id::text,
+      coalesce(payroll_cycle_type, 'month_end') as "payrollCycleType",
+      coalesce(payroll_closing_day, 31)::int as "payrollClosingDay",
+      prescribed_monthly_work_minutes as "prescribedMonthlyWorkMinutes"
+    from stores
+    where id::text = any(${workStoreIds.length ? workStoreIds : ["__none__"]})
+  `;
+  const payrollStoreById = new Map(payrollStoreRows.map((store) => [String(store.id), store]));
 
-  await sql`delete from employee_scopes where employee_id = ${id} and scope_type = 'store'`;
   const existingWorkStores = await sql`
     select
-      store_id::text as "storeId",
+      store_id::text as "storeId", payroll_baseline as "payrollBaseline",
+      jsonb_build_object(
+        'payroll_enabled', payroll_enabled, 'employment_type', employment_type,
+        'hourly_wage', hourly_wage, 'monthly_salary', monthly_salary,
+        'prescribed_monthly_work_minutes', prescribed_monthly_work_minutes, 'commute_allowance_per_workday', commute_allowance_per_workday,
+        'commute_allowance_monthly_cap', commute_allowance_monthly_cap, 'apply_social_insurance', apply_social_insurance,
+        'social_insurance_standard_monthly_amount', social_insurance_standard_monthly_amount, 'social_insurance_deduction_from', social_insurance_deduction_from,
+        'apply_employment_insurance', apply_employment_insurance, 'employment_insurance_deduction_from', employment_insurance_deduction_from,
+        'apply_income_tax', apply_income_tax, 'income_tax_category', income_tax_category,
+        'dependent_count', dependent_count, 'apply_resident_tax', apply_resident_tax,
+        'resident_tax_year', resident_tax_year, 'resident_tax_june_amount', resident_tax_june_amount,
+        'resident_tax_monthly_amount', resident_tax_monthly_amount
+      ) as "baseSnapshot",
       employee_number as "employeeNumber",
       hire_date as "hireDate",
       resignation_date as "resignationDate",
@@ -472,26 +437,115 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     where employee_id = ${id}
   `;
   const existingWorkStoreById = new Map(existingWorkStores.map((store) => [String(store.storeId), store]));
-  await sql`delete from employee_work_stores where employee_id = ${id}`;
+
+  const gradeError = await getStaffSocialInsuranceGradeError(workStoreIds, workStoreSettings.filter((setting) => !setting.payrollUnchanged || !existingWorkStoreById.has(String(setting.storeId))), async (storeId, setting, amount) => {
+    const payrollStore = payrollStoreById.get(storeId);
+    const fallbackMonth = setting.validFromMonth ?? setting.validFrom?.slice(0, 7);
+    const wageStart = getPayrollMonthStartDate(normalizePayrollMonth(setting.wageValidFromMonth ?? fallbackMonth), payrollStore);
+    const commuteStart = getPayrollMonthStartDate(normalizePayrollMonth(setting.commuteValidFromMonth ?? fallbackMonth), payrollStore);
+    const saved = await sql`
+      select
+        coalesce(history.social_insurance_standard_monthly_amount, work.social_insurance_standard_monthly_amount) as amount,
+        coalesce(history.apply_social_insurance, work.apply_social_insurance) as enabled
+      from employee_work_stores work
+      left join lateral (
+        select social_insurance_standard_monthly_amount, apply_social_insurance
+        from employee_work_store_payroll_history
+        where employee_id = work.employee_id and store_id = work.store_id and wage_superseded_by is null
+          and (
+            (wage_valid_from = ${wageStart}::date and commute_valid_from = ${commuteStart}::date)
+            or wage_valid_from <= (now() at time zone 'Asia/Tokyo')::date
+          )
+        order by (wage_valid_from = ${wageStart}::date and commute_valid_from = ${commuteStart}::date) desc,
+          wage_valid_from desc, updated_at desc, created_at desc, id desc
+        limit 1
+      ) history on true
+      where work.employee_id = ${id} and work.store_id = ${storeId}
+    `;
+    const previous = saved[0];
+    return previous?.amount != null && Number(previous.amount) === amount && (!setting.applySocialInsurance || previous.enabled === true);
+  });
+  if (gradeError) return Response.json({ error: gradeError }, { status: 400 });
+
+  const writes = [sql`select lock_employee_payroll_revision(${id}::uuid, ${staffRevision}::timestamptz)`];
+  if (password) {
+    writes.push(sql`
+      update employees
+      set name = ${name},
+          login_id = ${loginId},
+          email = ${effectiveEmail || null},
+          gender = ${effectiveGender},
+          name_kana = ${effectiveNameKana},
+          address = ${effectiveAddress},
+          birth_date = ${effectiveBirthDate},
+          my_number = ${effectiveMyNumber},
+          is_foreign_national = ${effectiveIsForeignNational},
+          payroll_bank_code = ${effectivePayrollBankCode},
+          payroll_bank_name = ${effectivePayrollBankName},
+          payroll_branch_code = ${effectivePayrollBranchCode},
+          payroll_branch_name = ${effectivePayrollBranchName},
+          payroll_account_type = ${effectivePayrollAccountType},
+          payroll_account_number = ${effectivePayrollAccountNumber},
+          payroll_account_holder_kana = ${effectivePayrollAccountHolderKana},
+          lark_open_id = ${effectiveLarkOpenId || null},
+          lark_user_id = ${effectiveLarkUserId || null},
+          role = ${role},
+          staff_category = ${effectiveStaffCategory},
+          payroll_subject = ${effectivePayrollSubject},
+          status = ${status},
+          password_hash = ${hashPassword(password)},
+          password_must_change = ${passwordMustChange},
+          privacy_consent_reset_required = ${privacyConsentResetRequired},
+          password_changed_at = case when ${passwordMustChange} then null else password_changed_at end,
+          session_version = session_version + 1,
+          updated_at = clock_timestamp()
+      where id = ${id}
+    `);
+  } else {
+    writes.push(sql`
+      update employees
+      set name = ${name},
+          login_id = ${loginId},
+          email = ${effectiveEmail || null},
+          gender = ${effectiveGender},
+          name_kana = ${effectiveNameKana},
+          address = ${effectiveAddress},
+          birth_date = ${effectiveBirthDate},
+          my_number = ${effectiveMyNumber},
+          is_foreign_national = ${effectiveIsForeignNational},
+          payroll_bank_code = ${effectivePayrollBankCode},
+          payroll_bank_name = ${effectivePayrollBankName},
+          payroll_branch_code = ${effectivePayrollBranchCode},
+          payroll_branch_name = ${effectivePayrollBranchName},
+          payroll_account_type = ${effectivePayrollAccountType},
+          payroll_account_number = ${effectivePayrollAccountNumber},
+          payroll_account_holder_kana = ${effectivePayrollAccountHolderKana},
+          lark_open_id = ${effectiveLarkOpenId || null},
+          lark_user_id = ${effectiveLarkUserId || null},
+          role = ${role},
+          staff_category = ${effectiveStaffCategory},
+          payroll_subject = ${effectivePayrollSubject},
+          status = ${status},
+          password_must_change = ${passwordMustChange},
+          privacy_consent_reset_required = ${privacyConsentResetRequired},
+          password_changed_at = case when ${passwordMustChange} then null else password_changed_at end,
+          session_version = session_version + 1,
+          updated_at = clock_timestamp()
+      where id = ${id}
+    `);
+  }
+
+  writes.push(sql`delete from employee_scopes where employee_id = ${id} and scope_type = 'store'`);
+  const unchangedStoreIds = workStoreIds.filter((storeId) => workStoreSettings.some((setting) => setting.storeId === storeId && setting.payrollUnchanged === true));
+  writes.push(sql`delete from employee_work_stores where employee_id = ${id} and not (store_id::text = any(${unchangedStoreIds}::text[]))`);
 
   for (const storeId of visibleStoreIds) {
-    await sql`
+    writes.push(sql`
       insert into employee_scopes (employee_id, scope_type, store_id)
       values (${id}, 'store', ${storeId})
       on conflict do nothing
-    `;
+    `);
   }
-
-  const payrollStoreRows = await sql`
-    select
-      id::text,
-      coalesce(payroll_cycle_type, 'month_end') as "payrollCycleType",
-      coalesce(payroll_closing_day, 31)::int as "payrollClosingDay",
-      prescribed_monthly_work_minutes as "prescribedMonthlyWorkMinutes"
-    from stores
-    where id::text = any(${workStoreIds.length ? workStoreIds : ["__none__"]})
-  `;
-  const payrollStoreById = new Map(payrollStoreRows.map((store) => [String(store.id), store]));
 
   for (const storeId of workStoreIds) {
     const storeSetting = workStoreSettings.find((setting) => String(setting.storeId ?? "") === storeId);
@@ -502,6 +556,15 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const storeResignationReason = toNullableText(storeSetting?.resignationReason);
     const storeBusinessType = toNullableText(storeSetting?.businessType);
     const storeEmployeeType = normalizeEmployeeType(storeSetting?.employeeType);
+    if (storeSetting?.payrollUnchanged && existingWorkStoreById.has(storeId)) {
+      writes.push(sql`
+        update employee_work_stores
+        set employee_number = ${storeEmployeeNumber}, hire_date = ${storeHireDate}, resignation_date = ${storeResignationDate},
+          resignation_reason = ${storeResignationReason}, business_type = ${storeBusinessType}, employee_type = ${storeEmployeeType}
+        where employee_id = ${id} and store_id = ${storeId}
+      `);
+      continue;
+    }
     const storeEmploymentType = normalizeEmploymentType(storeSetting?.employmentType ?? employmentType);
     const storeHourlyWage = storeEmploymentType === "hourly" ? toNullableNumber(storeSetting?.hourlyWage) ?? hourlyWage : null;
     const storeMonthlySalary = storeEmploymentType === "monthly" ? toNullableNumber(storeSetting?.monthlySalary) ?? monthlySalary : null;
@@ -530,8 +593,19 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const storeCommuteValidFrom = getPayrollMonthStartDate(normalizePayrollMonth(storeSetting?.commuteValidFromMonth ?? storeSetting?.validFromMonth ?? storeSetting?.validFrom?.slice(0, 7)), payrollStore);
     const storeValidFrom = storeWageValidFrom < storeCommuteValidFrom ? storeWageValidFrom : storeCommuteValidFrom;
     const existingStore = existingWorkStoreById.get(storeId);
-    const shouldKeepCurrentWageUntilFutureDate = Boolean(existingStore && storeWageValidFrom > getJstDateLabel());
-    const shouldKeepCurrentCommuteUntilFutureDate = Boolean(existingStore && storeCommuteValidFrom > getJstDateLabel());
+    const today = getJstDateLabel();
+    const source = storeSetting?.payrollEditSource;
+    const revisionRows = source ? await sql`
+      select id::text, wage_valid_from::text as "wageDate", commute_valid_from::text as "commuteDate",
+        wage_superseded_by::text as "wageSupersededBy", commute_superseded_by::text as "commuteSupersededBy"
+      from employee_work_store_payroll_history where employee_id = ${id} and store_id = ${storeId}
+      order by updated_at desc, created_at desc, id desc
+    ` : [];
+    const revisions = revisionRows as PayrollEditRevision[];
+    const plan = source ? planStaffPayrollEdit(source, revisions, storeWageValidFrom, storeCommuteValidFrom, today) : {};
+    if (typeof plan === "string") return Response.json({ error: plan }, { status: 409 });
+    const shouldKeepCurrentWageUntilFutureDate = Boolean(existingStore && (plan.excludeWage || storeWageValidFrom > today || revisions.some((row) => !row.wageSupersededBy && (!plan.retireWageDate || row.wageDate > plan.retireWageDate) && row.wageDate > storeWageValidFrom && row.wageDate <= today)));
+    const shouldKeepCurrentCommuteUntilFutureDate = Boolean(existingStore && (plan.excludeCommute || storeCommuteValidFrom > today || revisions.some((row) => !row.commuteSupersededBy && (!plan.retireCommuteDate || row.commuteDate > plan.retireCommuteDate) && row.commuteDate > storeCommuteValidFrom && row.commuteDate <= today)));
     const currentPayrollEnabled = shouldKeepCurrentWageUntilFutureDate ? existingStore?.payrollEnabled !== false : storePayrollEnabled;
     const currentEmploymentType = shouldKeepCurrentWageUntilFutureDate ? normalizeEmploymentType(String(existingStore?.employmentType ?? "")) : storeEmploymentType;
     const currentHourlyWage = currentEmploymentType === "hourly"
@@ -558,8 +632,15 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
     const currentResidentTaxYear = shouldKeepCurrentWageUntilFutureDate ? normalizeResidentTaxYear(existingStore?.residentTaxYear as number | string | null | undefined) : storeResidentTaxYear;
     const currentResidentTaxJuneAmount = shouldKeepCurrentWageUntilFutureDate ? toNullableNumber(existingStore?.residentTaxJuneAmount as number | string | null | undefined) ?? 0 : storeResidentTaxJuneAmount;
     const currentResidentTaxMonthlyAmount = shouldKeepCurrentWageUntilFutureDate ? toNullableNumber(existingStore?.residentTaxMonthlyAmount as number | string | null | undefined) ?? 0 : storeResidentTaxMonthlyAmount;
-    await sql`
+    // The mutable current setting must never become the pay rate before a dated correction.
+    const baseline = existingStore?.payrollBaseline ?? (source ? {
+      ...existingStore?.baseSnapshot,
+      wageApplicable: Boolean(existingStore),
+      commuteApplicable: Boolean(existingStore)
+    } : null);
+    writes.push(sql`
       insert into employee_work_stores (
+        payroll_baseline,
         employee_id,
         store_id,
         employee_number,
@@ -590,6 +671,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         resident_tax_monthly_amount
       )
       values (
+        ${baseline ? JSON.stringify(baseline) : null}::jsonb,
         ${id},
         ${storeId},
         ${storeEmployeeNumber},
@@ -620,7 +702,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         ${currentApplyResidentTax ? currentResidentTaxMonthlyAmount : null}
       )
       on conflict do nothing
-    `;
+    `);
     const latestEffectiveHistoryRows = await sql`
       select
         payroll_enabled as "payrollEnabled",
@@ -648,7 +730,9 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         and store_id = ${storeId}
         and wage_valid_from = ${storeWageValidFrom}
         and commute_valid_from = ${storeCommuteValidFrom}
-      order by updated_at desc, created_at desc
+        and (wage_superseded_by is null) = ${!plan.excludeWage}
+        and (commute_superseded_by is null) = ${!plan.excludeCommute}
+      order by updated_at desc, created_at desc, id desc
       limit 1
     `;
     const nextPayrollSnapshot = {
@@ -674,8 +758,11 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       residentTaxMonthlyAmount: storeApplyResidentTax ? storeResidentTaxMonthlyAmount : null
     };
     const payrollChanged = payrollSnapshotSignature(latestEffectiveHistoryRows[0]) !== payrollSnapshotSignature(nextPayrollSnapshot);
-    if (payrollChanged) await sql`
+    if (!payrollChanged && !plan.retireWageDate && !plan.retireCommuteDate) continue;
+    const revisionId = randomUUID();
+    writes.push(sql`
       insert into employee_work_store_payroll_history (
+        id, wage_superseded_by, commute_superseded_by,
         employee_id,
         store_id,
         payroll_enabled,
@@ -705,6 +792,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         updated_at
       )
       values (
+        ${revisionId}, ${plan.excludeWage ? revisionId : null}, ${plan.excludeCommute ? revisionId : null},
         ${id},
         ${storeId},
         ${storePayrollEnabled},
@@ -733,10 +821,22 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
         ${session.id},
         now()
       )
-    `;
+    `);
+    if (plan.retireWageDate) writes.push(sql`
+      update employee_work_store_payroll_history set wage_superseded_by = ${revisionId}
+      where employee_id = ${id} and store_id = ${storeId} and (wage_valid_from = ${plan.retireWageDate}::date
+          or (wage_valid_from > ${storeWageValidFrom}::date and wage_valid_from < ${plan.retireWageDate}::date))
+        and wage_superseded_by is null
+    `);
+    if (plan.retireCommuteDate) writes.push(sql`
+      update employee_work_store_payroll_history set commute_superseded_by = ${revisionId}
+      where employee_id = ${id} and store_id = ${storeId} and (commute_valid_from = ${plan.retireCommuteDate}::date
+          or (commute_valid_from > ${storeCommuteValidFrom}::date and commute_valid_from < ${plan.retireCommuteDate}::date))
+        and commute_superseded_by is null
+    `);
   }
 
-  await sql`
+  writes.push(sql`
     insert into timecard_employee_settings (
       employee_id,
       employment_type,
@@ -761,7 +861,16 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       ${session.id},
       now()
     )
-  `;
+  `);
+
+  try {
+    await sql.transaction(writes);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "40001") {
+      return Response.json({ error: payrollEditConflict }, { status: 409 });
+    }
+    throw error;
+  }
 
   await writeAuditLog({
     actorEmployeeId: session.id,

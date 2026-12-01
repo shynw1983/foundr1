@@ -1,6 +1,7 @@
 import {sql} from './db.ts';
 import {validateUberOptionMigration} from './uber-option-migration-state.ts';
 import {lockBridgeExecutionRoute} from './bridge-execution-route.ts';
+import {androidMenuReceiptRule} from './android-menu-publication.ts';
 
 export async function recordUberOptionMigration(input:{sourceId:string;storeId:string;brandId:string;platformId:string;revision:number;payload:Record<string,unknown>;state:Record<string,unknown>;commandId?:string;acceptance?:boolean;androidDeviceId?:string}) {
   const {payload}=input;
@@ -25,6 +26,11 @@ export async function recordUberOptionMigration(input:{sourceId:string;storeId:s
         select 1 from local_bridge_commands where store_id::text=${input.storeId}
           and platform='rocket_now' and status='processing'
           and command_type in ('publish_menu_changes','set_inventory_availability','reset_platform_connection')
+      ) or exists (
+        select 1 from menu_uber_creation_attempts attempt
+        join menu_platform_snapshots receipt on receipt.id=attempt.command_id
+        where receipt.store_id::text=${input.storeId} and receipt.rule_version=${androidMenuReceiptRule}
+          and attempt.platform='rocket_now' and attempt.status='creating'
       ) then 0 else 1 end`] : []),
     guard,
     ...(input.androidDeviceId && state.phase==='reserved' ? [sql`

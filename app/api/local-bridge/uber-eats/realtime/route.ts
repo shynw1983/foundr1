@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { authorizeLocalBridge } from "../../../../../lib/local-bridge-auth";
-import { bridgeRealtimeChannel } from "../../../../../lib/local-bridge-realtime";
+import { bridgeRealtimeChannel, bridgeWakeChannel } from "../../../../../lib/local-bridge-realtime";
 import { getPusher } from "../../../../../lib/order-realtime";
 
 export const runtime = "nodejs";
@@ -25,7 +25,12 @@ async function authorize(request: Request) {
   if (!authorization.authorized) {
     authorization = await authorizeLocalBridge(request, storeId, "desktop");
   }
-  return { storeId, deviceName, ...authorization };
+  if (!authorization.authorized) {
+    authorization = await authorizeLocalBridge(request, storeId, "desktop_vps");
+  }
+  const isVps = authorization.devicePlatform === "desktop_vps";
+  const channel = isVps ? bridgeWakeChannel(storeId) : bridgeRealtimeChannel(storeId);
+  return { storeId, deviceName, channel, isVps, ...authorization };
 }
 
 export async function GET(request: Request) {
@@ -39,7 +44,7 @@ export async function GET(request: Request) {
   return Response.json({
     key: process.env.PUSHER_KEY,
     cluster: process.env.PUSHER_CLUSTER,
-    channel: bridgeRealtimeChannel(authorization.storeId)
+    channel: authorization.channel
   }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -51,12 +56,13 @@ export async function POST(request: Request) {
   const form = await request.formData();
   const socketId = cleanText(form.get("socket_id"), 120);
   const channelName = cleanText(form.get("channel_name"), 240);
-  const expectedChannel = bridgeRealtimeChannel(authorization.storeId);
-  if (!socketId || channelName !== expectedChannel) {
+  if (!socketId || channelName !== authorization.channel) {
     return Response.json({ error: "Invalid realtime request." }, { status: 400 });
   }
   const pusher = getPusher();
   if (!pusher) return Response.json({ error: "Realtime unavailable." }, { status: 503 });
+  // The VPS needs wake hints, not the store's order or other platform results.
+  if (authorization.isVps) return Response.json(pusher.authorizeChannel(socketId, channelName));
   const fallbackId = createHash("sha256")
     .update(`${authorization.storeId}:${authorization.deviceName}`)
     .digest("hex")

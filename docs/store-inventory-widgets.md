@@ -1,7 +1,8 @@
 # Store inventory widgets
 
-The Android Store app offers two launcher entries using the same saved store,
-brand and language settings:
+The Android Store app offers two launcher entries. Each widget saves its own
+store, brand and language. Tap the store name and save to set a fixed store.
+Switching stores inside the app leaves the widget's selection in place.
 
 - **2×1 shortcuts:** shortage registration and sales resumption, with the scope
   above the buttons. Tap the scope to reconfigure. The standard shortcut layout
@@ -35,6 +36,12 @@ keep the existing searchable selection flow, exact item/option UUIDs and shared
 inventory mutation API. Brand scope applies to inventory. Reservation controls
 apply to the whole store; away notifications apply to the current account at that
 store. Tap the widget title to change its shortcuts independently of other widgets.
+
+Widget requests send the shared Store login cookie and identify the widget's
+store explicitly. The server checks the account's access to that store. If
+access has been removed, the widget settings show the account's currently
+available stores so the user can choose another one. Orders and device links
+use the store in the link and keep the app's remembered selection.
 
 Reservations reuse GET/PATCH `/api/store/operations` and provide Auto, Manual Open
 and Manual Closed choices in a native sheet. Changing modes preserves pickup times.

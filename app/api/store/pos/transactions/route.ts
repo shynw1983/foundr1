@@ -10,6 +10,7 @@ import { ensureProductionTasksForOrder } from "../../../../../lib/order-producti
 import { syncWebReservationToSalesOrder } from "../../../../../lib/sales-orders";
 import { getScopedStoreFilter, getStoreOrderAccess } from "../../../../../lib/store-order-access";
 import { markInventoryOrderReady } from "../../../../../lib/inventory-order-usage";
+import { roleHasPermission } from "../../../../../lib/role-permissions";
 
 export const dynamic = "force-dynamic";
 
@@ -42,6 +43,7 @@ async function getTransactions(storeId: string) {
       store_customer_orders.payment_status as "paymentStatus",
       store_customer_orders.payment_provider as "paymentMethod",
       store_customer_orders.amount,
+      coalesce(store_customer_orders.customer_summary ->> 'orderType', '') as "orderType",
       coalesce((store_customer_orders.customer_summary->'printDocuments'->>'version')::int,0) as "printDocumentVersion",
       store_customer_orders.customer_summary->'printDocuments' as "printDocuments",
       coalesce(store_customer_orders.customer_summary ->> 'cashierName', '') as "cashierName",
@@ -76,6 +78,7 @@ async function getTransactionDetail(storeId: string, orderId: string) {
       store_customer_orders.customer_summary->'printDocuments' as "printDocuments",
       coalesce(store_customer_orders.customer_summary ->> 'orderType', '') as "orderType",
       coalesce(store_customer_orders.customer_summary ->> 'note', '') as note,
+      store_customer_orders.customer_summary->'packagingFee' as "packagingFee",
       coalesce(store_customer_orders.customer_summary ->> 'cashierName', '') as "cashierName",
       coalesce((store_customer_orders.customer_summary ->> 'cashTenderedAmount')::int, null) as "cashTenderedAmount",
       coalesce((store_customer_orders.customer_summary ->> 'cashChangeAmount')::int, null) as "cashChangeAmount",
@@ -164,7 +167,17 @@ export async function POST(request: Request) {
   const orderId = normalizeText(body.orderId);
   const access = await getStoreOrderAccess(session);
   const storeFilter = getScopedStoreFilter(access, body.storeId);
-  if (!access.canCancelOrders || storeFilter === "__forbidden__" || !storeFilter) return Response.json({ error: "返金する権限がありません。" }, { status: 403 });
+  if (!storeFilter || storeFilter === "__forbidden__") return Response.json({ error: "返金する権限がありません。" }, { status: 403 });
+  if (session.role === "store_terminal") {
+    if (request.headers.get("origin") !== new URL(request.url).origin || request.headers.get("sec-fetch-site") === "cross-site") {
+      return Response.json({ error: "アクセス元を確認できません。" }, { status: 403 });
+    }
+    if (!access.stores.some(store => store.id === storeFilter) || !await roleHasPermission(session.role, "pos.operate", { fresh: true })) {
+      return Response.json({ error: "返金する権限がありません。" }, { status: 403 });
+    }
+  } else if (!access.canCancelOrders) {
+    return Response.json({ error: "返金する権限がありません。" }, { status: 403 });
+  }
   if (!orderId) return Response.json({ error: "会計を選択してください。" }, { status: 400 });
   const sourceIds = body.itemIds === undefined ? [] : body.itemIds;
   const options = body.optionSelections === undefined ? [] : body.optionSelections;

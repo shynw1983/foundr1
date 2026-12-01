@@ -4,6 +4,7 @@ import { requireOsSession } from '../../../../../lib/api-auth';
 import { roleHasPermission } from '../../../../../lib/role-permissions';
 import { sql } from '../../../../../lib/db';
 import { assertRelayOrigin, relayError, relayHash, relayResponse, relayPairingCode, relayStations, relayStoreAccess } from '../../../../../lib/store-relay';
+import { publishStoreRelayWakeAfterResponse } from '../../../../../lib/store-relay-realtime';
 export const dynamic = 'force-dynamic';
 export async function GET(request: Request) {
   try {
@@ -36,6 +37,7 @@ export async function POST(request: Request) {
           from store_relay_stations where id::text=${id} and store_id::text=${storeId}`
       ]);
       if(!saved[0]?.length)relayError('権限がありません。',403);
+      publishStoreRelayWakeAfterResponse(storeId,id);
       return Response.json({ok:true,stationId:id});
     }
     const station=await sql`select id from store_relay_stations where id::text=${id} and store_id::text=${storeId}`;
@@ -49,6 +51,7 @@ export async function POST(request: Request) {
       const payload=createTestPrintPayload({...printer,openCashDrawer:false},String(settings[0]?.name||'Foundr1 STORE'));
       await sql`insert into store_relay_print_jobs(station_id,store_id,document_key,sequence,kind,payload,created_by)
         values(${id}::uuid,${storeId}::uuid,${`test:${randomUUID()}`},0,'test',${JSON.stringify(payload)}::jsonb,${session.id}::uuid)`;
+      publishStoreRelayWakeAfterResponse(storeId,id);
       return Response.json({ok:true});
     }
     if(b.action==='pair' || b.action==='revoke') {
@@ -64,6 +67,7 @@ export async function POST(request: Request) {
           where station_id::text=${id} and state='sending'`,
         sql`insert into store_relay_events(station_id,employee_id,kind) values(${id}::uuid,${session.id}::uuid,${b.action})`
       ]);
+      publishStoreRelayWakeAfterResponse(storeId,id);
       return Response.json({ok:true,pairingCode:code});
     }
     relayError('操作が不正です。',400);
