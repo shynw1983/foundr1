@@ -1,5 +1,12 @@
 # AGENTS.md
 
+## Conversation handoff for Codex and Antigravity
+
+1. **Start or resume a conversation.** Read the root [CONTEXT.md](CONTEXT.md) first. Locate the entry for the user's task, check the checkout, branch and relevant working-tree changes, then open the listed files. Follow actual dependencies as needed. Skip bulk scans of build outputs, caches and attachments.
+2. **Finish a unit of work.** When a feature, fix or release is completed and committed, refresh its entry in `CONTEXT.md` in the same turn. Record the result, key files, checks and their environment, remaining issues and the next concrete step. Include a changed app version or migration when relevant. Commit the update with the code or immediately afterwards. For work kept local at the user's request, mark it as local in the handoff.
+3. **Hand off on request.** When the user asks for “交接” or “handoff”, update `CONTEXT.md` immediately, including unfinished changes, their checkout and paths, blockers and how to resume. The request authorizes committing and pushing the handoff record to the task branch's remote. Review staged changes and outgoing commits for scope, preserve unrelated work and publish implementation changes only within their existing authorization. Confirm the branch, pushed commit and anything still local, or report the specific push blocker.
+4. **Keep one shared record.** Re-read the current handoff before writing so both tools' updates survive. Update the relevant topic in place and retain other active topics. Keep shared paths, versions and business constraints consistent with this file. Use [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for long-lived product background.
+
 This file defines project execution rules. The user's current task and explicit decisions govern scope; project defaults fill routine gaps. `AI_RULES.md` is a navigation aid. `README.md`, `PROJECT_CONTEXT.md`, `DATABASE.md`, and `docs/` supply domain contracts, implementation references, and history. Read relevant sections as the task requires, not every document. Resolve implementation facts against current code and verifiable environment state; code alone does not override a business rule. Use explicit decisions within their recorded scope, and treat dated rollout notes as historical evidence. Report unresolved business-policy conflicts while continuing unaffected work.
 
 ## Working Approach and Authorization
@@ -190,6 +197,8 @@ Prefer clean schemas and APIs. Do not introduce speculative legacy compatibility
 ## Git
 
 The main branch is used for the current working product.
+
+An explicit handoff request carries the Git authorization defined in [Conversation handoff for Codex and Antigravity](#conversation-handoff-for-codex-and-antigravity). Deployment, live database changes and device installation follow their existing authorization and verification rules.
 
 After the required validation, review `git diff --check` and `git status --short`. Commit or push when the user requests it or has already authorized it in the session; do not ask again for the same authorized action. Otherwise leave the reviewed changes in the working tree. Stage only task-related files or hunks, preserving unrelated work.
 

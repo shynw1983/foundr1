@@ -1,5 +1,7 @@
 # PROJECT_CONTEXT
 
+Codex 与 Antigravity 接手工作时先读根目录的 [CONTEXT.md](CONTEXT.md)，从对应任务的最新进度和验证结果继续。
+
 本文档是项目背景索引，不另设代理执行规则；执行规则见 `AGENTS.md`。原始内容根据仓库中的 `README.md`、`AGENTS.md`、`docs/`、`package.json`、`db/schema.sql`、`app/` 路由、`lib/` 工具模块、`public/locales/os/` 翻译资源整理。没有从外部系统确认生产数据状态；凡无法从代码直接确认的事项标记为「未确认」。
 
 ## 项目背景
