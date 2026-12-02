@@ -36,6 +36,8 @@ async function handlePost(request: Request) {
       && source.demaeMenuOrderV2 === demaeMenuOrderV2 ? demaeMenuOrderV2 : 0,
     demaeFullVersion: isVps && storeId===demaeVpsScope.storeId && authorization.deviceId===shimizuDemaeVpsDeviceId
       && source.demaeFullVersion===demaeFullVersion ? demaeFullVersion : 0,
+    demaeVpsGrantRecoveryVersion: isVps && storeId===demaeVpsScope.storeId && authorization.deviceId===shimizuDemaeVpsDeviceId
+      && source.demaeFullVersion===demaeFullVersion && source.demaeVpsGrantRecoveryVersion===1 ? 1 : 0,
     rocketMenuOrderVersion: isVps && storeId===rocketMenuOrderScope.storeId && authorization.deviceId===tokyoRocketOrderDeviceId
       && source.rocketMenuOrderVersion === rocketMenuOrderVersion ? rocketMenuOrderVersion : 0,
     storePublicationReadbackVersion: isVps && storeId===rocketMenuOrderScope.storeId && authorization.deviceId===tokyoRocketOrderDeviceId

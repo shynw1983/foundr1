@@ -237,16 +237,47 @@ export function noUnresolvedDemaeVpsWriteSql() {
   )`;
 }
 
-export function mayRetryScopedDemaeLoginSql(storeId: string) {
+function scopedDemaePriceRetrySql() {
+  const command=sql`local_bridge_commands`;
+  const proof=sql`(${command}.result->'demaeVpsPublicPriceEvidence')`;
+  const observed=sql`(${proof}->>'observedAt')`;
+  // Older workers reported a denied grant as unknown. Allow one retry only
+  // for an ungranted publication with an expired, all-held receipt.
+  return sql`(
+    not (${command}.payload ? 'scopedDemaePriceRetryAt')
+    and exists (select 1 from local_bridge_devices executor
+      where executor.id=${command}.claimed_by_device_id and executor.store_id=${command}.store_id
+        and executor.is_enabled and executor.health_status->'demaeVpsGrantRecoveryVersion'='1'::jsonb
+        and executor.last_seen_at>=now()-interval '6 minutes')
+    and (
+      (${command}.result ? 'demaeVpsGrantRejectedAt'
+        and ${command}.last_error=${demaeVpsConfirmedFailed}
+        and ${command}.result->'demaeVpsFailure'->>'state'='confirmed_failed'
+        and ${command}.result->'demaeVpsFailure'->>'reason'='demae_vps_price_evidence_unverified')
+      or (
+        ${command}.last_error=${demaeVpsWriteResultUnknown}
+        and ${command}.result->'demaeVpsFailure'->>'state'='write_result_unknown'
+        and ${proof}->'version'='1'::jsonb and ${proof}->>'basis'='uber_public_delivery_card_base'
+        and ${proof}->>'sourceId'=${command}.payload->>'sourceId' and ${proof}->>'storeId'=${command}.store_id::text
+        and ${proof}->>'revision'=${command}.payload->>'revision'
+        and case when pg_input_is_valid(${observed},'timestamp with time zone')
+          then ${observed}::timestamptz between ${command}.claimed_at and ${command}.completed_at-interval '5 minutes'
+          else false end
+        and (select count(*)>0 and bool_and(coalesce(entry->>'status'='held',false))
+          from jsonb_array_elements(case when jsonb_typeof(${proof}->'entries')='array'
+            then ${proof}->'entries' else '[]'::jsonb end) entry)
+      )
+    )
+  )`;
+}
+
+export function scopedDemaeVpsRetryReasonSql(storeId: string) {
   const command=sql`local_bridge_commands`;
   // The runtime still enforces its persisted merchant login cooldown.
-  return sql`(
+  return sql`(case when
     ${command}.store_id::text=${storeId} and ${command}.platform='demae_can'
     and ${command}.command_type='publish_menu_changes' and ${command}.status='failed'
-    and ${command}.last_error=${demaeVpsConfirmedFailed}
     and ${command}.result->'demaeVpsFailure'->'version'='1'::jsonb
-    and ${command}.result->'demaeVpsFailure'->>'state'='confirmed_failed'
-    and ${command}.result->'demaeVpsFailure'->>'reason'='demae_can_login_cooldown'
     and not (${command}.result ? 'demaeVpsWriteGrantedAt')
     and ${command}.claimed_by_device_id::text=${shimizuDemaeVpsDeviceId}
     and ${command}.attempts>0 and ${command}.claimed_at is not null and ${command}.claim_expires_at is null
@@ -266,7 +297,14 @@ export function mayRetryScopedDemaeLoginSql(storeId: string) {
             and (other.created_at,other.id)>(${command}.created_at,${command}.id)
         )
     )
-  )`;
+    then case
+      when ${command}.last_error=${demaeVpsConfirmedFailed}
+        and ${command}.result->'demaeVpsFailure'->>'state'='confirmed_failed'
+        and ${command}.result->'demaeVpsFailure'->>'reason'='demae_can_login_cooldown'
+        then 'demae_login_cooldown'
+      when ${scopedDemaePriceRetrySql()} then 'demae_price_hold'
+    end
+  end)`;
 }
 
 export function demaeVpsFailure(error: string, value: unknown, granted: boolean) {

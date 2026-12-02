@@ -28,7 +28,7 @@ type RemovalReview=UberRemovalReview&{
   storePublication?:{approvedAt:string;expectedCaptureId?:string;queuedAt?:string;failed?:boolean;preflightFailed?:boolean};
 };
 
-type Job={id:string;platform:string;storePublicationCaptureId?:string|null;scopedRetry?:'demae_login_cooldown'|'rocket_group_timeout'|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
+type Job={id:string;platform:string;storePublicationCaptureId?:string|null;scopedRetry?:'demae_login_cooldown'|'demae_price_hold'|'rocket_group_timeout'|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
 
 type OrderScopeResult={
   kind:'categories'|'category_items'|'item_groups'|'options';
@@ -343,8 +343,10 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
             </details>}
             {job.status==='pending'&&job.attempts>0&&<small>{t('次の再試行')}：{dateLabel(job.available_at)} · {job.attempts} / 3</small>}
             {issue&&<><div className={styles.failure}><strong>{job.status==='pending'?label('現在の状況','当前情况','目前情況'):label('失敗理由','失败原因','失敗原因')}</strong><p>{t(issue.title)}</p><strong>{label('次の対応','下一步','下一步')}</strong><p>{t(issue.action)}</p></div><details><summary>{label('技術情報（調査用）','技术信息（排查用）','技術資訊（排查用）')}</summary><code>{job.last_error}</code></details></>}
-            {job.scopedRetry==='demae_login_cooldown'&&<>
-              <small>{label('出前館のログイン制限が解除されてから再試行してください。','等出前館的登录冷却结束后再重试。','等出前館的登入冷卻結束後再重試。')}</small>
+            {(job.scopedRetry==='demae_login_cooldown'||job.scopedRetry==='demae_price_hold')&&<>
+              <small>{job.scopedRetry==='demae_price_hold'
+                ?label('前回は書き込み許可が発行されませんでした。価格と差分を再確認します。','上一次未发放写入许可。本次会重新核对价格和差异。','上一次未發放寫入許可。本次會重新核對價格和差異。')
+                :label('出前館のログイン制限が解除されてから再試行してください。','等出前館的登录冷却结束后再重试。','等出前館的登入冷卻結束後再重試。')}</small>
               <button type="button" className="secondary-button compact-button" disabled={busy||active||!source.enabled}
                 onClick={()=>void submit({action:'retry-demae-vps',jobId:job.id,storeId:source.store_id})}>
                 {label('東京 VPS で再試行','由东京 VPS 重试','由東京 VPS 重試')}

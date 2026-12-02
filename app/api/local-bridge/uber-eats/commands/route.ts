@@ -20,7 +20,7 @@ import { acknowledgeRocketOrder, mayClaimRocketOrderSql, rocketMenuOrderCommand,
   rocketOrderNoConcurrentWorkSql, sweepRocketMenuOrders, tokyoRocketOrderDeviceId } from "../../../../../lib/rocket-menu-order-command";
 import type { RocketMenuOrderPayload } from "../../../../../lib/rocket-menu-order-plan";
 import { demaeFullVersion, demaeVpsScope, demaeVpsFullEnabledSql, demaeVpsProbeEvidence, demaeVpsProbeEvidenceSql,
-  demaeVpsFullTypes, demaeVpsFailure, demaeVpsWriteResultUnknown, mayClaimDemaeVpsSql, noUnresolvedDemaeVpsWriteSql,
+  demaeVpsFullTypes, demaeVpsConfirmedFailed, demaeVpsFailure, demaeVpsWriteResultUnknown, mayClaimDemaeVpsSql, noUnresolvedDemaeVpsWriteSql,
   currentDemaeVpsInventoryIntentSql, shimizuDemaeVpsDeviceId } from "../../../../../lib/demae-vps-execution";
 import { applyShimizuDemaePublicPriceEvidence } from "../../../../../desktop-bridge/src/demae-public-price-policy.mjs";
 import { androidMenuReceiptRule } from "../../../../../lib/android-menu-publication";
@@ -801,6 +801,7 @@ async function handlePost(request: Request) {
   delete result.rocketOrderGrants;
   delete result.rocketOrderVerified;
   delete result.demaeVpsWriteGrantedAt;
+  delete result.demaeVpsGrantRejectedAt;
   delete result.demaeVpsPublicPriceEvidence;
   delete result.demaeVpsStagingReadbacks;
   const suppliedDemaePriceEvidence=result.demaeVpsPriceEvidence;
@@ -826,7 +827,8 @@ async function handlePost(request: Request) {
       result->'rocketOrderGrants' as "rocketOrderGrants",
       result ? 'demaeOrderWriteGrantedAt' as "writeGranted",result->'demaeOrderWriteGrant' as "writeGrant",
       result->'demaeVpsPublicPriceEvidence' as "demaeVpsPublicPriceEvidence",
-      result ? 'demaeVpsWriteGrantedAt' as "demaeVpsWriteGranted", (${mayClaimDemaeVps}) as "isDemaeVps"
+      result ? 'demaeVpsWriteGrantedAt' as "demaeVpsWriteGranted",
+      result ? 'demaeVpsGrantRejectedAt' as "demaeVpsGrantRejected", (${mayClaimDemaeVps}) as "isDemaeVps"
     from local_bridge_commands
     where id::text = ${commandId}
       and store_id::text = ${authorization.storeId}
@@ -910,7 +912,7 @@ async function handlePost(request: Request) {
         and claimed_by_device_id::text=${authorization.deviceId} and claim_expires_at>=now()
         and ${mayClaimDemaeVps}
         and (not (result ? 'demaeVpsPublicPriceEvidence') or result->'demaeVpsPublicPriceEvidence'=${proof}::jsonb)
-        and not (result ? 'demaeVpsWriteGrantedAt')
+        and not (result ? 'demaeVpsWriteGrantedAt') and not (result ? 'demaeVpsGrantRejectedAt')
       returning id`;
     return updated.length===1 ? Response.json({ok:true,priceEvidenceAccepted:true})
       : Response.json({error:'demae_vps_price_evidence_changed'},{status:409});
@@ -920,7 +922,26 @@ async function handlePost(request: Request) {
       return Response.json({error:'demae_vps_write_grant_denied'},{status:409});
     if (commandRows[0].commandType==='publish_menu_changes') {
       try {applyShimizuDemaePublicPriceEvidence(commandRows[0].payload,commandRows[0].demaeVpsPublicPriceEvidence,{now:Date.now(),write:true});}
-      catch {return Response.json({error:'demae_vps_price_evidence_unverified'},{status:409});}
+      catch {
+        const evidence=commandRows[0].demaeVpsPublicPriceEvidence;
+        const proof=evidence==null ? null : JSON.stringify(evidence);
+        // Record a conclusive denial for this claim. A concurrent or duplicate
+        // request cannot turn the same denied claim into a merchant write.
+        const [,denied]=await sql.transaction([
+          lockBridgeExecutionRoute(authorization.storeId),
+          sql`update local_bridge_commands set result=result||jsonb_build_object('demaeVpsGrantRejectedAt',
+            coalesce(result->'demaeVpsGrantRejectedAt',to_jsonb(now()))),updated_at=now()
+            where id::text=${commandId} and store_id::text=${authorization.storeId} and status='processing'
+              and claimed_at=${String(commandRows[0].claimedAt)}::timestamptz and attempts=${Number(commandRows[0].attempts)}
+              and claimed_by_device_id::text=${authorization.deviceId} and claim_expires_at>=now()
+              and ${mayClaimDemaeVps} and not (result ? 'demaeVpsWriteGrantedAt')
+              and result->'demaeVpsPublicPriceEvidence' is not distinct from ${proof}::jsonb
+            returning id`
+        ]);
+        return Response.json(denied.length===1
+          ? {error:'demae_vps_price_evidence_unverified',writeGranted:false}
+          : {error:'demae_vps_write_grant_denied'}, {status:409});
+      }
     }
     const [, granted]=await sql.transaction([
       lockBridgeExecutionRoute(authorization.storeId),
@@ -928,7 +949,7 @@ async function handlePost(request: Request) {
         where id::text=${commandId} and store_id::text=${authorization.storeId} and status='processing'
           and claimed_at=${String(commandRows[0].claimedAt)}::timestamptz and attempts=${Number(commandRows[0].attempts)}
           and claimed_by_device_id::text=${authorization.deviceId} and claim_expires_at>=now()
-          and not (result ? 'demaeVpsWriteGrantedAt') and ${mayClaimDemaeVps}
+          and not (result ? 'demaeVpsWriteGrantedAt' or result ? 'demaeVpsGrantRejectedAt') and ${mayClaimDemaeVps}
           and ${noUnresolvedDemaeVpsWriteSql()}
           and ${currentDemaeVpsInventoryIntentSql()}
           and not exists(select 1 from menu_uber_creation_attempts attempt
@@ -1140,7 +1161,12 @@ async function handlePost(request: Request) {
   }
 
   if (status==='failed' && isDemaeVps) {
-    const outcome=demaeVpsFailure(error,suppliedDemaeVpsFailure,commandRows[0].demaeVpsWriteGranted===true);
+    const writeGranted=commandRows[0].demaeVpsWriteGranted===true;
+    const outcome=commandRows[0].demaeVpsGrantRejected===true&&!writeGranted
+      ? demaeVpsFailure(demaeVpsConfirmedFailed,{
+        version:demaeFullVersion,state:'confirmed_failed',reason:'demae_vps_price_evidence_unverified'
+      },false)
+      : demaeVpsFailure(error,suppliedDemaeVpsFailure,writeGranted);
     error=outcome.error;
     result.demaeVpsFailure=outcome.evidence;
   }
@@ -1191,6 +1217,7 @@ async function handlePost(request: Request) {
       and (not ${isDemaeOrder} or (result ? 'demaeOrderWriteGrantedAt')=${demaeOrderWritten})
       and (command_type <> ${demaeMenuOrderCommand} or ${mayClaimDemaeOrder})
       and (not ${isDemaeVps} or (${mayClaimDemaeVps}
+        and not (result ? 'demaeVpsGrantRejectedAt')
         and (result ? 'demaeVpsWriteGrantedAt')=${commandRows[0].demaeVpsWriteGranted===true}))
       and claimed_at = ${String(commandRows[0].claimedAt ?? '')}::timestamptz
       and attempts = ${Number(commandRows[0].attempts)}
@@ -1218,7 +1245,9 @@ async function handlePost(request: Request) {
         || case when ${isDemaeVps} and result ? 'demaeVpsWriteGrantedAt'
           then jsonb_build_object('demaeVpsWriteGrantedAt',result->'demaeVpsWriteGrantedAt') else '{}'::jsonb end
         || case when ${isDemaeVps} and result ? 'demaeVpsPublicPriceEvidence'
-          then jsonb_build_object('demaeVpsPublicPriceEvidence',result->'demaeVpsPublicPriceEvidence') else '{}'::jsonb end,
+          then jsonb_build_object('demaeVpsPublicPriceEvidence',result->'demaeVpsPublicPriceEvidence') else '{}'::jsonb end
+        || case when ${isDemaeVps} and result ? 'demaeVpsGrantRejectedAt'
+          then jsonb_build_object('demaeVpsGrantRejectedAt',result->'demaeVpsGrantRejectedAt') else '{}'::jsonb end,
       last_error = case when ${isDemaeOrder} and result ? 'demaeOrderWriteGrantedAt'
         then 'demae_order_result_unknown' else ${error || "Bridge command failed."} end,
       claimed_by_device_id = case when ${isDemaeOrder||isDemaeVps} then claimed_by_device_id else null end,

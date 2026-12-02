@@ -65,7 +65,7 @@ export function applyShimizuDemaePublicPriceEvidence(payload,evidence,{now=Date.
     || evidence.storeId!==payload.storeId || evidence.merchantId!==payload.merchantId || evidence.menuPatternCode!==payload.menuPatternCode
     || evidence.uberStoreUuid!==shimizuDemaePublicPriceScope.uberStoreUuid || evidence.revision!==payload.revision
     || !Number.isFinite(now)||!Number.isFinite(observedAt) || observedAt>now+30_000
-    || now-observedAt>(write?publicDeliveryPriceMaxWriteAgeMs:publicDeliveryPriceMaxAckAgeMs)
+    || now-observedAt>publicDeliveryPriceMaxAckAgeMs
     || expected.size!==protectedTargets.length || !Array.isArray(evidence.entries) || evidence.entries.length!==expected.size)
     throw Error('demae_public_price_evidence_invalid');
   const applied=new Map();
@@ -77,7 +77,8 @@ export function applyShimizuDemaePublicPriceEvidence(payload,evidence,{now=Date.
         ...(target.mappings?.length?{}:{quarantined:true})});
       continue;
     }
-    if(entry.status!=='quoted'||!yen(entry.price)||!yen(entry.originalPrice)||entry.originalPrice!==target.price
+    if(entry.status!=='quoted'||(write&&now-observedAt>publicDeliveryPriceMaxWriteAgeMs)
+      ||!yen(entry.price)||!yen(entry.originalPrice)||entry.originalPrice!==target.price
       || !['regular','discount'].includes(entry.mode)
       || (entry.mode==='regular'?entry.price!==entry.originalPrice:entry.price>=entry.originalPrice))
       throw Error('demae_public_price_evidence_value_invalid');

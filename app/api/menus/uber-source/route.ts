@@ -4,7 +4,7 @@ import { requireMasterOsSession } from '../../../../lib/api-auth';
 import { sql } from '../../../../lib/db';
 import { lockBridgeExecutionRoute } from '../../../../lib/bridge-execution-route';
 import { demaeManualOnlyError, isDemaeManualOnly } from '../../../../lib/bridge-manual-platform';
-import { demaeVpsScope, hasDemaeVpsFullPolicy, mayRetryScopedDemaeLoginSql } from '../../../../lib/demae-vps-execution';
+import { demaeVpsScope, hasDemaeVpsFullPolicy, scopedDemaeVpsRetryReasonSql } from '../../../../lib/demae-vps-execution';
 import { demaeMenuOrderCommand, demaeMenuOrderScope, tokyoDemaeOrderDeviceId } from '../../../../lib/demae-menu-order-command';
 import { scheduleUberSourceScans } from '../../../../lib/uber-menu-source-sync';
 import { nextMenuCheck, menuSyncIssue, menuSyncIssueContext } from '../../../../lib/menu-sync-status';
@@ -132,9 +132,8 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
   }
   const history = sources.length ? await sql`select id::text,platform,status,created_at,updated_at,last_error,attempts,available_at,payload->>'revision' as revision,result->'progress'->>'phase' as phase,result->'progress' as progress,payload->'manualRetryHistory' as retries,
     payload->'storePublication'->>'expectedCaptureId' as "storePublicationCaptureId",
-    case when platform='demae_can' and status='failed' and
-      ${demaeVpsFull ? mayRetryScopedDemaeLoginSql(String(sourceRow.store_id)) : sql`false`}
-      then 'demae_login_cooldown'
+    case when platform='demae_can' and status='failed'
+      then ${demaeVpsFull ? scopedDemaeVpsRetryReasonSql(String(sourceRow.store_id)) : sql`null::text`}
       when platform='rocket_now' and status='failed' and
         ${storeMenuPublicationRequired(sourceRow) ? mayRetryScopedRocketGroupSql() : sql`false`}
       then 'rocket_group_timeout' end as "scopedRetry",
@@ -288,8 +287,12 @@ export async function POST(request: Request) {
   if(body.action==='scan') return Response.json(await scheduleUberSourceScans(sources[0].store_id));
   if(body.action==='retry-demae-vps'||body.action==='retry-rocket-vps') {
     const source=sources[0];
+    const demaeRetryReason=scopedDemaeVpsRetryReasonSql(String(source.store_id));
     const recovery=body.action==='retry-rocket-vps' ? mayRetryScopedRocketGroupSql()
-      : mayRetryScopedDemaeLoginSql(String(source.store_id));
+      : sql`${demaeRetryReason} is not null`;
+    const retryHistory=body.action==='retry-rocket-vps' ? sql`jsonb_build_object('scopedRocketGroupRetryAt',now())`
+      : sql`case when ${demaeRetryReason}='demae_price_hold'
+        then jsonb_build_object('scopedDemaePriceRetryAt',now()) else '{}'::jsonb end`;
     const declined=()=>Response.json({error:body.language==='zh'||body.language==='zh-Hans'
       ?'这笔任务目前无法交由东京 VPS 重试。请刷新同步状态。'
       :body.language==='zh-Hant'?'這筆任務目前無法交由東京 VPS 重試。請重新整理同步狀態。'
@@ -302,8 +305,7 @@ export async function POST(request: Request) {
       sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
       sql`update local_bridge_commands set status='pending',available_at=now(),completed_at=null,claimed_at=null,
         attempts=0,claimed_by_device_id=null,claim_expires_at=null,last_error='',updated_at=now(),result='{}'::jsonb,
-        payload=payload||jsonb_build_object('manualRetryAt',now())
-          ||case when ${body.action==='retry-rocket-vps'} then jsonb_build_object('scopedRocketGroupRetryAt',now()) else '{}'::jsonb end
+        payload=payload||jsonb_build_object('manualRetryAt',now())||${retryHistory}
         where id::text=${body.jobId} and ${recovery}
         returning id::text,platform`,
     ]).catch(error=>{

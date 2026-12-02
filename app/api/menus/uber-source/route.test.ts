@@ -568,3 +568,38 @@ test('scoped Rocket group timeout requeues the same job once, with its mappings'
     assert.deepEqual(f.h.signals,[`available:${f.source.store_id}`]);
   }finally{await f.db.close();}
 });
+
+test('scoped Demae can recover an ungranted all-held proof once on the updated worker',sqlTestOptions,async()=>{
+  const f=await getFixture(true);
+  try {
+    const {jobId,retryBody,retryAvailable,payload}=await addDemaeCooldown(f);
+    const proof={version:1,basis:'uber_public_delivery_card_base',sourceId:payload.sourceId,storeId:payload.storeId,
+      revision:payload.revision,observedAt:new Date(Date.now()-9*60_000).toISOString(),
+      entries:[{status:'held',reason:'public_delivery_store_unverified'}]};
+    const failure={demaeVpsFailure:{version:1,state:'write_result_unknown'},demaeVpsPublicPriceEvidence:proof};
+    await f.db.query(`update local_bridge_commands set claimed_at=now()-interval '10 minutes',
+      last_error='demae_vps_write_result_unknown',result=$1 where id=$2`,[JSON.stringify(failure),jobId]);
+    assert.equal(await retryAvailable(),null);
+    assert.equal((await f.h.post(request(retryBody))).status,409);
+    await f.db.exec(`update local_bridge_devices set health_status=health_status||'{"demaeVpsGrantRecoveryVersion":1}'`);
+    assert.equal(await retryAvailable(),'demae_price_hold');
+    await f.db.query(`update local_bridge_commands set result=jsonb_set(result,'{demaeVpsPublicPriceEvidence,entries,0,status}','"quoted"') where id=$1`,[jobId]);
+    assert.equal((await f.h.post(request(retryBody))).status,409);
+    await f.db.query(`update local_bridge_commands set result=$1::jsonb||'{"demaeVpsWriteGrantedAt":"prior"}' where id=$2`,[JSON.stringify(failure),jobId]);
+    assert.equal((await f.h.post(request(retryBody))).status,409);
+    await f.db.query('update local_bridge_commands set result=$1 where id=$2',[JSON.stringify(failure),jobId]);
+    const response=await f.h.post(request(retryBody));
+    assert.equal(response.status,200);
+    assert.deepEqual((await response.json()).jobs,[{id:jobId,platform:'demae_can'}]);
+    const {rows:[job]}=await f.db.query('select * from local_bridge_commands where id=$1',[jobId]);
+    const {scopedDemaePriceRetryAt,manualRetryAt,...original}=job.payload;
+    assert.equal(scopedDemaePriceRetryAt,manualRetryAt);
+    assert.deepEqual(original,payload);
+    assert.equal(job.idempotency_key,'original-key');
+    await f.db.query(`update local_bridge_commands set result=$1,status='failed',attempts=1,
+      claimed_by_device_id=$2,claimed_at=now()-interval '10 minutes',completed_at=now()-interval '2 minutes',
+      last_error='demae_vps_write_result_unknown' where id=$3`,[JSON.stringify(failure),fullDemaePolicy.vpsFull.deviceId,jobId]);
+    assert.equal(await retryAvailable(),null);
+    assert.equal((await f.h.post(request(retryBody))).status,409);
+  }finally{await f.db.close();}
+});
