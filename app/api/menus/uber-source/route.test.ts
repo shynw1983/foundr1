@@ -1,16 +1,25 @@
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
 import {menuSyncIssue,menuSyncIssueContext,nextMenuCheck} from '../../../../lib/menu-sync-status.ts';
+import {projectMenuSyncProgress} from '../../../../lib/menu-sync-progress.ts';
+import {shimizuDemaeOrderSource} from '../../../../lib/demae-order-only-references.ts';
+import {rocketMenuOrderScope} from '../../../../lib/rocket-menu-order-plan.ts';
+import * as storePublication from '../../../../lib/uber-store-publication.ts';
 
 // Execute the real handlers with isolated dependency boundaries. No Next
 // session, database connection, Bridge command or AI provider is contacted.
 const source=await readFile(new URL('./route.ts',import.meta.url),'utf8');
 const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const currentSource={id:'source-id',store_id:'store-id',revision:38};
+const fullDemaePolicy={manualOnly:false,vpsFull:{version:1,deviceId:'aacb9146-27e3-45cc-a0f6-102a7d99fb28'}};
 class AdaptationConflict extends Error {}
 type Query={text:string;values:unknown[]};
+type QueryRows=Record<string,unknown>[];
+type ReadQuery=(text:string,values:unknown[])=>Promise<QueryRows>;
+type ReadQueryAsResult=(text:string,values:unknown[])=>Promise<{rows:QueryRows}>;
 type Options={
   authorized?:boolean;
   sources?:Record<string,unknown>[];
@@ -18,22 +27,46 @@ type Options={
   adapt?:(input:Record<string,unknown>)=>Promise<unknown>;
   reconcile?:(input:Record<string,unknown>)=>Promise<unknown>;
   publish?:()=>Promise<void>;
-  readQuery?:(text:string,values:unknown[])=>Promise<Record<string,unknown>[]>;
+  readQuery?:ReadQuery;
+  transact?:(queries:Query[])=>Promise<QueryRows[]>;
 };
 
 function handlers(options:Options={}) {
   const queries:Query[]=[],adaptations:Record<string,unknown>[]=[],reconciliations:Record<string,unknown>[]=[],signals:string[]=[];
-  const sql=async(strings:TemplateStringsArray,...values:unknown[])=>{
-    const text=strings.map((part,index)=>part+(index<values.length?`$${index+1}`:'')).join('').replace(/\s+/g,' ').trim();
-    queries.push({text,values});
-    assert.doesNotMatch(text,/^(?:update|insert|delete)/i,'route must delegate mutations to the safe shared services');
+  const execute=async (query:Query)=>{
+    const {text,values}=query;
+    assert.doesNotMatch(text,/^(?:update|insert|delete)/i,'this fixture leaves direct writes to the SQL transaction tests');
     if(options.readQuery)return options.readQuery(text,values);
-    if(text.startsWith('select id::text,store_id::text,revision from menu_uber_sources'))return options.sources??[currentSource];
+    if(text.includes('from menu_uber_sources where brand_id::text=$1 and enabled=true')){
+      return values[0]==='brand-id' ? options.sources??[currentSource] : [];
+    }
     if(text.startsWith('select c.platform,c.last_error'))return options.failures??[];
     throw new Error(`Unexpected test query: ${text}`);
   };
+  const sql=Object.assign((strings:TemplateStringsArray,...values:unknown[])=>{
+    const text=strings.map((part,index)=>part+(index<values.length?`$${index+1}`:'')).join('').replace(/\s+/g,' ').trim();
+    const query={text,values};
+    queries.push(query);
+    return Object.assign(query,{then(resolve:(rows:QueryRows)=>unknown,reject:(reason:unknown)=>unknown){
+      return execute(query).then(resolve,reject);
+    }});
+  },{transaction:(statements:Query[])=>{
+    assert.ok(options.transact,'this fixture did not expect a transaction');
+    return options.transact(statements);
+  }});
   const dependencies:Record<string,unknown>={
-    '../../../../lib/api-auth':{requireMasterOsSession:async()=>options.authorized===false?null:{role:'owner'}},
+    'node:crypto':{randomUUID},
+    '../../../../lib/api-auth':{requireMasterOsSession:async()=>options.authorized===false?null:{id:'operator-id',role:'owner'}},
+    '../../../../lib/bridge-manual-platform':{isDemaeManualOnly:async()=>false},
+    '../../../../lib/demae-vps-execution':{demaeVpsScope:shimizuDemaeOrderSource,
+      hasDemaeVpsFullPolicy:(policy:typeof fullDemaePolicy)=>policy?.manualOnly===false &&
+        policy.vpsFull?.version===fullDemaePolicy.vpsFull.version && policy.vpsFull?.deviceId===fullDemaePolicy.vpsFull.deviceId},
+    '../../../../lib/demae-menu-order-command':{demaeMenuOrderScope:()=>null},
+    '../../../../lib/menu-sync-progress':{projectMenuSyncProgress},
+    '../../../../lib/uber-store-publication':storePublication,
+    '../../../../lib/foundr1-traffic-diagnostics':{
+      annotateBrowserTraffic:()=>{},annotateTraffic:()=>{},withTrafficDiagnostics:(_name:string,handler:unknown)=>handler
+    },
     '../../../../lib/db':{sql},
     '../../../../lib/uber-menu-source-sync':{scheduleUberSourceScans:async(storeId:string)=>{signals.push(`scan:${storeId}`);return {queued:1};}},
     '../../../../lib/menu-sync-status':{menuSyncIssue,menuSyncIssueContext,nextMenuCheck},
@@ -174,7 +207,8 @@ test('unexpected service errors and missing job IDs do not leak data or trigger 
   assert.equal((await invalid.post(retry({jobId:''}))).status,409);
   assert.equal(invalid.adaptations.length,0);
   assert.equal(invalid.reconciliations.length,0);
-  assert.equal((await invalid.post(request(null))).status,400);
+  assert.equal((await invalid.post(request(null))).status,409);
+  assert.equal((await invalid.post(request({brandId:'brand-id',action:'invalid'}))).status,400);
 });
 
 const getRequest=()=>new Request('https://example.test/api/menus/uber-source?brandId=brand-id');
@@ -190,28 +224,50 @@ test('GET requires master authorization before any query or command service',asy
 // not a second implementation of their filtering. No credentials/env files or
 // production database are loaded. The shared SQL test runtime is opt-in.
 const sqlTestOptions={skip:!process.env.PGLITE_MODULE&&'set PGLITE_MODULE for isolated real-SQL GET checks'};
-async function getFixture() {
+async function getFixture(scoped=false) {
   const {PGlite}=await import(process.env.PGLITE_MODULE!);
   const db=new PGlite();
   await db.exec(`
-    create table menu_uber_sources(id text primary key,brand_id text,store_id text,uber_store_uuid text,enabled boolean,auto_publish boolean,revision integer,last_checked_at timestamptz,last_error text);
+    create table stores(id text primary key,name text);
+    create table menu_uber_sources(id text primary key,brand_id text,store_id text,uber_store_uuid text,enabled boolean,auto_publish boolean,revision integer,last_checked_at timestamptz,last_error text,publish_config jsonb not null default '{}',updated_at timestamptz);
+    create function lock_menu_uber_revision(source_uuid text, expected_revision integer) returns void language plpgsql as $$
+    begin
+      perform 1 from menu_uber_sources where id=source_uuid and enabled and revision=expected_revision for update;
+      if not found then raise exception 'uber_source_revision_conflict'; end if;
+    end $$;
     create table menu_uber_sync_runs(id text,source_id text,command_id text,revision integer,summary jsonb,created_at timestamptz);
-    create table local_bridge_commands(id text primary key,store_id text,platform text,command_type text,status text,payload jsonb,result jsonb,created_at timestamptz,updated_at timestamptz,completed_at timestamptz,last_error text default '',attempts integer default 0,available_at timestamptz default now());
+    create table local_bridge_commands(id text primary key,store_id text,platform text,command_type text,status text default 'pending',idempotency_key text unique,payload jsonb,result jsonb,created_at timestamptz,updated_at timestamptz,completed_at timestamptz,last_error text default '',attempts integer default 0,available_at timestamptz default now());
     create table local_bridge_devices(store_id text,platform text,last_seen_at timestamptz,is_enabled boolean);
     create table menu_uber_objects(source_id text,target_id text,kind text,price_mode text,last_uber_price numeric,archived boolean);
     create table menu_catalog_items(id text,name text,base_price numeric);
     create table menu_options(id text,name text,price_delta numeric);
   `);
-  await db.query('insert into menu_uber_sources values($1,$2,$3,\'uber-store\',true,true,39,now(),\'\')',[currentSource.id,'brand-id',currentSource.store_id]);
-  const h=handlers({readQuery:async(text,values)=>(await db.query(text,values)).rows});
+  const source=scoped ? {id:shimizuDemaeOrderSource.sourceId,store_id:shimizuDemaeOrderSource.storeId,
+    uberStoreId:shimizuDemaeOrderSource.uberStoreId} : {...currentSource,uberStoreId:'uber-store'};
+  const review={revision:39,token:'review-token',hash:'review-hash',observedAt:new Date().toISOString(),targets:[]};
+  const config=scoped ? {
+    rocket_now:{merchantId:rocketMenuOrderScope.merchantId},
+    demae_can:{merchantId:shimizuDemaeOrderSource.merchantId,menuPatternCode:shimizuDemaeOrderSource.menuPatternCode,
+      selectionPolicy:shimizuDemaeOrderSource.selectionPolicy,...fullDemaePolicy},
+    removalReview:review
+  } : {};
+  await db.query('insert into stores(id,name) values($1,$2)',[source.store_id,'Test store']);
+  await db.query(`insert into menu_uber_sources(id,brand_id,store_id,uber_store_uuid,enabled,auto_publish,revision,last_checked_at,last_error,publish_config)
+    values($1,$2,$3,$4,true,true,39,now(),'',$5)`,[source.id,'brand-id',source.store_id,source.uberStoreId,JSON.stringify(config)]);
+  const h=handlers({readQuery:async(text,values)=>(await db.query(text,values)).rows,
+    transact:async queries=>db.transaction(async (tx:{query:ReadQueryAsResult})=>{
+      const rows=[];
+      for(const {text,values} of queries)rows.push((await tx.query(text,values)).rows);
+      return rows;
+    })});
   const add=async(patch:Record<string,unknown>)=>{
-    const row={id:'menu-rocket',storeId:currentSource.store_id,platform:'rocket_now',type:'publish_menu_changes',status:'succeeded',
-      payload:{sourceId:currentSource.id,revision:38,authoritativePublication:true},createdAt:'2026-10-06T00:00:00Z',completedAt:'2026-10-06T00:01:00Z',
+    const row={id:'menu-rocket',storeId:source.store_id,platform:'rocket_now',type:'publish_menu_changes',status:'succeeded',
+      payload:{sourceId:source.id,revision:38,authoritativePublication:true},createdAt:'2026-10-06T00:00:00Z',completedAt:'2026-10-06T00:01:00Z',
       result:{progress:{phase:'relationships',targetName:'Synthetic menu target'}},...patch};
     await db.query('insert into local_bridge_commands(id,store_id,platform,command_type,status,payload,result,created_at,updated_at,completed_at) values($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)',
       [row.id,row.storeId,row.platform,row.type,row.status,JSON.stringify(row.payload),JSON.stringify(row.result),row.createdAt,row.completedAt]);
   };
-  return {db,h,add,async state(){const response=await h.get(getRequest());assert.equal(response.status,200);assert.equal(response.headers.get('Cache-Control'),'no-store');return response.json();}};
+  return {db,h,add,source,review,async state(){const response=await h.get(getRequest());assert.equal(response.status,200);assert.equal(response.headers.get('Cache-Control'),'no-store');return response.json();}};
 }
 
 test('newer inventory audits cannot replace menu successes or the currently processing menu heads',sqlTestOptions,async()=>{
@@ -277,5 +333,63 @@ test('actual menu completion wins over audits and has deterministic completion/c
       payload:{sourceId:currentSource.id,revision:41,authoritativePublication:true}});
     body=await f.state();assert.equal(body.successes.find((row:Record<string,unknown>)=>row.platform==='rocket_now').revision,'41');
     assert.equal(f.h.adaptations.length,0);assert.equal(f.h.reconciliations.length,0);assert.equal(f.h.signals.length,0);
+  }finally {await f.db.close();}
+});
+
+test('store-scoped approval saves the operator and queues one fresh source capture',sqlTestOptions,async()=>{
+  const f=await getFixture(true);try {
+    const before=await f.state();
+    assert.equal(before.source.storeOnlyRemovalEnabled,true);
+    assert.equal(before.source.storeOnlyRemovalRequired,true);
+    assert.equal(before.source.reviewCaptureStatus,undefined);
+    assert.equal(before.source.store_name,'Test store');
+    assert.equal(before.source.publish_config,undefined);
+    const approval={action:'approve-removal-for-store',brandId:'brand-id',storeId:f.source.store_id,reviewToken:f.review.token};
+    const response=await f.h.post(request(approval));
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{approved:true,queued:1});
+    const {rows:[capture]}=await f.db.query('select id,store_id,platform,command_type,payload,available_at from local_bridge_commands');
+    assert.equal(capture.store_id,f.source.store_id);
+    assert.equal(capture.platform,'uber_eats');
+    assert.equal(capture.command_type,'capture_menu_snapshot');
+    assert.equal(capture.payload.sourceId,f.source.id);
+    assert.equal(capture.payload.expectedUberStoreUuid,f.source.uberStoreId);
+    assert.equal(capture.payload.reviewToken,f.review.token);
+    assert.ok(new Date(capture.available_at).getTime()>=Date.parse(f.review.observedAt)+60_000);
+    const {rows:[current]}=await f.db.query('select revision,publish_config from menu_uber_sources');
+    assert.equal(current.revision,f.review.revision);
+    const stored=current.publish_config.removalReview;
+    assert.equal(stored.approvedAt,undefined);
+    assert.equal(stored.storePublication.storeId,f.source.store_id);
+    assert.equal(stored.storePublication.expectedCaptureId,capture.id);
+    assert.equal(stored.storePublication.approvedBy,'operator-id');
+    assert.deepEqual(f.h.signals,[`available:${f.source.store_id}`]);
+    assert.equal((await f.state()).source.removalReview.storePublication.failed,undefined);
+    assert.equal((await f.h.post(request(approval))).status,409);
+    assert.equal((await f.db.query('select id from local_bridge_commands')).rows.length,1);
+    await f.db.query(`update local_bridge_commands set status='failed' where id=$1`,[capture.id]);
+    assert.equal((await f.state()).source.removalReview.storePublication.failed,true);
+    assert.equal((await f.h.post(request(approval))).status,200);
+    const {rows:captures}=await f.db.query('select status from local_bridge_commands order by status');
+    assert.deepEqual(captures,[{status:'failed'},{status:'pending'}]);
+  }finally {await f.db.close();}
+});
+
+test('store-scoped approval rejects stale tokens, foreign stores, and active work',sqlTestOptions,async()=>{
+  const f=await getFixture(true);try {
+    const approval={action:'approve-removal-for-store',brandId:'brand-id',storeId:f.source.store_id,reviewToken:f.review.token};
+    for(const patch of [{storeId:'foreign-store'},{reviewToken:'stale-token'},{action:'approve-removal'}])
+      assert.equal((await f.h.post(request({...approval,...patch}))).status,409);
+    await f.db.exec(`update menu_uber_sources set publish_config=jsonb_set(publish_config,'{demae_can,manualOnly}','true')`);
+    assert.equal((await f.state()).source.storeOnlyRemovalEnabled,false);
+    assert.equal((await f.h.post(request(approval))).status,409);
+    await f.db.exec(`update menu_uber_sources set publish_config=jsonb_set(publish_config,'{demae_can,manualOnly}','false')`);
+    await f.add({id:'active-rocket',status:'processing',payload:{sourceId:f.source.id,revision:f.review.revision}});
+    assert.equal((await f.h.post(request(approval))).status,409);
+    const {rows:[current]}=await f.db.query('select revision,publish_config from menu_uber_sources');
+    assert.equal(current.revision,f.review.revision);
+    assert.deepEqual(current.publish_config.removalReview,f.review);
+    assert.deepEqual((await f.db.query('select id from local_bridge_commands')).rows,[{id:'active-rocket'}]);
+    assert.deepEqual(f.h.signals,[]);
   }finally {await f.db.close();}
 });

@@ -37,6 +37,20 @@ An already-authorized automatic source does not require a new manual confirmatio
 - Authority is explicitly scoped to one configured brand/store, not every brand.
   The nanacha and maamaa frontends continue consuming OS menu IDs and display names.
 
+### Shimizu delivery publication scope
+
+The Shimizu Uber source publishes menu changes to Shimizu Rocket Now and
+出前館. The review screen in OS names those destinations and reserves a fresh
+Uber read. The read must match the approved content hash and review targets.
+Each native command is tied to that read, the requesting store, and the
+configured merchant. An edited or restored Uber menu requires a new review.
+
+This workflow leaves the shared まぁ麻 catalog and its POS and Web予約
+consumers at their existing shared revision. The store publication and native
+receipts are tracked alongside that revision. New native choices remain hidden
+until normal stock confirmation. 出前館 keeps its Tokyo VPS route, public
+delivery price checks, and verified-write rules.
+
 ### POS-only store menu decision (2026-10-16)
 
 The operator authorized separate physical-store visibility and pricing while retaining

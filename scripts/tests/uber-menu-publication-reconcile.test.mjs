@@ -14,7 +14,7 @@ const {PGlite}=await import(process.env.PGLITE_MODULE||'@electric-sql/pglite');
 const root=resolve(dirname(new URL(import.meta.url).pathname),'../..');
 const json=value=>JSON.parse(JSON.stringify(value));
 
-async function fixture({status='failed',trigger='manual',missing=false}={}) {
+async function fixture({status='failed',trigger='manual',missing=false,shimizu=false}={}) {
  const db=new PGlite();
  await db.exec(`
  create table menu_uber_sources(id uuid primary key,brand_id uuid,store_id uuid,uber_store_uuid text,revision int,enabled boolean,auto_publish boolean,publish_config jsonb,last_catalog jsonb,last_content_hash text,missing_keys text[] default '{}',last_checked_at timestamptz,last_error text default '',updated_at timestamptz default now());
@@ -56,7 +56,10 @@ async function fixture({status='failed',trigger='manual',missing=false}={}) {
   }});return exports;
  }
  const ids={source:randomUUID(),store:randomUUID(),brand:randomUUID(),capture:randomUUID(),rocket:randomUUID(),demae:randomUUID(),item:randomUUID(),category:randomUUID(),g1:randomUUID(),g2:randomUUID(),o1:randomUUID(),o2:randomUUID()};
- const catalog={version:1,storeUuid:'uber-store',menuId:'delivery',capturedAt:'2026-10-06T00:00:00Z',sections:[{id:'s',name:'All day',categoryIds:['c'],hours:[],hidden:false}],
+ const shimizuSource=load('lib/demae-order-only-references.ts').shimizuDemaeOrderSource;
+ const rocketScope=load('lib/rocket-menu-order-plan.ts').rocketMenuOrderScope;
+ if(shimizu)Object.assign(ids,{source:shimizuSource.sourceId,store:shimizuSource.storeId});
+ const catalog={version:1,storeUuid:shimizu?shimizuSource.uberStoreId:'uber-store',menuId:'delivery',capturedAt:'2026-10-06T00:00:00Z',sections:[{id:'s',name:'All day',categoryIds:['c'],hours:[],hidden:false}],
   categories:[{id:'c',name:'汤底',itemIds:['a'],hidden:false}],
   groups:[{id:'g2',name:'豆腐',optionIds:['b2'],min:0,max:1},{id:'g1',name:'ねぎ',optionIds:['b1'],min:0,max:1}],
   entities:[{id:'a',name:'麻辣湯｜麻辣汤',description:'Soup description',imageUrl:'https://image.invalid/a',price:330,groupIds:['g1','g2'],contextPrices:[]},
@@ -70,7 +73,13 @@ async function fixture({status='failed',trigger='manual',missing=false}={}) {
  const authority=load('lib/uber-menu-authority.ts');
  const hash=authority.uberSourceContentHash(catalog);
  const config={rocket_now:{merchantId:'1',optionMigrationPolicy:'preserve_stock'},demae_can:{merchantId:'1',menuPatternCode:'live',draftPatternCode:'draft',draftCarrierItemCode:'15',selectionPolicy:'strict'}};
- await db.query('insert into menu_uber_sources values($1,$2,$3,\'uber-store\',38,true,true,$4,$5,$6,\'{}\',now(),\'\',now())',[ids.source,ids.brand,ids.store,JSON.stringify(config),JSON.stringify(catalog),hash]);
+ if(shimizu) {
+  config.rocket_now.merchantId=rocketScope.merchantId;
+  Object.assign(config.demae_can,{merchantId:shimizuSource.merchantId,menuPatternCode:shimizuSource.menuPatternCode,
+    draftPatternCode:'0001',selectionPolicy:shimizuSource.selectionPolicy,manualOnly:false});
+ }
+ await db.query("insert into menu_uber_sources values($1,$2,$3,$4,38,true,true,$5,$6,$7,'{}',now(),'',now())",
+  [ids.source,ids.brand,ids.store,catalog.storeUuid,JSON.stringify(config),JSON.stringify(catalog),hash]);
  for(const object of objects) {
   await db.query('insert into menu_uber_objects(source_id,source_key,kind,uber_id,parent_uber_id,target_id,price_mode,last_uber_price,source_payload) values($1,$2,$3,$4,$5,$6,\'automatic\',$7,$8)',[ids.source,object.sourceKey,object.kind,object.uberId,object.parentUberId,object.targetId,object.price,JSON.stringify(object.payload)]);
   if(object.kind==='category')await db.query('insert into menu_categories(id,brand_id,external_id,name,sort_order) values($1,$2,$3,$4,$5)',[object.targetId,ids.brand,object.uberId,object.payload.name,object.sortOrder]);
@@ -110,7 +119,7 @@ async function fixture({status='failed',trigger='manual',missing=false}={}) {
   race(action){beforeTransaction=action;},
   async finish(){await db.query("update local_bridge_commands set status='succeeded' where platform in ('rocket_now','demae_can')");},
   async external(){return {stock:(await db.query('select * from menu_platform_availability_settings')).rows,receipts:(await db.query('select * from menu_uber_creation_attempts')).rows,migrations:(await db.query('select * from menu_uber_option_migrations')).rows};},
-  async ingest(patch={}){const next={...catalog,capturedAt:'2026-10-06T00:10:00Z',...patch};return load('lib/uber-menu-source-sync.ts').ingestUberMenuSource({sourceId:ids.source,storeId:ids.store,commandId:ids.capture,catalog:next});}
+  async ingest(patch={},commandId=ids.capture){const next={...catalog,capturedAt:'2026-10-06T00:10:00Z',...patch};return load('lib/uber-menu-source-sync.ts').ingestUberMenuSource({sourceId:ids.source,storeId:ids.store,commandId,catalog:next});}
  };
 }
 
@@ -476,4 +485,73 @@ test('job retry is exact latest failed/current scope, excludes no unrelated capt
   const result=await h.reconcile({jobId:h.ids.rocket,captureCommandId:undefined});assert.equal(result.queued,1);assert.equal(result.jobs[0].platform,'rocket_now');assert.equal((await h.command('demae_can')).status,'failed');
   await h.finish();assert.equal((await h.reconcile({jobId:randomUUID(),captureCommandId:undefined})).queued,0);
  }finally {await h.db.close();}
+});
+
+
+test('Shimizu scoped approval queues two storeside native projections and never imports the shared menu',async()=>{
+ const h=await fixture({shimizu:true,missing:true});
+ try {
+  await fullImportSchema(h);
+  const changed={groups:h.catalog.groups.filter(group=>group.id!=='g1'),entities:h.catalog.entities.map(entity=>
+   entity.id==='a'?{...entity,groupIds:['g2'],price:355}:entity)};
+  const readShared=async()=>{
+   const tables=['menu_catalog_items','menu_categories','menu_option_groups','menu_options','menu_catalog_item_option_groups',
+    'menu_uber_objects','menu_platform_object_mappings','menu_platform_availability_settings'];
+   return Object.fromEntries(await Promise.all(tables.map(async table=>
+    [table,json((await h.db.query('select to_jsonb(row) as data from '+table+' row order by to_jsonb(row)::text')).rows)])));
+  };
+  const sharedBefore=await readShared();
+  const observe=await h.ingest(changed);
+  assert.equal(observe.removalApprovalRequired,true);
+  assert.equal((await h.db.query("select count(*)::int as count from local_bridge_commands where command_type='publish_menu_changes'")).rows[0].count,0);
+  const review=(await h.db.query("select publish_config->'removalReview' as review from menu_uber_sources")).rows[0].review;
+  const captureId=randomUUID();
+  const scopedApproval={storeId:h.ids.store,expectedCaptureId:captureId,approvedBy:'operator',approvedAt:'2026-10-06T00:12:00Z'};
+  await h.db.query("update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview,storePublication}',$1)",[JSON.stringify(scopedApproval)]);
+  await h.db.query("insert into local_bridge_commands(id,store_id,platform,command_type,status,payload) values($1,$2,'uber_eats','capture_menu_snapshot','processing',$3)",
+   [captureId,h.ids.store,JSON.stringify({sourceId:h.ids.source,reviewToken:review.token,authoritativeSource:true})]);
+  const imported=await h.ingest({...changed,capturedAt:'2026-10-06T00:15:00Z'},captureId);
+  assert.equal(imported.removalApprovalRequired,true);
+  assert.equal(imported.storePublication.captureCommandId,captureId);
+  const jobs=(await h.db.query("select store_id,platform,payload from local_bridge_commands where command_type='publish_menu_changes' order by platform")).rows;
+  assert.deepEqual(jobs.map(row=>row.platform),['demae_can','rocket_now']);
+  for(const job of jobs) {
+   assert.equal(job.store_id,h.ids.store);
+   assert.equal(job.payload.revision,38);
+   assert.equal(job.payload.storePublication.hash,review.hash);
+   assert.equal(job.payload.storePublication.expectedCaptureId,captureId);
+   assert.equal(job.payload.targets.find(row=>row.sourceKey==='option:g1:b1').archived,true);
+   assert.deepEqual(job.payload.targets.find(row=>row.sourceKey==='item:a').source.groupIds,['g2']);
+   assert.equal(job.payload.targets.find(row=>row.sourceKey==='item:a').price,355);
+  }
+  assert.deepEqual(await readShared(),sharedBefore);
+  const source=(await h.db.query('select revision,last_catalog,publish_config from menu_uber_sources')).rows[0];
+  assert.equal(source.revision,38);
+  assert.deepEqual(source.last_catalog,json(h.catalog));
+  assert.equal(source.publish_config.removalReview.approvedAt,undefined);
+  assert.ok(source.publish_config.removalReview.storePublication.queuedAt);
+  assert.deepEqual(json(await h.ingest({...changed,capturedAt:'2026-10-06T00:15:00Z'},captureId)),json(imported));
+ }finally{await h.db.close();}
+});
+
+test('Shimizu changed or restored Uber capture cannot borrow scoped authorization or write shared values',async()=>{
+ const h=await fixture({shimizu:true,missing:true});
+ try {
+  await fullImportSchema(h);
+  const first=await h.ingest({groups:[h.catalog.groups[0]],entities:h.catalog.entities.map(entity=>
+   entity.id==='a'?{...entity,groupIds:['g2']}:entity)});
+  assert.equal(first.removalApprovalRequired,true);
+  const captureId=randomUUID();
+  await h.db.query("update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview,storePublication}',$1)",
+   [JSON.stringify({storeId:h.ids.store,expectedCaptureId:captureId,approvedBy:'operator',approvedAt:'2026-10-06T00:12:00Z'})]);
+  const restored=await h.ingest({capturedAt:'2026-10-06T00:15:00Z'},captureId);
+  assert.equal(restored.removalApprovalRequired,true);
+  assert.equal(restored.pendingRemoval,0);
+  assert.equal(restored.storePublication,undefined);
+  const source=(await h.db.query('select revision,last_catalog,publish_config from menu_uber_sources')).rows[0];
+  assert.equal(source.revision,38);
+  assert.deepEqual(source.last_catalog,json(h.catalog));
+  assert.equal(source.publish_config.removalReview.storePublication,undefined);
+  assert.equal((await h.db.query("select count(*)::int as count from local_bridge_commands where command_type='publish_menu_changes'")).rows[0].count,0);
+ }finally{await h.db.close();}
 });

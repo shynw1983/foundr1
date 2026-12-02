@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { storeMenuPublicationEnabled, storeMenuPublicationRequired, storeMenuPublicationScopeSql } from '../../../../lib/uber-store-publication';
 import { requireMasterOsSession } from '../../../../lib/api-auth';
 import { sql } from '../../../../lib/db';
 import { demaeManualOnlyError, isDemaeManualOnly } from '../../../../lib/bridge-manual-platform';
@@ -34,6 +36,9 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
   const sources = await sql`select id::text,brand_id::text,store_id::text,uber_store_uuid,enabled,auto_publish,revision,last_checked_at,last_error,
     coalesce(publish_config->'demae_can'->'manualOnly'='true'::jsonb,false) as "demaeManualOnly",
     publish_config->'demae_can' as "demaeOrderConfig",
+    publish_config, (select name from stores where id=menu_uber_sources.store_id) as store_name,
+    (select status from local_bridge_commands c where c.store_id=menu_uber_sources.store_id
+      and c.id::text=publish_config->'removalReview'->'storePublication'->>'expectedCaptureId') as "reviewCaptureStatus",
     publish_config->'removalReview' as "removalReview" from menu_uber_sources where brand_id::text=${brandId}`;
   const [sourceRow]=sources;
   const demaeVpsAvailable=Boolean(sourceRow?.enabled&&sourceRow.id===demaeVpsScope.sourceId&&sourceRow.store_id===demaeVpsScope.storeId);
@@ -108,6 +113,7 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
       })};
   }
   const history = sources.length ? await sql`select id::text,platform,status,created_at,updated_at,last_error,attempts,available_at,payload->>'revision' as revision,result->'progress'->>'phase' as phase,result->'progress' as progress,payload->'manualRetryHistory' as retries,
+    payload->'storePublication'->>'expectedCaptureId' as "storePublicationCaptureId",
     case when platform='demae_can' and status='succeeded' then (
       select jsonb_agg(jsonb_build_object('sourceKey',held.key,'reason',held.reason,'name',target->>'name') order by target->>'name',held.key)
       from (
@@ -167,7 +173,14 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
     order by platform,completed_at desc,created_at desc,id desc`:[];
   const devices=sources.length?await sql`select platform,max(last_seen_at) as last_seen_at from local_bridge_devices where store_id=${sources[0].store_id} and is_enabled=true group by platform`:[];
   const prices = sources.length ? await sql`select o.target_id::text as id,o.kind,o.price_mode as mode,o.last_uber_price::float as "uberPrice",coalesce(i.name,p.name) as name,case when o.kind='item' then i.base_price else p.price_delta end::float as price from menu_uber_objects o left join menu_catalog_items i on o.kind='item' and i.id=o.target_id left join menu_options p on o.kind='option' and p.id=o.target_id where o.source_id=${sources[0].id} and o.kind in ('item','option') and not o.archived order by o.kind,name` : [];
-  const source=sourceRow?Object.fromEntries(Object.entries(sourceRow).filter(([key])=>key!=='demaeOrderConfig')):null;
+  const source=sourceRow?{
+    ...Object.fromEntries(Object.entries(sourceRow).filter(([key])=>!['demaeOrderConfig','publish_config','reviewCaptureStatus'].includes(key))),
+    removalReview:sourceRow.reviewCaptureStatus==='failed' && sourceRow.removalReview?.storePublication
+      ? {...sourceRow.removalReview,storePublication:{...sourceRow.removalReview.storePublication,failed:true}}
+      : sourceRow.removalReview,
+    storeOnlyRemovalEnabled:storeMenuPublicationEnabled(sourceRow)&&Boolean(demaeVpsFull),
+    storeOnlyRemovalRequired:storeMenuPublicationRequired(sourceRow),
+  }:null;
   return Response.json({source,runs,jobs,jobHistory,successes,devices,prices,demaeAutoOrder,demaeOrderScope,orderJob,demaeOrderCoverage,
     demaeVpsAvailable,demaeVpsFull:Boolean(demaeVpsFull),nextCheck:nextMenuCheck()},{headers:{'Cache-Control':'no-store'}});
 });
@@ -176,10 +189,54 @@ export async function POST(request: Request) {
   if (!session) return Response.json({error:'権限がありません。'},{status:403});
   const value:unknown=await request.json().catch(()=>({}));
   const body=value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};
-  const sources = await sql`select id::text,store_id::text,revision from menu_uber_sources where brand_id::text=${String(body.brandId??'')} and enabled=true`;
+  const sources = await sql`select id::text,brand_id::text,store_id::text,uber_store_uuid,revision,enabled,auto_publish,publish_config
+    from menu_uber_sources where brand_id::text=${String(body.brandId??'')} and enabled=true`;
   if (!sources.length) return Response.json({error:'Uber メニュー連携はまだ有効になっていません。'},{status:409});
+  if (body.action==='approve-removal-for-store') {
+    const [source]=sources;
+    if (body.storeId!==source.store_id || !storeMenuPublicationEnabled(source) ||
+      !hasDemaeVpsFullPolicy(source.publish_config.demae_can) || typeof body.reviewToken!=='string')
+      return Response.json({error:'この店舗の連携先に限定した更新を承認できません。'},{status:409});
+    const captureId=randomUUID();
+    const capture={brandId:source.brand_id,sourceId:source.id,trigger:'manual',authoritativeSource:true,
+      expectedUberStoreUuid:source.uber_store_uuid,ruleVersion:'uber-authority-v1',targets:[],reviewToken:body.reviewToken};
+    const [,queued]=await sql.transaction([
+      sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
+      sql`with approved as (
+        update menu_uber_sources s set publish_config=jsonb_set(publish_config,'{removalReview,storePublication}',
+          jsonb_build_object('storeId',s.store_id,'approvedBy',${session.id}::text,'approvedAt',now(),'expectedCaptureId',${captureId}::text)),updated_at=now()
+        where s.id::text=${source.id} and s.store_id::text=${source.store_id} and s.revision=${source.revision}
+          and s.publish_config=${JSON.stringify(source.publish_config)}::jsonb and s.enabled and s.auto_publish
+          and s.publish_config->'removalReview'->>'revision'=s.revision::text
+          and s.publish_config->'removalReview'->>'token'=${body.reviewToken}
+          and s.publish_config->'removalReview'->>'approvedAt' is null
+          and (
+            s.publish_config->'removalReview'->'storePublication' is null
+            or (s.publish_config->'removalReview'->'storePublication'->>'queuedAt' is null and exists(
+              select 1 from local_bridge_commands failed where failed.store_id=s.store_id
+                and failed.id::text=s.publish_config->'removalReview'->'storePublication'->>'expectedCaptureId' and failed.status='failed'))
+          )
+          and not exists(select 1 from local_bridge_commands active where active.store_id=s.store_id
+            and active.status in ('pending','processing') and (
+              active.payload->>'sourceId'=s.id::text
+              or active.platform in ('rocket_now','demae_can') and active.status='processing'))
+        returning s.store_id,s.publish_config->'removalReview'->>'observedAt' as observed
+      )
+      insert into local_bridge_commands(id,store_id,platform,command_type,idempotency_key,payload,available_at)
+      select ${captureId},store_id,'uber_eats','capture_menu_snapshot',${'uber-store-review:'+captureId},
+        ${JSON.stringify(capture)}::jsonb,greatest(now(),observed::timestamptz+interval '1 minute') from approved returning id`
+    ]).catch(error=>{
+      if(error instanceof Error&&error.message.includes('uber_source_revision_conflict'))return [[],[]];
+      throw error;
+    });
+    if (!queued.length) return Response.json({error:'確認対象が変更されたか、同期が実行中です。状態を更新してください。'},{status:409});
+    await publishBridgeCommandAvailable(String(source.store_id)).catch(()=>undefined);
+    return Response.json({approved:true,queued:1});
+  }
   if(body.action==='approve-removal') {
     const source=sources[0];
+    if (storeMenuPublicationRequired(source) || source.publish_config?.removalReview?.storePublication)
+      return Response.json({error:'この店舗では連携先に限定した承認を使用してください。'},{status:409});
     const rows=await sql`update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview}',
         (publish_config->'removalReview')||jsonb_build_object('approvedBy',${session.id}::text,'approvedAt',now())),updated_at=now()
       where id::text=${source.id} and store_id=${source.store_id} and enabled and revision=${source.revision}
@@ -206,7 +263,7 @@ export async function POST(request: Request) {
     // The shared reconciler rechecks these guards atomically before requeueing.
     // Do not fetch a payload into this API response or infer native rejection
     // details from an older AI-only error string.
-    const failures=await sql`select c.platform,c.last_error,
+    const failures=await sql`select c.platform,c.last_error,c.payload ? 'storePublication' as "storePublication",
       coalesce(c.result ? 'nameAdaptationDiagnostic',false) as "hasNameDiagnostic"
       from local_bridge_commands c join menu_uber_sources s on s.id::text=c.payload->>'sourceId'
       where c.id::text=${id} and c.store_id::text=${source.store_id} and s.store_id=c.store_id
@@ -222,6 +279,24 @@ export async function POST(request: Request) {
     const failure=failures[0];
     if (failure?.platform === 'demae_can' && await isDemaeManualOnly(String(source.store_id))) {
       return Response.json({error:demaeManualOnlyError},{status:409});
+    }
+    if(failure?.storePublication===true) {
+      const [,retry]=await sql.transaction([
+        sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
+        sql`update local_bridge_commands c set status='pending',available_at=now(),completed_at=null,claimed_at=null,
+          attempts=0,claimed_by_device_id=null,claim_expires_at=null,last_error='',updated_at=now(),
+          payload=c.payload||jsonb_build_object('manualRetryAt',now())
+          from menu_uber_sources s where s.id::text=${source.id} and c.id::text=${id} and c.status='failed'
+          and ${storeMenuPublicationScopeSql(sql,{source:sql`s`,command:sql`c`})}
+          and not (c.result ? 'demaeVpsWriteGrantedAt')
+          and c.result->'progress'->>'phase' in ('locating','preflight','blocked')
+          and not exists(select 1 from local_bridge_commands active where active.id<>c.id and active.store_id=c.store_id
+            and active.status in ('pending','processing') and (active.platform=c.platform or active.payload->>'sourceId'=s.id::text))
+          returning c.id::text,c.platform`
+      ]);
+      if(!retry.length)return Response.json({error:'前回の書き込み結果を店舗の管理画面で確認してください。'},{status:409});
+      await publishBridgeCommandAvailable(String(source.store_id)).catch(()=>undefined);
+      return Response.json({queued:1,blocked:[],jobs:retry});
     }
     const nativeFailure=failure&&/^uber_authority_(?:content_failed|preflight_blocked):/.test(String(failure.last_error??''));
     if(failure&&(failure.hasNameDiagnostic===true||nativeFailure)) {

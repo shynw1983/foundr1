@@ -17,7 +17,17 @@ import {browserTrafficHeaders,getBrowserTrafficIdentity,type BrowserTrafficIdent
 
 type RefreshTrigger='initial'|'periodic'|'manual'|'after_write'|'resume';
 
-type Job={id:string;platform:string;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
+type SourceAction=
+  |{action:'scan'}
+  |{action:'retry';jobId:string}
+  |{action:'approve-removal';reviewToken:string}
+  |{action:'approve-removal-for-store';reviewToken:string;storeId:string};
+
+type RemovalReview=UberRemovalReview&{
+  storePublication?:{approvedAt:string;expectedCaptureId?:string;queuedAt?:string;failed?:boolean};
+};
+
+type Job={id:string;platform:string;storePublicationCaptureId?:string|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
 
 type OrderScopeResult={
   kind:'categories'|'category_items'|'item_groups'|'options';
@@ -26,8 +36,8 @@ type OrderScopeResult={
 };
 
 type SourceData={
-  source:null|{store_id:string;enabled:boolean;auto_publish:boolean;revision:number;last_checked_at:string|null;last_error:string;demaeManualOnly:boolean;removalReview?:UberRemovalReview|null};
-  runs:Array<{id:string;revision:number;created_at:string;trigger:string;summary:{added:number;observed:number;archived:number;pendingRemoval:number;moved?:number;renamed?:number;repriced?:number;noChanges?:boolean;changes?:MenuChange[];demaeMenuOrder?:'eligible'|'scope_unverified';demaeOrderPlan?:unknown[];reconciliation?:{queued:number;blocked:Array<{platform?:string;code:string}>}}}>;
+  source:null|{store_id:string;store_name?:string;enabled:boolean;auto_publish:boolean;revision:number;last_checked_at:string|null;last_error:string;demaeManualOnly:boolean;storeOnlyRemovalEnabled?:boolean;storeOnlyRemovalRequired?:boolean;removalReview?:RemovalReview|null};
+  runs:Array<{id:string;revision:number;created_at:string;trigger:string;summary:{added:number;observed:number;archived:number;pendingRemoval:number;moved?:number;renamed?:number;repriced?:number;noChanges?:boolean;changes?:MenuChange[];demaeMenuOrder?:'eligible'|'scope_unverified';demaeOrderPlan?:unknown[];storePublication?:{storeId:string;captureCommandId:string};reconciliation?:{queued:number;blocked:Array<{platform?:string;code:string}>}}}>;
   jobs:Job[];jobHistory:Job[];
   successes:Array<{platform:string;revision:string|null;completed_at:string}>;
   devices:Array<{platform:string;last_seen_at:string|null}>;
@@ -143,18 +153,31 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
       if(readerRef.current===reader){readerRef.current=null;requestRefreshRef.current=null;}
     };
   },[brandId]);
-  const submit=async(action:'scan'|'retry'|'approve-removal',jobId?:string)=>{
+  const submit=async(command:SourceAction)=>{
     const reader=readerRef.current;
     setBusy(true);setNotice('');setError('');
     try {
-      const response=await fetch('/api/menus/uber-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brandId,action,jobId,language,reviewToken:action==='approve-removal'?jobId:undefined})});
+      const response=await fetch('/api/menus/uber-source',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({brandId,language,...command})});
       const value=await response.json();
       if(readerRef.current!==reader)return;
       if(!response.ok){
         if(response.status===401||response.status===403){reader?.stop();setData(null);}
+        if(response.status===409&&command.action==='approve-removal-for-store')await requestRefreshRef.current?.('manual');
         throw new Error(value.error??'保存できませんでした。');
       }
-      setNotice(action==='approve-removal'?label('承認しました。次回の読み取りで同じ変更を確認して反映します。','已批准。下次读取确认变更仍一致后才会应用。','已批准。下次讀取確認變更仍一致後才會套用。'):action==='retry'?'このプラットフォームだけ再試行を予約しました。':(value.queued?'Uber の読み取りを予約しました。':'読み取りはすでに待機・処理中です。'));
+      switch(command.action){
+        case 'approve-removal-for-store':
+          setNotice(label('この店舗への反映を承認し、Uber の再読み取りを予約しました。同じ変更を確認してから配信します。','已批准同步至本店并安排重新读取 Uber。核对变更一致后才会发布。','已批准同步至本店並安排重新讀取 Uber。核對變更一致後才會發佈。'));
+          break;
+        case 'approve-removal':
+          setNotice(label('承認しました。次回の読み取りで同じ変更を確認して反映します。','已批准。下次读取确认变更仍一致后才会应用。','已批准。下次讀取確認變更仍一致後才會套用。'));
+          break;
+        case 'retry':
+          setNotice('このプラットフォームだけ再試行を予約しました。');
+          break;
+        case 'scan':
+          setNotice(value.queued?'Uber の読み取りを予約しました。':'読み取りはすでに待機・処理中です。');
+      }
       await requestRefreshRef.current?.('after_write');
     }catch(failure){if(readerRef.current===reader)setError(failure instanceof Error?failure.message:'保存できませんでした。');}
     finally{if(readerRef.current===reader)setBusy(false);}
@@ -177,6 +200,14 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
     ? orderWorking?'processing':orderFailed?'failed':orderWaiting?'pending':orderComplete?'succeeded':'manual'
     : demaeAutoOrder&&!orderScopeUnverified&&orderJob?.current?orderJob.status:'manual';
   const review=source?.removalReview;
+  const storePublication=review?.storePublication;
+  const storeOnlyRemovalEnabled=source?.storeOnlyRemovalEnabled===true;
+  const storeOnlyRemoval=storeOnlyRemovalEnabled||source?.storeOnlyRemovalRequired===true||Boolean(storePublication);
+  const storeOnlyRemovalUnavailable=storeOnlyRemoval&&!storeOnlyRemovalEnabled;
+  const reviewStoreName=source?.store_name?.trim()||label('この店舗','本店','本店');
+  const scopedMenuReview=storeOnlyRemoval&&review?.targets.length===0;
+  const reviewApproved=storeOnlyRemoval?storePublication?.approvedAt:review?.approvedAt;
+  const reviewCaptureFailed=storeOnlyRemoval&&storePublication?.failed===true&&!storePublication.queuedAt;
   const active=data?.jobs.some(job=>['pending','processing'].includes(job.status))||orderWorking;
   const failed=data?.jobs.filter(job=>job.status==='failed')??[];
   const jobLabel=(job:Job)=>{
@@ -188,7 +219,7 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
   };
   const noChangeOrderLabel=label('Uber の変更なし・出前館の並び順を確認','Uber 无变更 · 核对出前館顺序','Uber 無變更 · 核對出前館順序');
   const problem=menuSyncIssue(failed[0]?.last_error||source?.last_error,language,{issues:failed[0]?.issues});
-  const retryButton=(job:Job)=>canRetryMenuJob(job,data?.jobs.find(row=>row.platform===job.platform)?.id,source?.revision??0)?<button type="button" className="secondary-button compact-button" disabled={busy||active||!source?.enabled} onClick={()=>void submit('retry',job.id)}>{t('接続・保存結果を確認して再試行')}</button>:null;
+  const retryButton=(job:Job)=>canRetryMenuJob(job,data?.jobs.find(row=>row.platform===job.platform)?.id,source?.revision??0)?<button type="button" className="secondary-button compact-button" disabled={busy||active||!source?.enabled} onClick={()=>void submit({action:'retry',jobId:job.id})}>{t('接続・保存結果を確認して再試行')}</button>:null;
   const demaeOrderingInformation=<>{demaeAutoOrder?<>
               {fullOrder?<>
                 <p>{label('東京 VPS が Uber のメニューと並び順を照合します。','东京 VPS 按 Uber 菜单核对顺序。','東京 VPS 按 Uber 菜單核對順序。')}</p>
@@ -225,15 +256,40 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
     <p>{language==='ja'?'メニュー更新で既存商品の売切を解除することはありません。販売状態は Store で操作します。':language==='zh-Hant'?'更新菜單不會恢復現有缺貨商品的銷售。銷售狀態請在 Store 操作。':'更新菜单不会恢复现有缺货商品的销售。销售状态请在 Store 操作。'} <a href="/store/menu">{language==='ja'?'Store の販売状態へ':language==='zh-Hant'?'前往 Store 銷售狀態':'前往 Store 销售状态'}</a></p>
     {source&&<>
       {review&&<div className={styles.overview} data-tone="warning">
-        <strong>{label('削除・関連解除の確認','删除或移出分组待确认','刪除或移出分組待確認')}</strong>
-        <p>{label('この変更はまだ反映していません。承認すると、共通メニューを参照する他店舗の POS・Web 予約や、連携先にも影響します。','该变更尚未应用。批准后可能影响使用品牌共享菜单的其他门店 POS、网站预约及外送平台。','該變更尚未套用。批准後可能影響使用品牌共用菜單的其他門市 POS、網站預約及外送平台。')}</p>
-        <details><summary>{label('対象を確認','查看受影响的项目','查看受影響的項目')}（{review.targets.length}）</summary>
+        <strong>{scopedMenuReview?label('店舗向けメニューの変更確認','门店菜单变更待确认','門市菜單變更待確認'):label('削除・関連解除の確認','删除或移出分组待确认','刪除或移出分組待確認')}</strong>
+        <p>{storeOnlyRemoval?label(
+          `反映先は${reviewStoreName}の Rocket Now・出前館に限ります。全店舗の POS・Web予約では、引き続き現在のブランド共通メニューを使用します。`,
+          `此次变更仅同步到 ${reviewStoreName} 的 Rocket Now 和出前館。各门店的 POS 和网站预约继续使用现有品牌共享菜单。`,
+          `此次變更僅同步到 ${reviewStoreName} 的 Rocket Now 和出前館。各門市的 POS 和網站預約繼續使用現有品牌共用菜單。`
+        ):label('この変更はまだ反映していません。承認すると、共通メニューを参照する他店舗の POS・Web 予約や、連携先にも影響します。','该变更尚未应用。批准后可能影响使用品牌共享菜单的其他门店 POS、网站预约及外送平台。','該變更尚未套用。批准後可能影響使用品牌共用菜單的其他門市 POS、網站預約及外送平台。')}</p>
+        {!scopedMenuReview&&<details><summary>{label('対象を確認','查看受影响的项目','查看受影響的項目')}（{review.targets.length}）</summary>
           <ul>{review.targets.map((target,index)=><li key={`${target.key}-${index}`}>{target.name}</li>)}</ul>
-        </details>
-        {review.approvedAt?<p>{label('承認済み・再読み取り待ち','已批准，等待读取核对','已批准，等候讀取核對')}</p>:
-          <button type="button" className="secondary-button compact-button" disabled={busy||active||!source.enabled} onClick={()=>{
-            if(window.confirm(label('表示された対象の削除・関連解除を他店舗と連携先にも反映しますか？','确认允许这些删除或分组移除同步到其他门店和渠道？','確認允許這些刪除或分組移除同步到其他門市和渠道？'))) void submit('approve-removal',review.token);
-          }}>{label('他店舗・連携先への反映を承認','批准跨店同步移除','批准跨店同步移除')}</button>}
+        </details>}
+        {reviewCaptureFailed&&<p role="status">{label('Uber の再読み取りで変更を確認できませんでした。','重新读取 Uber 时未能核实变更。','重新讀取 Uber 時未能核實變更。')}</p>}
+        {reviewApproved&&!reviewCaptureFailed?<p role={storeOnlyRemoval?'status':undefined}>{storeOnlyRemoval&&storePublication?.queuedAt
+          ?label('Rocket Now・出前館への配信を予約しました。各連携先の反映結果は下に表示します。','已将 Rocket Now 和出前館的发布任务加入队列。请在下方查看各平台的同步结果。','已將 Rocket Now 和出前館的發佈工作加入佇列。請在下方查看各平台的同步結果。')
+          :storeOnlyRemoval&&storePublication?.expectedCaptureId
+          ?label('承認済み・Uber の再読み取りを予約しました。','已批准，已安排重新读取 Uber。','已批准，已安排重新讀取 Uber。')
+          :label('承認済み・再読み取り待ち','已批准，等待读取核对','已批准，等候讀取核對')}</p>:
+          <button type="button" className="secondary-button compact-button" disabled={busy||active||!source.enabled||storeOnlyRemovalUnavailable} onClick={()=>{
+            const change=scopedMenuReview?label('今回のメニュー変更','本次菜单变更','這次菜單變更'):label('表示された削除・関連解除','列出的删除或移出分组','列出的刪除或移出分組');
+            const confirmation=reviewCaptureFailed?label(
+              `${reviewStoreName}の Rocket Now・出前館への反映に向けて、Uber の再読み取りを予約しますか？`,
+              `确认重新读取 Uber，以核对要同步至 ${reviewStoreName} 的 Rocket Now 和出前館的变更？`,
+              `確認重新讀取 Uber，以核對要同步至 ${reviewStoreName} 的 Rocket Now 和出前館的變更？`
+            ):storeOnlyRemoval?label(
+              `${change}を${reviewStoreName}の Rocket Now・出前館に反映しますか？`,
+              `确认将${change}同步到 ${reviewStoreName} 的 Rocket Now 和出前館？`,
+              `確認將${change}同步到 ${reviewStoreName} 的 Rocket Now 和出前館？`
+            ):label('表示された対象の削除・関連解除を他店舗と連携先にも反映しますか？','确认允许这些删除或分组移除同步到其他门店和渠道？','確認允許這些刪除或分組移除同步到其他門市和渠道？');
+            if(!window.confirm(confirmation))return;
+            void submit(storeOnlyRemoval
+              ?{action:'approve-removal-for-store',reviewToken:review.token,storeId:source.store_id}
+              :{action:'approve-removal',reviewToken:review.token});
+          }}>{reviewCaptureFailed?label('Uber の再読み取りを再予約','重新安排读取 Uber','重新安排讀取 Uber')
+            :storeOnlyRemoval?label('この店舗への反映を承認','批准同步至本店','批准同步至本店')
+            :label('他店舗・連携先への反映を承認','批准跨店同步移除','批准跨店同步移除')}</button>}
+        {storeOnlyRemovalUnavailable&&(!reviewApproved||reviewCaptureFailed)&&<p>{label('この店舗の連携設定を確認してください。','请检查本店的渠道连接设置。','請檢查本店的平台串接設定。')}</p>}
       </div>}
       <div className={styles.overview} data-tone={problem?'warning':active?'working':'success'} role="status">
         <strong>{failed.length?label(`${failed.length} プラットフォームへの反映が未完了です`,`${failed.length} 个平台的菜单尚未同步完成`,`${failed.length} 個平台的菜單尚未同步完成`):problem?t(problem.title):active?t('メニュー同期を実行中です'):source.revision?t('最新の同期結果を確認できます'):t('まだ同期していません')}</strong>
@@ -241,7 +297,7 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
         {failed.length>0&&<p>{t('対応が必要')}：{failed.map(job=>platformNames[job.platform]).join('・')}</p>}
       </div>
       <div className={styles.actions}>
-        <button type="button" className="primary-button compact-button" disabled={busy||active||!source.enabled} onClick={()=>void submit('scan')}>{t('Uber の最新メニューを確認')}</button>
+        <button type="button" className="primary-button compact-button" disabled={busy||active||!source.enabled} onClick={()=>void submit({action:'scan'})}>{t('Uber の最新メニューを確認')}</button>
         <span>{t('毎日12:00（日本時間）に自動確認')} · {t('新規商品は非公開')} · {t('画像は同期しません')}</span>
       </div>
       <p className={styles.meta}>{t('次回確認')}：{source.enabled?dateLabel(data!.nextCheck):t('無効')} · {t('最終読み取り')}：{source.last_checked_at?dateLabel(source.last_checked_at):t('未実行')}</p>
@@ -293,21 +349,27 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
         </li>;
       })}</ul>
       <div className={styles.history}><strong>{t('同期履歴')}</strong>
-        {data?.runs.length?data.runs.slice(0,showAll?20:5).map(run=><details key={run.id} className={styles.run}><summary><span>{dateLabel(run.created_at)} · {t('取込版')} {run.revision} · {t(run.trigger==='manual'?'手動':run.trigger==='scheduled'?'自動':'過去の記録')}</span><small>{run.summary.noChanges?(run.summary.reconciliation?.queued?label('Uber は変更なし・各社の確認を予約','Uber 无变化·已安排平台核对','Uber 無變化·已安排平台核對'):run.summary.demaeMenuOrder==='eligible'||run.summary.demaeOrderPlan?.length ? noChangeOrderLabel : t('確認済み・変更なし（配信なし）')):`${t('新規')} ${run.summary.added} · ${t('名称変更')} ${run.summary.renamed??'—'} · ${t('価格変更')} ${run.summary.repriced??'—'} · ${t('移動')} ${run.summary.moved??'—'} · ${t('削除')} ${run.summary.archived}`}</small></summary>
-          {(!run.summary.noChanges||Boolean(run.summary.reconciliation?.queued))&&<div className={styles.runJobs}>{data.jobHistory.filter(job=>job.revision===String(run.revision)).map(job=>{
+        {data?.runs.length?data.runs.slice(0,showAll?20:5).map(run=>{
+          const scopedCaptureId=run.summary.storePublication?.captureCommandId;
+          const jobs=data.jobHistory.filter(job=>scopedCaptureId?job.storePublicationCaptureId===scopedCaptureId:!job.storePublicationCaptureId&&job.revision===String(run.revision));
+          return <details key={run.id} className={styles.run}><summary><span>{dateLabel(run.created_at)} · {t('取込版')} {run.revision} · {t(run.trigger==='manual'?'手動':run.trigger==='scheduled'?'自動':'過去の記録')}</span><small>{scopedCaptureId?label('この店舗の Rocket Now・出前館への配信を予約','已安排向本店的 Rocket Now 和出前館发布','已安排向本店的 Rocket Now 和出前館發佈'):run.summary.noChanges?(run.summary.reconciliation?.queued?label('Uber は変更なし・各社の確認を予約','Uber 无变化·已安排平台核对','Uber 無變化·已安排平台核對'):run.summary.demaeMenuOrder==='eligible'||run.summary.demaeOrderPlan?.length ? noChangeOrderLabel : t('確認済み・変更なし（配信なし）')):`${t('新規')} ${run.summary.added} · ${t('名称変更')} ${run.summary.renamed??'—'} · ${t('価格変更')} ${run.summary.repriced??'—'} · ${t('移動')} ${run.summary.moved??'—'} · ${t('削除')} ${run.summary.archived}`}</small></summary>
+          {(scopedCaptureId||!run.summary.noChanges||Boolean(run.summary.reconciliation?.queued))&&jobs.length>0&&<div className={styles.runJobs}>{jobs.map(job=>{
             const issue=menuSyncIssue(job.last_error,language,{issues:job.issues});
             return <div key={job.id}><span>{platformNames[job.platform]}：{jobLabel(job)}</span>{issue&&<p>{t(issue.title)} · {t(issue.action)}</p>}{job.retries?.map((retry,index)=><small key={`${retry.at}-${index}`}>{dateLabel(retry.at)} · {t('手動再試行')} · {t(menuSyncIssue(retry.error,language)?.title??'同期を完了できませんでした')}</small>)}{job.status==='failed'&&data.jobs.some(row=>row.id===job.id)&&issue?.retry!==false&&retryButton(job)}</div>;
           })}</div>}
-          {run.summary.pendingRemoval>0&&<p>{t('削除候補（再確認待ち）')}：{run.summary.pendingRemoval}</p>}
+          {run.summary.pendingRemoval>0&&<p>{scopedCaptureId?label('承認した削除・関連解除','已批准删除或移出分组','已批准刪除或移出分組'):t('削除候補（再確認待ち）')}：{run.summary.pendingRemoval}</p>}
           {meaningfulMenuChanges(run.summary.changes).length?<div className={styles.changes}>{meaningfulMenuChanges(run.summary.changes).map((change,index)=><div key={`${change.sourceKey}-${index}`}><strong>{change.name}</strong><span>{t(change.field)}</span><p><span>{label('変更前','修改前','修改前')}：{menuChangeValue(change,change.before,language)}</span><br/><span>{label('変更後','修改后','修改後')}：{menuChangeValue(change,change.after,language)}</span></p>{change.field==='数量ルール'&&<details><summary>{label('詳細ルール（技術情報）','完整规则（技术信息）','完整規則（技術資訊）')}</summary><code>{change.before} → {change.after}</code></details>}{change.kind==='added'&&<small>{t('新規商品は非公開')}</small>}</div>)}</div>:<p>{run.summary.changes?.length?label('設定値は同じです。データ内の項目順だけの違いは変更として表示しません。','设置值没有变化，已隐藏仅字段排列顺序不同的记录。','設定值沒有變化，已隱藏僅欄位排列順序不同的記錄。'):t(run.summary.noChanges?'メニューに変更はありません。':'この履歴には詳細な差分が保存されていません。')}</p>}
-          {run.summary.noChanges&&<p className={styles.meta}>{run.summary.reconciliation?.queued?label('Uber の原本は変わっていません。各社の現在のメニューと並び順を再確認し、差分だけ修正します。完了結果は各社の状態で確認してください。','Uber 原本没有变化。已安排重新核对各平台当前菜单和顺序，只修正差异；是否完成请以上方平台结果为准。','Uber 原本沒有變化。已安排重新核對各平台目前菜單及順序，只修正差異；是否完成請以上方平台結果為準。'):label('今回の確認では再配信していません。過去の配信失敗が解消したことを意味しません。','这次检查未重新发布菜单，不代表之前的同步失败已解决。','這次檢查未重新發佈菜單，不代表之前的同步失敗已解決。')}</p>}
+          {run.summary.noChanges&&!scopedCaptureId&&<p className={styles.meta}>{run.summary.reconciliation?.queued?label('Uber の原本は変わっていません。各社の現在のメニューと並び順を再確認し、差分だけ修正します。完了結果は各社の状態で確認してください。','Uber 原本没有变化。已安排重新核对各平台当前菜单和顺序，只修正差异；是否完成请以上方平台结果为准。','Uber 原本沒有變化。已安排重新核對各平台目前菜單及順序，只修正差異；是否完成請以上方平台結果為準。'):label('今回の確認では再配信していません。過去の配信失敗が解消したことを意味しません。','这次检查未重新发布菜单，不代表之前的同步失败已解决。','這次檢查未重新發佈菜單，不代表之前的同步失敗已解決。')}</p>}
           {run.summary.reconciliation?.blocked.map((block,index)=>{const issue=menuSyncIssue(block.code,language);return issue?<p className={styles.meta} key={`${block.platform??''}-${index}`}>{block.platform?`${platformNames[block.platform]??''}：`:''}{issue.title} · {issue.action}</p>:null;})}
-        </details>):<p>{t('未実行')}</p>}
+          </details>;
+        }):<p>{t('未実行')}</p>}
         {(data?.runs.length??0)>5&&<button type="button" className="secondary-button compact-button" onClick={()=>setShowAll(!showAll)}>{t(showAll?'最近5件に戻す':'過去の履歴を表示')}</button>}
       </div>
       <details><summary>{t('同期設定')}</summary><div className={styles.settings}>
-        <p>{t(source.enabled?'Uber 原本の読み取り：有効':'Uber 原本の読み取り：未有効化')} / {demaeManualOnly&&source.auto_publish?label('自動配信：Rocket Now','自动同步：Rocket Now','自動同步：Rocket Now'):t(source.auto_publish?'他社への自動配信：有効':'他社への自動配信：未有効化')}</p>
-        <p>{label('価格は Uber と統一します。OS・Web予約・POS・Rocket Now・出前館も同じ価格です。価格変更は Uber で行ってください。','价格统一跟随 Uber，OS、网站预约、POS、火箭和出前馆使用相同价格。请在 Uber 修改价格。','價格統一跟隨 Uber，OS、網站預約、POS、火箭和出前館使用相同價格。請在 Uber 修改價格。')}</p><p>{t('新規商品は非公開')}</p>
+        <p>{t(source.enabled?'Uber 原本の読み取り：有効':'Uber 原本の読み取り：未有効化')}
+          {!storeOnlyRemoval&&<> / {demaeManualOnly&&source.auto_publish?label('自動配信：Rocket Now','自动同步：Rocket Now','自動同步：Rocket Now'):t(source.auto_publish?'他社への自動配信：有効':'他社への自動配信：未有効化')}</>}
+        </p>
+        <p>{storeOnlyRemoval?label('Uber から読み取ったメニューの変更は、承認後にこの店舗の Rocket Now・出前館へ配信します。','从 Uber 读取到的菜单变更在批准后发布到本店的 Rocket Now 和出前館。','從 Uber 讀取到的菜單變更在批准後發佈到本店的 Rocket Now 和出前館。'):label('価格は Uber と統一します。OS・Web予約・POS・Rocket Now・出前館も同じ価格です。価格変更は Uber で行ってください。','价格统一跟随 Uber，OS、网站预约、POS、火箭和出前馆使用相同价格。请在 Uber 修改价格。','價格統一跟隨 Uber，OS、網站預約、POS、火箭和出前館使用相同價格。請在 Uber 修改價格。')}</p><p>{t('新規商品は非公開')}</p>
         <p>{t('画像は読み取りのみです。画像の登録・変更・削除は各配達サービスの管理画面で行ってください。')}</p>
       </div></details>
     </>}

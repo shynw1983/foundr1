@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {UBER_PLACEMENT_RULE_VERSION} from './uber-option-placement.ts';
 import { uberMenuChanges } from './uber-menu-diff.ts';
 import { sql } from './db.ts';
@@ -14,8 +14,17 @@ import {reconcileUberPublications} from './uber-menu-publication-reconcile.ts';
 import {publishBridgeCommandAvailable} from './local-bridge-realtime.ts';
 import {loadVerifiedCreationHoldReleases} from './uber-creation-hold-releases.ts';
 
+import {storeMenuPublicationEnabled,storeMenuPublicationRequired} from './uber-store-publication.ts';
+
 type SourceObject = { sourceKey: string; kind: string; uberId: string; parentUberId: string; targetId: string; priceMode: 'manual' | 'automatic'; archived: boolean; movedFromSourceKey?: string };
 type Node = SourceObject & { name: string; displayNames: Record<string, string>; price: number | null; uberPrice: number | null; description: string; imageUrl: string; sortOrder: number; parentId: string | null; groupKey: string; payload: Record<string, unknown>; isNew: boolean };
+
+// Stable IDs let store-local hidden creations keep their receipts across future
+// approvals without inserting the options into the shared catalogue.
+function storePublicationTargetId(sourceId: string, sourceKey: string) {
+  const hash=createHash('sha256').update(`uber-store-publication:${sourceId}:${sourceKey}`).digest('hex');
+  return `${hash.slice(0,8)}-${hash.slice(8,12)}-8${hash.slice(13,16)}-a${hash.slice(17,20)}-${hash.slice(20,32)}`;
+}
 
 export async function ingestUberMenuSource(input: { sourceId: string; commandId: string; storeId: string; catalog: unknown; dryRun?: boolean; verifyRollback?: boolean; bootstrap?: boolean }) {
   const sources = await sql`select * from menu_uber_sources where id::text=${input.sourceId} and store_id::text=${input.storeId} and (enabled=true or ${input.dryRun===true||input.verifyRollback===true} or (${input.bootstrap===true} and enabled=false and auto_publish=false and revision=0))`;
@@ -52,6 +61,8 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
     sql`select id::text,external_id as "uberId" from menu_categories where brand_id=${source.brand_id} and store_id is null`,
     sql`select id::text,platform_key as key from menu_external_platforms where brand_id=${source.brand_id} and store_id is null and platform_key in ('uber_eats','rocket_now','demae_can') and is_active=true`
   ]);
+  const scopedSource=storeMenuPublicationEnabled(source);
+  const scopeRequired=storeMenuPublicationRequired(source);
   const sourceObjects = objects as SourceObject[];
   const nodes: Node[] = [];
   const entityById = new Map(catalog.entities.map(row => [row.id,row]));
@@ -86,7 +97,7 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
     if (kind === 'category') candidates.push(...categories.filter(row => row.uberId===uberId).map(row => String(row.id)));
     candidates = [...new Set(candidates)];
     if (candidates.length > 1) throw new Error(`uber_source_mapping_ambiguous:${sourceKey}`);
-    const targetId = candidates[0] ?? randomUUID();
+    const targetId = candidates[0] ?? (scopeRequired ? storePublicationTargetId(String(source.id), sourceKey) : randomUUID());
     if (nodes.some(row => row.kind===kind && row.targetId===targetId)) throw new Error(`uber_source_mapping_reused:${sourceKey}`);
     return {sourceKey,kind,uberId,parentUberId,targetId,priceMode:candidates.length ? 'manual' as const : 'automatic' as const,archived:false,isNew:!candidates.length};
   };
@@ -167,21 +178,47 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
   // review. Never overwrite a newer decision with this scan's stale copy.
   const checkReview = () => sql`select 1/count(*)::int from menu_uber_sources
     where id=${source.id} and coalesce(publish_config->'removalReview','null'::jsonb)=${JSON.stringify(review??null)}::jsonb`;
+  if(scopeRequired && (input.verifyRollback || input.bootstrap)) throw Error('uber_store_publication_required');
   if(input.dryRun) return {...summary, dryRun:true, additions:nodes.filter(row=>row.isNew).map(row=>({kind:row.kind,name:row.name,uberId:row.uberId})), prices:nodes.filter(row=>row.price!==null).map(row=>({kind:row.kind,name:row.name,uberPrice:row.uberPrice,osPrice:row.price,mode:row.priceMode})), nodes};
-  if(targets.length && !approved) {
+  const scopeReviewRequired=scopeRequired && (summary.contentChanged || targets.length>0 || !!review?.storePublication);
+  if(scopeReviewRequired || (targets.length && !approved)) {
     if(input.verifyRollback || input.bootstrap) throw new Error('uber_source_removal_approval_required');
     const pending: UberRemovalReview = sameReview ? review! : {
       token:randomUUID(),revision:revisionBefore,hash,observedAt:catalog.capturedAt,targets
     };
-    const held = {...summary,added:0,moved:0,archived:0,renamed:0,repriced:0,removalApprovalRequired:true,pendingRemoval:targets.length};
+    const scopedGrant=pending.storePublication;
+    const scopedCapture=scopedSource && scopedGrant?.storeId===input.storeId
+      && scopedGrant.expectedCaptureId===input.commandId && !scopedGrant.queuedAt
+      && canApplyUberRemovalReview({...pending,...scopedGrant},catalog.capturedAt)
+      && missingObjects.every(row=>archived.some(retired=>retired.sourceKey===row.sourceKey));
+    const storePublication=scopedCapture && scopedGrant ? {...scopedGrant,queuedAt:new Date().toISOString()} : undefined;
+    const scopedPayload=storePublication ? {
+      storeId:storePublication.storeId,token:pending.token,hash:pending.hash,
+      expectedCaptureId:storePublication.expectedCaptureId,queuedAt:storePublication.queuedAt,
+    } : undefined;
+    const scopedPlan=scopedPayload ? await preparePublications({
+      source,nodes,archived,sourceObjects,missingObjects,objects,revision:revisionBefore,
+      scope:scopedPayload
+    }) : [];
+    if(scopedPayload && scopedPlan.length!==2)throw Error('uber_store_publication_requires_both_platforms');
+    const nextReview=storePublication ? {...pending,storePublication} : pending;
+    const held = {...summary,added:0,moved:0,archived:0,renamed:0,repriced:0,removalApprovalRequired:true,pendingRemoval:targets.length,
+      ...(scopedPayload ? {storePublication:{storeId:scopedPayload.storeId,captureCommandId:input.commandId}} : {})};
     await sql.transaction([
       sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
       checkReview(),
-      sql`update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview}',${JSON.stringify(pending)}::jsonb),
+      ...(scopedPayload ? [
+        sql`select 1/count(*)::int from local_bridge_commands where id::text=${input.commandId}
+          and store_id::text=${input.storeId} and platform='uber_eats' and command_type='capture_menu_snapshot'
+          and status='processing' and payload->>'sourceId'=${input.sourceId}
+          and payload->'authoritativeSource'='true'::jsonb and payload->>'reviewToken'=${pending.token}`,
+        ...scopedPlan.map(plan=>plan.enqueue)
+      ] : []),
+      sql`update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview}',${JSON.stringify(nextReview)}::jsonb),
         missing_keys=${pendingKeys},last_checked_at=now(),last_error='',updated_at=now() where id=${source.id}`,
       sql`insert into menu_uber_sync_runs(source_id,command_id,revision,content_hash,summary)
         values(${source.id},${input.commandId},${source.revision},${hash},${JSON.stringify(held)}::jsonb)`
-    ]);
+    ], scopedPayload ? {isolationLevel:'Serializable'} : undefined);
     return held;
   }
   const orderSource={sourceId:String(source.id),storeId:String(source.store_id),uberStoreId:String(source.uber_store_uuid)};
@@ -205,7 +242,7 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
     Object.assign(summary,{demaeMenuOrder:payload?'eligible':'scope_unverified'});
     return payload ? enqueueDemaeMenuOrder(payload,input.commandId) : null;
   };
-  if(!input.verifyRollback&&!input.bootstrap&&!pricePolicyChanged&&!priceDrift&&!placementPolicyChanged&&!summary.contentChanged&&!summary.added&&!summary.moved&&!missingObjects.length) {
+  if(!input.verifyRollback&&!input.bootstrap&&(scopeRequired || (!pricePolicyChanged&&!priceDrift&&!placementPolicyChanged&&!summary.contentChanged&&!summary.added&&!summary.moved&&!missingObjects.length))) {
     summary.noChanges=true;
     const orderCommand=prepareOrderCommand(revisionBefore);
     const rocketPolicy=rocketScheduledOrderPolicy(source.publish_config,{...orderSource,autoPublish:source.auto_publish===true});
@@ -287,39 +324,9 @@ export async function ingestUberMenuSource(input: { sourceId: string; commandId:
   if(source.auto_publish && !input.verifyRollback) {
     const manualDemae = isDemaeManualOnlyConfig(source.publish_config);
     if (manualDemae) Object.assign(summary,{manualPlatforms:['demae_can']});
-    const deliveryMappings=await sql`select p.platform_key as platform,m.target_type as kind,m.target_id::text as "targetId",m.external_id as "externalId",m.external_parent_id as "externalParentId" from menu_platform_object_mappings m join menu_external_platforms p on p.id=m.external_platform_id where p.brand_id=${source.brand_id} and p.store_id is null and (m.store_id is null or m.store_id=${source.store_id}) and p.platform_key in ('rocket_now','demae_can')`;
-    const config=source.publish_config as Record<string,{merchantId?:string;menuPatternCode?:string;draftPatternCode?:string;draftCarrierItemCode?:string;selectionPolicy?:'strict'|'preserve_native';quarantinedSourceKeys?:string[];excludedSourceKeys?:string[];optionMigrationPolicy?:'preserve_stock';nameAdaptations?:Record<string,UberMenuNameAdaptation>;creationHoldReleases?:unknown}>;
-    const [creationAttempts,migrations]=await Promise.all([
-      sql`select platform,source_key as "sourceKey",status,external_id as "externalId",external_parent_id as "externalParentId" from menu_uber_creation_attempts where source_id=${source.id}`,
-      sql`select platform,migration_key,state from menu_uber_option_migrations where source_id=${source.id}`
-    ]);
-    const retired: UberPublicationNode[]=[...archived,...sourceObjects.filter(row=>row.archived && !nodes.some(node=>node.sourceKey===row.sourceKey || (node.kind===row.kind && node.targetId===row.targetId)))].map(row=>({...row,name:'',displayNames:{},price:null,uberPrice:null,description:'',imageUrl:'',sortOrder:0,parentId:null,payload:{},archived:true}));
-    for(const platform of ['rocket_now','demae_can'] as const) {
-      if (platform === 'demae_can' && manualDemae) continue;
-      if(!config?.[platform]?.merchantId || (platform==='demae_can' && !config[platform]?.menuPatternCode)) throw new Error(`uber_publish_store_not_configured:${platform}`);
-      const platformMappings=deliveryMappings.filter(row=>row.platform===platform) as UberPublicationMapping[];
-      const creationHoldReleases=await loadVerifiedCreationHoldReleases({sourceId:String(source.id),storeId:String(source.store_id),platform,merchantId:config[platform].merchantId!,
-        releases:config[platform].creationHoldReleases,nodes:[...nodes,...retired],mappings:platformMappings});
-      const payload=buildUberPublication({creationHoldReleases,nameAdaptations:config[platform].nameAdaptations,sourceId:String(source.id),brandId:String(source.brand_id),storeId:String(source.store_id),revision,platform,merchantId:config[platform].merchantId!,menuPatternCode:config[platform].menuPatternCode,draftPatternCode:config[platform].draftPatternCode,draftCarrierItemCode:config[platform].draftCarrierItemCode,selectionPolicy:config[platform].selectionPolicy,quarantinedSourceKeys:config[platform].quarantinedSourceKeys,excludedSourceKeys:config[platform].excludedSourceKeys,nodes:[...nodes,...retired],mappings:platformMappings,creationIdentities:creationAttempts.filter(row=>row.platform===platform).map(row=>({sourceKey:String(row.sourceKey),status:String(row.status),externalId:String(row.externalId),externalParentId:String(row.externalParentId)}))});
-      const pendingRemovals=pendingUberRemovals(missingObjects,archived).filter(row=>!config[platform].excludedSourceKeys?.includes(row.sourceKey)).map(row=>({
-          sourceKey:row.sourceKey,kind:row.kind,targetId:row.targetId,
-          name:String(objects.find(old=>old.sourceKey===row.sourceKey)?.sourceName??row.sourceKey),
-          mappings:deliveryMappings.filter(mapping=>mapping.platform===platform&&mapping.kind===row.kind&&mapping.targetId===row.targetId)
-            .map(mapping=>({externalId:mapping.externalId,externalParentId:mapping.externalParentId}))
-        }));
-      Object.assign(payload,{
-        pendingRemovals,
-        ...(manualDemae ? {manualPlatforms:['demae_can']} : {}),
-        ...(platform==='rocket_now'&&config[platform].optionMigrationPolicy?{optionMigrationPolicy:config[platform].optionMigrationPolicy}:{}),
-        authorityState:Object.fromEntries(creationAttempts.filter(row=>row.platform===platform).map(row=>[row.sourceKey,row])),
-        migrationState:Object.fromEntries(migrations.filter(row=>row.platform===platform).map(row=>[row.migration_key,row.state]))
-      });
-      // Do not enqueue unsafe work even if a machine still runs an older Bridge.
-      // Keep the task/identities visible in history with an actionable reason.
-      const pendingError=pendingRemovals.length
-        ?`uber_source_pending_removal:${JSON.stringify(pendingRemovals.map(row=>({sourceKey:row.sourceKey,name:row.name})))}`:'';
+    for(const plan of await preparePublications({source,nodes,archived,sourceObjects,missingObjects,objects,revision})) {
       publicationIndexes.push(statements.length);
-      statements.push(sql`insert into local_bridge_commands(store_id,platform,command_type,idempotency_key,payload,status,last_error) values(${source.store_id},${platform},'publish_menu_changes',${`uber-publish:${source.id}:${revision}:${platform}`},${JSON.stringify(payload)}::jsonb,${pendingError?'failed':'pending'},${pendingError}) on conflict(idempotency_key) do nothing returning status`);
+      statements.push(plan.enqueue);
     }
   }
   statements.push(sql`update menu_uber_sources set publish_config=publish_config-'removalReview',revision=${revision},last_catalog=${JSON.stringify(catalog)}::jsonb,last_content_hash=${hash},missing_keys=${pendingKeys},last_checked_at=now(),last_error='',updated_at=now() where id=${source.id}`);
@@ -358,6 +365,54 @@ async function reconcileUnchangedSource(input:{sourceId:string;commandId:string;
   await sql`update menu_uber_sync_runs set summary=${JSON.stringify(updated)}::jsonb where source_id::text=${input.sourceId}
     and command_id::text=${input.commandId} and revision=${revision}`;
   return updated;
+}
+
+async function preparePublications(input:{
+  source:Record<string,any>; nodes:Node[]; archived:SourceObject[]; sourceObjects:SourceObject[]; missingObjects:SourceObject[];
+  objects:Record<string,any>[]; revision:number; scope?:{storeId:string;token:string;hash:string;expectedCaptureId:string;queuedAt:string}
+}) {
+  const {source,nodes,archived,sourceObjects,missingObjects,objects,revision,scope}=input;
+  const manualDemae=isDemaeManualOnlyConfig(source.publish_config);
+  const plans:Array<{enqueue:ReturnType<typeof sql>}>=[];
+  const deliveryMappings=await sql`select p.platform_key as platform,m.target_type as kind,m.target_id::text as "targetId",m.external_id as "externalId",m.external_parent_id as "externalParentId" from menu_platform_object_mappings m join menu_external_platforms p on p.id=m.external_platform_id where p.brand_id=${source.brand_id} and p.store_id is null and (m.store_id is null or m.store_id=${source.store_id}) and p.platform_key in ('rocket_now','demae_can')`;
+  const config=source.publish_config as Record<string,{merchantId?:string;menuPatternCode?:string;draftPatternCode?:string;draftCarrierItemCode?:string;selectionPolicy?:'strict'|'preserve_native';quarantinedSourceKeys?:string[];excludedSourceKeys?:string[];optionMigrationPolicy?:'preserve_stock';nameAdaptations?:Record<string,UberMenuNameAdaptation>;creationHoldReleases?:unknown}>;
+  const [creationAttempts,migrations]=await Promise.all([
+    sql`select platform,source_key as "sourceKey",status,external_id as "externalId",external_parent_id as "externalParentId" from menu_uber_creation_attempts where source_id=${source.id}`,
+    sql`select platform,migration_key,state from menu_uber_option_migrations where source_id=${source.id}`
+  ]);
+  const retired: UberPublicationNode[]=[...archived,...(scope ? [] : sourceObjects.filter(row=>row.archived && !nodes.some(node=>node.sourceKey===row.sourceKey || (node.kind===row.kind && node.targetId===row.targetId))))].map(row=>({...row,name:'',displayNames:{},price:null,uberPrice:null,description:'',imageUrl:'',sortOrder:0,parentId:null,payload:{},archived:true}));
+  for(const platform of ['rocket_now','demae_can'] as const) {
+    if (platform === 'demae_can' && manualDemae) continue;
+    if(!config?.[platform]?.merchantId || (platform==='demae_can' && !config[platform]?.menuPatternCode)) throw new Error(`uber_publish_store_not_configured:${platform}`);
+    const platformMappings=deliveryMappings.filter(row=>row.platform===platform) as UberPublicationMapping[];
+    const creationHoldReleases=await loadVerifiedCreationHoldReleases({sourceId:String(source.id),storeId:String(source.store_id),platform,merchantId:config[platform].merchantId!,
+      releases:config[platform].creationHoldReleases,nodes:[...nodes,...retired],mappings:platformMappings});
+    const payload=buildUberPublication({creationHoldReleases,nameAdaptations:config[platform].nameAdaptations,sourceId:String(source.id),brandId:String(source.brand_id),storeId:String(source.store_id),revision,platform,merchantId:config[platform].merchantId!,menuPatternCode:config[platform].menuPatternCode,draftPatternCode:config[platform].draftPatternCode,draftCarrierItemCode:config[platform].draftCarrierItemCode,selectionPolicy:config[platform].selectionPolicy,quarantinedSourceKeys:config[platform].quarantinedSourceKeys,excludedSourceKeys:config[platform].excludedSourceKeys,nodes:[...nodes,...retired],mappings:platformMappings,creationIdentities:creationAttempts.filter(row=>row.platform===platform).map(row=>({sourceKey:String(row.sourceKey),status:String(row.status),externalId:String(row.externalId),externalParentId:String(row.externalParentId)}))});
+    const pendingRemovals=pendingUberRemovals(missingObjects,archived).filter(row=>!config[platform].excludedSourceKeys?.includes(row.sourceKey)).map(row=>({
+        sourceKey:row.sourceKey,kind:row.kind,targetId:row.targetId,
+        name:String(objects.find(old=>old.sourceKey===row.sourceKey)?.sourceName??row.sourceKey),
+        mappings:deliveryMappings.filter(mapping=>mapping.platform===platform&&mapping.kind===row.kind&&mapping.targetId===row.targetId)
+          .map(mapping=>({externalId:mapping.externalId,externalParentId:mapping.externalParentId}))
+      }));
+    Object.assign(payload,{
+      pendingRemovals,
+      ...(scope ? {storePublication:scope} : {}),
+      ...(manualDemae ? {manualPlatforms:['demae_can']} : {}),
+      ...(platform==='rocket_now'&&config[platform].optionMigrationPolicy?{optionMigrationPolicy:config[platform].optionMigrationPolicy}:{}),
+      authorityState:Object.fromEntries(creationAttempts.filter(row=>row.platform===platform).map(row=>[row.sourceKey,row])),
+      migrationState:Object.fromEntries(migrations.filter(row=>row.platform===platform).map(row=>[row.migration_key,row.state]))
+    });
+    // Do not enqueue unsafe work even if a machine still runs an older Bridge.
+    // Keep the task/identities visible in history with an actionable reason.
+    const pendingError=pendingRemovals.length
+      ?`uber_source_pending_removal:${JSON.stringify(pendingRemovals.map(row=>({sourceKey:row.sourceKey,name:row.name})))}`:'';
+    if (scope && pendingError) throw Error('uber_store_publication_unconfirmed_retirement');
+    const key=scope ? `uber-store-publish:${scope.expectedCaptureId}:${platform}` : `uber-publish:${source.id}:${revision}:${platform}`;
+    plans.push({enqueue:sql`insert into local_bridge_commands(store_id,platform,command_type,idempotency_key,payload,status,last_error)
+      values(${source.store_id},${platform},'publish_menu_changes',${key},${JSON.stringify(payload)}::jsonb,
+        ${pendingError?'failed':'pending'},${pendingError}) on conflict(idempotency_key) do nothing returning status`});
+  }
+  return plans;
 }
 
 export async function scheduleUberSourceScans(storeId?: string) {

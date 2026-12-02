@@ -8,6 +8,13 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 
 ## 当前工作
 
+### 2026-12-02 · 清水店 Uber 限定门店同步
+
+- **范围**　清水店的审核只发布到清水店 Rocket Now 和出前館。两店共用的 まぁ麻 菜单、POS、Web 预约保留共用版本。出前館继续由东京 VPS 执行并校验公开配送价，现有库存保护继续适用。
+- **实现**　OS 审核绑定门店和最新 Uber 完整快照。重新读取一致后才发给两家平台，领取和回执也验证同一审批。主要入口为 `app/api/menus/uber-source/route.ts`、`app/os/menus/UberSourcePanel.tsx`、`lib/uber-menu-source-sync.ts` 和 `lib/uber-store-publication.ts`。无需数据库迁移或更新 Bridge 安装包。
+- **验证**　从 GitHub main `24c5f9b` 独立检出。PGlite 中模拟审核、重新读取、两个命令和共用菜单保持原样，共 102 项测试通过。日文、简体中文和繁体中文界面以桌面、平板和手机尺寸验证，隔离环境 webpack 生产构建通过。
+- **上线验收**　发布代码前已核对生产共享菜单仍为第 84 版、48 条待审。上线后按正常 OS 入口提交清水店审核，确认 Uber 复读和两平台独立回执，记录全部完成或平台保留待核对的范围。
+
 ### 2026-12-01 · Codex 与 Antigravity 交接
 
 根目录的 [AGENTS.md](AGENTS.md#conversation-handoff-for-codex-and-antigravity) 和本文件是两个工具共用的交接入口。已核对文档链接和下方样品在桌面工作树中的调试入口。下次切换工具时，打开对应工作树，新对话从本文件恢复。

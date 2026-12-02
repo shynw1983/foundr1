@@ -1,3 +1,4 @@
+import {storeMenuPublicationScopeSql} from './uber-store-publication';
 import { randomUUID } from 'node:crypto';
 import { sql } from './db.ts';
 import { shimizuDemaeOrderGroup, shimizuDemaeOrderSource } from './demae-order-only-references.ts';
@@ -170,7 +171,11 @@ export function mayClaimDemaeVpsSql(storeId: string, deviceId: string, capable: 
       and local_bridge_commands.payload->>'selectionPolicy'=${scope.selectionPolicy}
       and exists(select 1 from menu_uber_sources s where s.id::text=${scope.sourceId}
         and s.revision::text=local_bridge_commands.payload->>'revision'
-        and nullif(s.publish_config->'removalReview','null'::jsonb) is null)
+        and (
+          not (local_bridge_commands.payload ? 'storePublication')
+            and nullif(s.publish_config->'removalReview','null'::jsonb) is null
+          or ${storeMenuPublicationScopeSql(sql,{source:sql`s`,command:sql`local_bridge_commands`})}
+        ))
     ))
   )`;
 }

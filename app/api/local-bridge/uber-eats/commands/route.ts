@@ -1,3 +1,4 @@
+import { storeMenuPublicationCommandCurrentSql } from "../../../../../lib/uber-store-publication";
 import { COMPETITOR_BRIDGE_SCHEDULE_MODULE } from "../../../../../lib/module-settings";
 import { sql } from "../../../../../lib/db";
 import { after } from "next/server";
@@ -27,6 +28,7 @@ import { authorizeLocalBridge } from "../../../../../lib/local-bridge-auth";
 import { annotateTraffic, withTrafficDiagnostics } from "../../../../../lib/foundr1-traffic-diagnostics";
 import { applyCompetitorBridgeSnapshot } from "../../../../../lib/competitor-bridge-snapshot";
 import {
+  publishBridgeCommandAvailable,
   publishBridgeCommandUpdated,
   publishBridgeInventoryUpdated
 } from "../../../../../lib/local-bridge-realtime";
@@ -648,6 +650,8 @@ async function handleGet(request: Request) {
           where route.store_id = local_bridge_commands.store_id and route.platform = local_bridge_commands.platform
         ), not ${authorization.isVps} and command_type <> 'bridge_read_probe'))
         and status = 'pending'
+        and (command_type<>'publish_menu_changes' or not (payload ? 'storePublication')
+        or (${storeMenuPublicationCommandCurrentSql(sql)} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
         and (command_type <> ${demaeMenuOrderCommand} or (attempts=0 and ${isDemaeMenuOrderClaimWindowSql()} and not exists (
           select 1 from local_bridge_commands concurrent
           where concurrent.store_id=local_bridge_commands.store_id and concurrent.platform='demae_can'
@@ -841,6 +845,8 @@ async function handlePost(request: Request) {
         then case when (payload->>'manualRetryAt')::timestamptz between created_at and now()
           then (payload->>'manualRetryAt')::timestamptz else null end
         else null end) + interval '2 hours' > now()
+      and (command_type<>'publish_menu_changes' or not (payload ? 'storePublication')
+        or (${storeMenuPublicationCommandCurrentSql(sql)} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
       and (
         ${authorization.deviceId} = ''
         or claimed_by_device_id::text = ${authorization.deviceId}
@@ -1112,8 +1118,10 @@ async function handlePost(request: Request) {
     if (!authorization.isDesktop || commandRows[0].platform !== 'uber_eats') return Response.json({error:'Desktop Uber source required.'},{status:403});
     try {
       const snapshot = result.snapshot as Record<string, unknown>;
-      result.sourceImport = await ingestUberMenuSource({sourceId:String(commandPayload.sourceId),commandId,storeId:authorization.storeId,catalog:snapshot?.sourceCatalog});
-      await publishPublicMenuUpdatedEvent(authorization.storeId).catch(()=>undefined);
+      const imported=await ingestUberMenuSource({sourceId:String(commandPayload.sourceId),commandId,storeId:authorization.storeId,catalog:snapshot?.sourceCatalog});
+      result.sourceImport=imported;
+      if(!(imported as Record<string,unknown>).removalApprovalRequired)
+        await publishPublicMenuUpdatedEvent(authorization.storeId).catch(()=>undefined);
     } catch (failure) {
       const detail = failure instanceof Error ? failure.message : 'uber_source_import_failed';
       await sql`update menu_uber_sources set last_error=${detail},updated_at=now() where id::text=${String(commandPayload.sourceId)} and store_id::text=${authorization.storeId}`;
@@ -1127,7 +1135,7 @@ async function handlePost(request: Request) {
     result.demaeVpsFailure=outcome.evidence;
   }
   let nameAdapted=false;
-  if(status==='failed'&&!isDemaeVps&&commandPayload.authoritativePublication===true&&authorization.isDesktop
+  if(status==='failed'&&!isDemaeVps&&!commandPayload.storePublication&&commandPayload.authoritativePublication===true&&authorization.isDesktop
     &&Number(commandRows[0].attempts)<3&&findRejectedMenuNameTargets(commandPayload,error).length) {
     const {adaptRejectedUberMenuName,MenuNameAdaptationConflict,MenuNameAdaptationFailure}=await import('../../../../../lib/uber-menu-name-adaptation-store');
     try {
@@ -1230,6 +1238,8 @@ async function handlePost(request: Request) {
   `;
   if (!rows[0]) return Response.json({ error: "Command is no longer claimable." }, { status: 409 });
   if (isDemaeOrder && "lastError" in rows[0]) error=String(rows[0].lastError);
+  if(authoritativeCapture && rows[0].status==='succeeded' && (result.sourceImport as Record<string,unknown>|undefined)?.storePublication)
+    await publishBridgeCommandAvailable(authorization.storeId).catch(()=>undefined);
   if (isDemaeVps && rows[0].status === 'failed') {
     after(() => notifyDemaeVpsFallback(authorization.storeId,commandId)
       .catch(() => console.error('demae_vps_fallback_notification_failed',commandId)));
@@ -1278,7 +1288,7 @@ async function handlePost(request: Request) {
       ? commandRows[0].payload as Record<string, unknown>
       : {};
     if (String(rows[0].status) === "succeeded") {
-      await applyMenuPublishResult({
+      if(!payload.storePublication)await applyMenuPublishResult({
         commandId,
         storeId: authorization.storeId,
         platform: String(rows[0].platform ?? commandRows[0].platform ?? ""),

@@ -1,3 +1,4 @@
+import type {StoreMenuPublicationApproval} from './uber-store-publication.ts';
 import { createHash } from 'node:crypto';
 
 export type UberSourceEntity = {
@@ -126,6 +127,7 @@ export type UberRemovalReview = {
   token: string; revision: number; hash: string; observedAt: string;
   targets: {key: string; name: string}[];
   approvedBy?: string; approvedAt?: string;
+  storePublication?: StoreMenuPublicationApproval;
 };
 
 export function matchesUberRemovalReview(review: UberRemovalReview | undefined, revision: number, hash: string, targets: UberRemovalReview['targets']) {
