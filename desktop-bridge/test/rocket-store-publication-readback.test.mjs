@@ -94,6 +94,7 @@ test('readback-only targets require the exact Rocket scope and a mapped archived
   ({payload})=>{payload.sourceId='another-source';},
   ({payload,driver})=>{payload.platformKey=driver.platform='demae_can';},
   ({payload,driver})=>{payload.merchantId=driver.merchantId='9999';},
+  ({payload})=>{payload.targets[4].readbackOnly='true';},
   ({payload})=>{payload.targets[4].kind='option';},
   ({payload})=>{payload.targets[4].archived=false;},
   ({payload})=>{payload.targets[4].quarantined=true;},

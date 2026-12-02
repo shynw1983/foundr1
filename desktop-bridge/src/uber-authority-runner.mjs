@@ -44,7 +44,7 @@ export function validateAuthorityCommand(payload,platform,merchantId) {
       ||!['category','option_group','item','option'].includes(target.kind)
       ||!Array.isArray(target.mappings)||!/^FS[0-9a-f]{14}$/.test(target.marker))throw Error('uber_authority_target_invalid');
     keys.add(target.sourceKey);
-    if(target.readbackOnly===true&&(!isScopedRocketPublication(payload)||target.kind!=='item'
+    if(Object.hasOwn(target,'readbackOnly')&&(target.readbackOnly!==true||!isScopedRocketPublication(payload)||target.kind!=='item'
       ||target.archived!==true||target.quarantined||!target.mappings.length
       ||!target.mappings.every(validReadbackMapping)))throw Error('uber_authority_readback_target_invalid');
     if(!target.archived&&['item','option'].includes(target.kind)&&(!Number.isSafeInteger(target.price)||target.price<0))throw Error('uber_authority_price_invalid');
