@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { storeMenuPublicationEnabled, storeMenuPublicationRequired, storeMenuPublicationScopeSql } from '../../../../lib/uber-store-publication';
+import { rocketStorePublicationTimeoutRetrySql, storeMenuPublicationEnabled, storeMenuPublicationRequired, storeMenuPublicationScopeSql } from '../../../../lib/uber-store-publication';
 import { requireMasterOsSession } from '../../../../lib/api-auth';
 import { sql } from '../../../../lib/db';
+import { lockBridgeExecutionRoute } from '../../../../lib/bridge-execution-route';
 import { demaeManualOnlyError, isDemaeManualOnly } from '../../../../lib/bridge-manual-platform';
-import { demaeVpsScope, hasDemaeVpsFullPolicy } from '../../../../lib/demae-vps-execution';
+import { demaeVpsScope, hasDemaeVpsFullPolicy, mayRetryScopedDemaeLoginSql } from '../../../../lib/demae-vps-execution';
 import { demaeMenuOrderCommand, demaeMenuOrderScope, tokyoDemaeOrderDeviceId } from '../../../../lib/demae-menu-order-command';
 import { scheduleUberSourceScans } from '../../../../lib/uber-menu-source-sync';
 import { nextMenuCheck, menuSyncIssue, menuSyncIssueContext } from '../../../../lib/menu-sync-status';
@@ -21,6 +22,23 @@ type OrderPlanRow = {
   blockedScopes?: Array<{sourceKey?: string; name?: string; partial?: boolean}>;
   targets?: Array<{id: string; sourceKey: string; orderFingerprint: string}>;
 };
+
+function mayRetryScopedRocketGroupSql() {
+  const command=sql`local_bridge_commands`;
+  return sql`(
+    ${rocketStorePublicationTimeoutRetrySql(sql,command)}
+    and exists (select 1 from menu_uber_sources s
+      where ${storeMenuPublicationScopeSql(sql,{source:sql`s`,command})})
+    and not exists (
+      select 1 from local_bridge_commands other where other.store_id=${command}.store_id and other.id<>${command}.id
+        and ((other.status in ('pending','processing') and (other.platform='rocket_now'
+          or other.payload->>'sourceId'=${command}.payload->>'sourceId'))
+          or (other.platform='rocket_now' and other.command_type='publish_menu_changes'
+            and other.payload->>'sourceId'=${command}.payload->>'sourceId'
+            and (other.created_at,other.id)>(${command}.created_at,${command}.id)))
+    )
+  )`;
+}
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -114,6 +132,12 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
   }
   const history = sources.length ? await sql`select id::text,platform,status,created_at,updated_at,last_error,attempts,available_at,payload->>'revision' as revision,result->'progress'->>'phase' as phase,result->'progress' as progress,payload->'manualRetryHistory' as retries,
     payload->'storePublication'->>'expectedCaptureId' as "storePublicationCaptureId",
+    case when platform='demae_can' and status='failed' and
+      ${demaeVpsFull ? mayRetryScopedDemaeLoginSql(String(sourceRow.store_id)) : sql`false`}
+      then 'demae_login_cooldown'
+      when platform='rocket_now' and status='failed' and
+        ${storeMenuPublicationRequired(sourceRow) ? mayRetryScopedRocketGroupSql() : sql`false`}
+      then 'rocket_group_timeout' end as "scopedRetry",
     case when platform='demae_can' and status='succeeded' then (
       select jsonb_agg(jsonb_build_object('sourceKey',held.key,'reason',held.reason,'name',target->>'name') order by target->>'name',held.key)
       from (
@@ -262,6 +286,34 @@ export async function POST(request: Request) {
     return rows.length?Response.json({approved:true}):Response.json({error:'確認対象が変わりました。状態を更新してください。'},{status:409});
   }
   if(body.action==='scan') return Response.json(await scheduleUberSourceScans(sources[0].store_id));
+  if(body.action==='retry-demae-vps'||body.action==='retry-rocket-vps') {
+    const source=sources[0];
+    const recovery=body.action==='retry-rocket-vps' ? mayRetryScopedRocketGroupSql()
+      : mayRetryScopedDemaeLoginSql(String(source.store_id));
+    const declined=()=>Response.json({error:body.language==='zh'||body.language==='zh-Hans'
+      ?'这笔任务目前无法交由东京 VPS 重试。请刷新同步状态。'
+      :body.language==='zh-Hant'?'這筆任務目前無法交由東京 VPS 重試。請重新整理同步狀態。'
+        :'この同期は現在東京 VPS で再試行できません。同期状態を更新してください。'},{status:409});
+    if (source.id!==demaeVpsScope.sourceId || source.store_id!==demaeVpsScope.storeId ||
+      body.storeId!==source.store_id || typeof body.jobId!=='string' ||
+      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.jobId)) return declined();
+    const [,,rows]=await sql.transaction([
+      lockBridgeExecutionRoute(String(source.store_id)),
+      sql`select lock_menu_uber_revision(${source.id},${source.revision})`,
+      sql`update local_bridge_commands set status='pending',available_at=now(),completed_at=null,claimed_at=null,
+        attempts=0,claimed_by_device_id=null,claim_expires_at=null,last_error='',updated_at=now(),result='{}'::jsonb,
+        payload=payload||jsonb_build_object('manualRetryAt',now())
+          ||case when ${body.action==='retry-rocket-vps'} then jsonb_build_object('scopedRocketGroupRetryAt',now()) else '{}'::jsonb end
+        where id::text=${body.jobId} and ${recovery}
+        returning id::text,platform`,
+    ]).catch(error=>{
+      if(error instanceof Error&&error.message.includes('uber_source_revision_conflict'))return [[],[],[]];
+      throw error;
+    });
+    if(!rows.length)return declined();
+    await publishBridgeCommandAvailable(String(source.store_id)).catch(()=>undefined);
+    return Response.json({queued:1,blocked:[],jobs:rows});
+  }
   if(body.action==='retry') {
     const source=sources[0],id=typeof body.jobId==='string'?body.jobId.trim():'';
     const language=typeof body.language==='string'?body.language:'ja';

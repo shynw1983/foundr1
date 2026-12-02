@@ -237,6 +237,38 @@ export function noUnresolvedDemaeVpsWriteSql() {
   )`;
 }
 
+export function mayRetryScopedDemaeLoginSql(storeId: string) {
+  const command=sql`local_bridge_commands`;
+  // The runtime still enforces its persisted merchant login cooldown.
+  return sql`(
+    ${command}.store_id::text=${storeId} and ${command}.platform='demae_can'
+    and ${command}.command_type='publish_menu_changes' and ${command}.status='failed'
+    and ${command}.last_error=${demaeVpsConfirmedFailed}
+    and ${command}.result->'demaeVpsFailure'->'version'='1'::jsonb
+    and ${command}.result->'demaeVpsFailure'->>'state'='confirmed_failed'
+    and ${command}.result->'demaeVpsFailure'->>'reason'='demae_can_login_cooldown'
+    and not (${command}.result ? 'demaeVpsWriteGrantedAt')
+    and ${command}.claimed_by_device_id::text=${shimizuDemaeVpsDeviceId}
+    and ${command}.attempts>0 and ${command}.claimed_at is not null and ${command}.claim_expires_at is null
+    and ${command}.completed_at between now()-interval '24 hours' and now()-interval '1 minute'
+    and coalesce(${command}.payload->'pendingRemovals','[]'::jsonb)='[]'::jsonb
+    and ${command}.payload ? 'storePublication'
+    and ${mayClaimDemaeVpsSql(storeId,shimizuDemaeVpsDeviceId,true)}
+    and ${noUnresolvedDemaeVpsWriteSql()}
+    and not exists (
+      select 1 from local_bridge_commands other
+      where other.store_id=${command}.store_id and other.id<>${command}.id
+        and (
+          other.status in ('pending','processing')
+            and (other.platform='demae_can' or other.payload->>'sourceId'=${command}.payload->>'sourceId')
+          or other.platform='demae_can' and other.command_type='publish_menu_changes'
+            and other.payload->>'sourceId'=${command}.payload->>'sourceId'
+            and (other.created_at,other.id)>(${command}.created_at,${command}.id)
+        )
+    )
+  )`;
+}
+
 export function demaeVpsFailure(error: string, value: unknown, granted: boolean) {
   const evidence = record(value);
   const confirmed = !granted && error === demaeVpsConfirmedFailed && evidence.version === demaeFullVersion

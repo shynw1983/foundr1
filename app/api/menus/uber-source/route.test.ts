@@ -5,14 +5,27 @@ import test from 'node:test';
 import ts from 'typescript';
 import {menuSyncIssue,menuSyncIssueContext,nextMenuCheck} from '../../../../lib/menu-sync-status.ts';
 import {projectMenuSyncProgress} from '../../../../lib/menu-sync-progress.ts';
-import {shimizuDemaeOrderSource} from '../../../../lib/demae-order-only-references.ts';
+import {shimizuDemaeOrderGroup,shimizuDemaeOrderSource} from '../../../../lib/demae-order-only-references.ts';
 import {rocketMenuOrderScope} from '../../../../lib/rocket-menu-order-plan.ts';
 import * as storePublication from '../../../../lib/uber-store-publication.ts';
 
 // Execute the real handlers with isolated dependency boundaries. No Next
 // session, database connection, Bridge command or AI provider is contacted.
-const source=await readFile(new URL('./route.ts',import.meta.url),'utf8');
-const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+async function compile(path:string) {
+  const source=await readFile(new URL(path,import.meta.url),'utf8');
+  return ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+}
+const [compiled,demaeCompiled,routeLockCompiled]=await Promise.all([
+  compile('./route.ts'),compile('../../../../lib/demae-vps-execution.ts'),compile('../../../../lib/bridge-execution-route.ts')
+]);
+function load(compiled:string,dependencies:Record<string,unknown>) {
+  const exported:Record<string,unknown>={};
+  new Function('require','exports','module',compiled)((name:string)=>{
+    assert.ok(Object.hasOwn(dependencies,name),`unexpected dependency ${name}`);
+    return dependencies[name];
+  },exported,{exports:exported});
+  return exported;
+}
 const currentSource={id:'source-id',store_id:'store-id',revision:38};
 const fullDemaePolicy={manualOnly:false,vpsFull:{version:1,deviceId:'aacb9146-27e3-45cc-a0f6-102a7d99fb28'}};
 class AdaptationConflict extends Error {}
@@ -43,9 +56,22 @@ function handlers(options:Options={}) {
     if(text.startsWith('select c.platform,c.last_error'))return options.failures??[];
     throw new Error(`Unexpected test query: ${text}`);
   };
-  const sql=Object.assign((strings:TemplateStringsArray,...values:unknown[])=>{
-    const text=strings.map((part,index)=>part+(index<values.length?`$${index+1}`:'')).join('').replace(/\s+/g,' ').trim();
+  const fragments=new WeakSet<object>();
+  const sql=Object.assign((strings:TemplateStringsArray,...interpolations:unknown[])=>{
+    const values:unknown[]=[];
+    const text=strings.map((part,index)=>{
+      if(index>=interpolations.length)return part;
+      const value=interpolations[index];
+      if(typeof value==='object'&&value&&fragments.has(value)){
+        const fragment=value as Query;
+        const offset=values.length;
+        values.push(...fragment.values);
+        return part+fragment.text.replace(/\$(\d+)/g,(_match,id)=>`$${offset+Number(id)}`);
+      }
+      return part+`$${values.push(value)}`;
+    }).join('').replace(/\s+/g,' ').trim();
     const query={text,values};
+    fragments.add(query);
     queries.push(query);
     return Object.assign(query,{then(resolve:(rows:QueryRows)=>unknown,reject:(reason:unknown)=>unknown){
       return execute(query).then(resolve,reject);
@@ -54,13 +80,17 @@ function handlers(options:Options={}) {
     assert.ok(options.transact,'this fixture did not expect a transaction');
     return options.transact(statements);
   }});
+  const executionLock=load(routeLockCompiled,{'./db':{sql}});
+  const demaeExecution=load(demaeCompiled,{'node:crypto':{randomUUID},'./db.ts':{sql},
+    './demae-order-only-references.ts':{shimizuDemaeOrderGroup,shimizuDemaeOrderSource},
+    './uber-store-publication':storePublication,'./bridge-execution-route':executionLock,
+    './android-menu-publication':{}});
   const dependencies:Record<string,unknown>={
     'node:crypto':{randomUUID},
     '../../../../lib/api-auth':{requireMasterOsSession:async()=>options.authorized===false?null:{id:'operator-id',role:'owner'}},
     '../../../../lib/bridge-manual-platform':{isDemaeManualOnly:async()=>false},
-    '../../../../lib/demae-vps-execution':{demaeVpsScope:shimizuDemaeOrderSource,
-      hasDemaeVpsFullPolicy:(policy:typeof fullDemaePolicy)=>policy?.manualOnly===false &&
-        policy.vpsFull?.version===fullDemaePolicy.vpsFull.version && policy.vpsFull?.deviceId===fullDemaePolicy.vpsFull.deviceId},
+    '../../../../lib/demae-vps-execution':demaeExecution,
+    '../../../../lib/bridge-execution-route':executionLock,
     '../../../../lib/demae-menu-order-command':{demaeMenuOrderScope:()=>null},
     '../../../../lib/menu-sync-progress':{projectMenuSyncProgress},
     '../../../../lib/uber-store-publication':storePublication,
@@ -80,11 +110,7 @@ function handlers(options:Options={}) {
     '../../../../lib/uber-menu-name-adaptation-store':{MenuNameAdaptationConflict:AdaptationConflict,
       adaptRejectedUberMenuName:async(input:Record<string,unknown>)=>{adaptations.push(input);return options.adapt?options.adapt(input):false;}}
   };
-  const exported:Record<string,unknown>={};
-  new Function('require','exports','module',compiled)((name:string)=>{
-    assert.ok(Object.hasOwn(dependencies,name),`unexpected dependency ${name}`);
-    return dependencies[name];
-  },exported,{exports:exported});
+  const exported=load(compiled,dependencies);
   return {get:exported.GET as (request:Request)=>Promise<Response>,post:exported.POST as (request:Request)=>Promise<Response>,queries,adaptations,reconciliations,signals};
 }
 
@@ -227,18 +253,20 @@ const sqlTestOptions={skip:!process.env.PGLITE_MODULE&&'set PGLITE_MODULE for is
 async function getFixture(scoped=false) {
   const {PGlite}=await import(process.env.PGLITE_MODULE!);
   const db=new PGlite();
+  const idType=scoped?'uuid':'text';
   await db.exec(`
-    create table stores(id text primary key,name text);
-    create table menu_uber_sources(id text primary key,brand_id text,store_id text,uber_store_uuid text,enabled boolean,auto_publish boolean,revision integer,last_checked_at timestamptz,last_error text,publish_config jsonb not null default '{}',updated_at timestamptz);
-    create function lock_menu_uber_revision(source_uuid text, expected_revision integer) returns void language plpgsql as $$
+    create table stores(id ${idType} primary key,name text);
+    create table menu_uber_sources(id ${idType} primary key,brand_id text,store_id ${idType},uber_store_uuid text,enabled boolean,auto_publish boolean,revision integer,last_checked_at timestamptz,last_error text,publish_config jsonb not null default '{}',updated_at timestamptz);
+    create function lock_menu_uber_revision(source_uuid ${idType}, expected_revision integer) returns void language plpgsql as $$
     begin
       perform 1 from menu_uber_sources where id=source_uuid and enabled and revision=expected_revision for update;
       if not found then raise exception 'uber_source_revision_conflict'; end if;
     end $$;
-    create table menu_uber_sync_runs(id text,source_id text,command_id text,revision integer,summary jsonb,created_at timestamptz);
-    create table local_bridge_commands(id text primary key,store_id text,platform text,command_type text,status text default 'pending',idempotency_key text unique,payload jsonb,result jsonb,created_at timestamptz,updated_at timestamptz,completed_at timestamptz,last_error text default '',attempts integer default 0,available_at timestamptz default now());
-    create table local_bridge_devices(store_id text,platform text,last_seen_at timestamptz,is_enabled boolean);
-    create table menu_uber_objects(source_id text,target_id text,kind text,price_mode text,last_uber_price numeric,archived boolean);
+    create table menu_uber_sync_runs(id text,source_id ${idType},command_id ${idType},revision integer,summary jsonb,created_at timestamptz);
+    create table local_bridge_commands(id ${idType} primary key,store_id ${idType},platform text,command_type text,status text default 'pending',idempotency_key text unique,payload jsonb,result jsonb,created_at timestamptz,updated_at timestamptz,completed_at timestamptz,last_error text default '',attempts integer default 0,available_at timestamptz default now(),claimed_by_device_id ${idType},claimed_at timestamptz,claim_expires_at timestamptz);
+    create table local_bridge_devices(id ${idType},store_id ${idType},platform text,last_seen_at timestamptz,is_enabled boolean,health_status jsonb);
+    create table local_bridge_execution_routes(store_id ${idType},platform text,device_id ${idType},probe_command_id ${idType},execution_enabled boolean);
+    create table menu_uber_objects(source_id ${idType},target_id text,kind text,price_mode text,last_uber_price numeric,archived boolean);
     create table menu_catalog_items(id text,name text,base_price numeric);
     create table menu_options(id text,name text,price_delta numeric);
   `);
@@ -248,7 +276,7 @@ async function getFixture(scoped=false) {
   const config=scoped ? {
     rocket_now:{merchantId:rocketMenuOrderScope.merchantId},
     demae_can:{merchantId:shimizuDemaeOrderSource.merchantId,menuPatternCode:shimizuDemaeOrderSource.menuPatternCode,
-      selectionPolicy:shimizuDemaeOrderSource.selectionPolicy,...fullDemaePolicy},
+      draftPatternCode:'0001',selectionPolicy:shimizuDemaeOrderSource.selectionPolicy,autoOrder:{shopId:shimizuDemaeOrderGroup.shopId},...fullDemaePolicy},
     removalReview:review
   } : {};
   await db.query('insert into stores(id,name) values($1,$2)',[source.store_id,'Test store']);
@@ -261,7 +289,7 @@ async function getFixture(scoped=false) {
       return rows;
     })});
   const add=async(patch:Record<string,unknown>)=>{
-    const row={id:'menu-rocket',storeId:source.store_id,platform:'rocket_now',type:'publish_menu_changes',status:'succeeded',
+    const row={id:scoped?randomUUID():'menu-rocket',storeId:source.store_id,platform:'rocket_now',type:'publish_menu_changes',status:'succeeded',
       payload:{sourceId:source.id,revision:38,authoritativePublication:true},createdAt:'2026-10-06T00:00:00Z',completedAt:'2026-10-06T00:01:00Z',
       result:{progress:{phase:'relationships',targetName:'Synthetic menu target'}},...patch};
     await db.query('insert into local_bridge_commands(id,store_id,platform,command_type,status,payload,result,created_at,updated_at,completed_at) values($1,$2,$3,$4,$5,$6,$7,$8,$8,$9)',
@@ -384,12 +412,13 @@ test('store-scoped approval rejects stale tokens, foreign stores, and active wor
     assert.equal((await f.state()).source.storeOnlyRemovalEnabled,false);
     assert.equal((await f.h.post(request(approval))).status,409);
     await f.db.exec(`update menu_uber_sources set publish_config=jsonb_set(publish_config,'{demae_can,manualOnly}','false')`);
-    await f.add({id:'active-rocket',status:'processing',payload:{sourceId:f.source.id,revision:f.review.revision}});
+    const activeId=randomUUID();
+    await f.add({id:activeId,status:'processing',payload:{sourceId:f.source.id,revision:f.review.revision}});
     assert.equal((await f.h.post(request(approval))).status,409);
     const {rows:[current]}=await f.db.query('select revision,publish_config from menu_uber_sources');
     assert.equal(current.revision,f.review.revision);
     assert.deepEqual(current.publish_config.removalReview,f.review);
-    assert.deepEqual((await f.db.query('select id from local_bridge_commands')).rows,[{id:'active-rocket'}]);
+    assert.deepEqual((await f.db.query('select id from local_bridge_commands')).rows,[{id:activeId}]);
     assert.deepEqual(f.h.signals,[]);
   }finally {await f.db.close();}
 });
@@ -405,19 +434,137 @@ test('scoped rebuild requires both exact platform tasks to have stopped before w
     await f.db.query("update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview,storePublication,queuedAt}',to_jsonb(now()))");
     const payload={sourceId:f.source.id,revision:39,authoritativePublication:true,
       storePublication:{token:f.review.token,expectedCaptureId:capture.id}};
-    await f.add({id:'rocket-stop',status:'failed',payload});
-    await f.add({id:'demae-stop',platform:'demae_can',status:'failed',payload,
+    const rocketId=randomUUID(),demaeId=randomUUID();
+    await f.add({id:rocketId,status:'failed',payload});
+    await f.add({id:demaeId,platform:'demae_can',status:'failed',payload,
       result:{demaeVpsFailure:{state:'confirmed_failed'},demaeVpsWriteGrantedAt:'old-grant'}});
-    await f.db.query("update local_bridge_commands set last_error=case platform when 'rocket_now' then 'uber_authority_preflight_blocked:2' else 'demae_vps_confirmed_failed' end where id in ('rocket-stop','demae-stop')");
+    await f.db.query("update local_bridge_commands set last_error=case platform when 'rocket_now' then 'uber_authority_preflight_blocked:2' else 'demae_vps_confirmed_failed' end where id in ($1,$2)",[rocketId,demaeId]);
     assert.equal((await f.h.post(request(approval))).status,409,'a write grant cannot be replayed');
-    await f.db.query("update local_bridge_commands set result=result-'demaeVpsWriteGrantedAt',status='succeeded' where id='demae-stop'");
+    await f.db.query("update local_bridge_commands set result=result-'demaeVpsWriteGrantedAt',status='succeeded' where id=$1",[demaeId]);
     assert.equal((await f.h.post(request(approval))).status,409,'a completed sibling is not rebuilt');
-    await f.db.query("update local_bridge_commands set status='failed' where id='demae-stop'");
+    await f.db.query("update local_bridge_commands set status='failed' where id=$1",[demaeId]);
     assert.equal((await f.state()).source.removalReview.storePublication.preflightFailed,true);
     assert.equal((await f.h.post(request(approval))).status,200);
     const {rows:[updated]}=await f.db.query("select publish_config->'removalReview'->'storePublication' as approval from menu_uber_sources");
     assert.notEqual(updated.approval.expectedCaptureId,capture.id);
     assert.equal(updated.approval.queuedAt,undefined);
     assert.equal((await f.h.post(request(approval))).status,409,'rebuild reserves one capture');
+  }finally{await f.db.close();}
+});
+
+async function addDemaeCooldown(f:Awaited<ReturnType<typeof getFixture>>) {
+  const captureId=randomUUID(),probeId=randomUUID(),jobId=randomUUID(),rocketId=randomUUID();
+  const deviceId=fullDemaePolicy.vpsFull.deviceId;
+  const merchant=shimizuDemaeOrderSource;
+  const nativeAccount={merchantId:merchant.merchantId,menuPatternCode:merchant.menuPatternCode,draftPatternCode:'0001'};
+  const approval={storeId:f.source.store_id,expectedCaptureId:captureId,approvedAt:new Date().toISOString(),
+    approvedBy:'operator-id',queuedAt:new Date().toISOString()};
+  const payload={...nativeAccount,selectionPolicy:merchant.selectionPolicy,sourceId:f.source.id,brandId:'brand-id',
+    storeId:f.source.store_id,platformKey:'demae_can',revision:f.review.revision,authoritativePublication:true,
+    storePublication:{storeId:approval.storeId,expectedCaptureId:captureId,queuedAt:approval.queuedAt,
+      token:f.review.token,hash:f.review.hash},targets:[]};
+  const cooldownFailure={version:1,state:'confirmed_failed',reason:'demae_can_login_cooldown'};
+  await f.db.query("update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview,storePublication}',$1)",[JSON.stringify(approval)]);
+  await f.add({id:captureId,platform:'uber_eats',type:'capture_menu_snapshot',
+    payload:{sourceId:f.source.id,authoritativeSource:true,expectedUberStoreUuid:f.source.uberStoreId}});
+  await f.add({id:probeId,platform:'demae_can',type:'bridge_read_probe',payload:{deviceId},result:{...nativeAccount,
+    shopId:shimizuDemaeOrderGroup.shopId,demaeFullVersion:1,itemCount:25,optionCount:300}});
+  await f.db.query('update local_bridge_commands set claimed_by_device_id=$1 where id=$2',[deviceId,probeId]);
+  await f.db.query("insert into local_bridge_devices values($1,$2,'desktop_vps',now(),true,'{\"demaeFullVersion\":1}')",[deviceId,f.source.store_id]);
+  await f.db.query("insert into local_bridge_execution_routes values($1,'demae_can',$2,$3,true)",[f.source.store_id,deviceId,probeId]);
+  await f.add({id:rocketId,status:'succeeded',payload:{...payload,platformKey:'rocket_now'}});
+  await f.add({id:jobId,platform:'demae_can',status:'failed',payload,result:{demaeVpsFailure:cooldownFailure}});
+  await f.db.query(`update local_bridge_commands set status='failed',claimed_by_device_id=$1,claimed_at=now()-interval '3 minutes',
+    completed_at=now()-interval '2 minutes',last_error='demae_vps_confirmed_failed',attempts=1,idempotency_key=$2
+    where id=$3`,[deviceId,'original-key',jobId]);
+  const retryBody={action:'retry-demae-vps',brandId:'brand-id',jobId,storeId:f.source.store_id,language:'zh'};
+  const retryAvailable=async()=>{
+    const value=await f.state();
+    return value.jobs.find((row:{id:string})=>row.id===jobId)?.scopedRetry;
+  };
+  return {jobId,rocketId,deviceId,payload,retryBody,retryAvailable};
+}
+
+test('a verified scoped Demae cooldown requeues only the original Tokyo command',sqlTestOptions,async()=>{
+  const f=await getFixture(true);
+  try {
+    const {jobId,rocketId,payload,retryBody,retryAvailable}=await addDemaeCooldown(f);
+    assert.equal(await retryAvailable(),'demae_login_cooldown');
+    assert.equal((await f.h.post(request({...retryBody,storeId:randomUUID()}))).status,409);
+    const response=await f.h.post(request(retryBody));
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{queued:1,blocked:[],jobs:[{id:jobId,platform:'demae_can'}]});
+    assert.equal((await f.h.post(request(retryBody))).status,409);
+    assert.deepEqual(f.h.signals,[`available:${f.source.store_id}`]);
+    const {rows:[job]}=await f.db.query('select * from local_bridge_commands where id=$1',[jobId]);
+    const {manualRetryAt,...original}=job.payload;
+    assert.ok(Number.isFinite(Date.parse(manualRetryAt)));
+    assert.deepEqual(original,payload);
+    assert.deepEqual({status:job.status,key:job.idempotency_key,result:job.result,attempts:job.attempts,claimed:job.claimed_by_device_id},
+      {status:'pending',key:'original-key',result:{},attempts:0,claimed:null});
+    assert.equal((await f.db.query('select status from local_bridge_commands where id=$1',[rocketId])).rows[0].status,'succeeded');
+    assert.equal(await retryAvailable(),null);
+  }finally{await f.db.close();}
+});
+
+test('scoped Demae cooldown cannot retry a grant, changed route, or superseded approval',sqlTestOptions,async()=>{
+  const f=await getFixture(true);
+  try {
+    const {jobId,deviceId,retryBody,retryAvailable}=await addDemaeCooldown(f);
+    const blocked=async()=>{
+      assert.equal(await retryAvailable(),null);
+      assert.equal((await f.h.post(request(retryBody))).status,409);
+    };
+    await f.db.query("update local_bridge_commands set result=result||'{\"demaeVpsWriteGrantedAt\":\"prior\"}' where id=$1",[jobId]);
+    await blocked();
+    await f.db.query("update local_bridge_commands set result=result-'demaeVpsWriteGrantedAt',claimed_by_device_id=$2 where id=$1",[jobId,randomUUID()]);
+    await blocked();
+    await f.db.query("update local_bridge_commands set claimed_by_device_id=$2 where id=$1",[jobId,deviceId]);
+    await f.db.exec('update local_bridge_execution_routes set execution_enabled=false');
+    await blocked();
+    await f.db.exec('update local_bridge_execution_routes set execution_enabled=true');
+    await f.db.query("update local_bridge_commands set last_error='demae_vps_write_result_unknown' where id=$1",[jobId]);
+    await blocked();
+    await f.db.query("update local_bridge_commands set last_error='demae_vps_confirmed_failed' where id=$1",[jobId]);
+    await f.db.query("update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview,storePublication,expectedCaptureId}',to_jsonb($1::text))",[randomUUID()]);
+    await blocked();
+    assert.deepEqual(f.h.signals,[]);
+  }finally{await f.db.close();}
+});
+
+test('scoped Rocket group timeout requeues the same job once, with its mappings',sqlTestOptions,async()=>{
+  const f=await getFixture(true);
+  try {
+    const {jobId:demaeId,rocketId,payload}=await addDemaeCooldown(f);
+    const groupId='1467440';
+    const rocketPayload={...payload,platformKey:'rocket_now',merchantId:rocketMenuOrderScope.merchantId,
+      storePublication:{...payload.storePublication,rocketReadbackVersion:1},
+      targets:[{kind:'option_group',sourceKey:'option_group:test',
+        mappings:[{externalId:groupId,externalParentId:''}]}]};
+    const failure=`merchant_menu_operation_failed:POST:/api/v1/merchant/web/catalog/stores/${rocketMenuOrderScope.merchantId}/options/${groupId}/update:TimeoutError: signal timed out`;
+    await f.db.query(`update local_bridge_commands set status='failed',result='{}',attempts=1,
+      completed_at=now(),last_error=$1,payload=$2,idempotency_key='rocket-original' where id=$3`,
+      [failure,JSON.stringify(rocketPayload),rocketId]);
+    const retry={action:'retry-rocket-vps',brandId:'brand-id',jobId:rocketId,storeId:f.source.store_id};
+    const retryAvailable=async()=>(await f.state()).jobs.find((row:{id:string})=>row.id===rocketId)?.scopedRetry;
+    assert.equal(await retryAvailable(),'rocket_group_timeout');
+    await f.db.query("update local_bridge_commands set status='processing' where id=$1",[demaeId]);
+    assert.equal(await retryAvailable(),null);
+    assert.equal((await f.h.post(request(retry))).status,409);
+    await f.db.query("update local_bridge_commands set status='failed' where id=$1",[demaeId]);
+    const response=await f.h.post(request(retry));
+    assert.equal(response.status,200);
+    assert.deepEqual(await response.json(),{queued:1,blocked:[],jobs:[{id:rocketId,platform:'rocket_now'}]});
+    const {rows:[job]}=await f.db.query("select payload,status,idempotency_key from local_bridge_commands where id=$1",[rocketId]);
+    const {manualRetryAt,scopedRocketGroupRetryAt,...original}=job.payload;
+    assert.ok(Number.isFinite(Date.parse(manualRetryAt)));
+    assert.equal(scopedRocketGroupRetryAt,manualRetryAt);
+    assert.deepEqual(original,rocketPayload);
+    assert.equal(job.idempotency_key,'rocket-original');
+    assert.equal(job.status,'pending');
+    await f.db.query("update local_bridge_commands set status='failed',attempts=1,completed_at=now(),last_error=$1 where id=$2",[failure,rocketId]);
+    assert.equal(await retryAvailable(),null);
+    assert.equal((await f.h.post(request(retry))).status,409);
+    assert.deepEqual(f.h.signals,[`available:${f.source.store_id}`]);
   }finally{await f.db.close();}
 });

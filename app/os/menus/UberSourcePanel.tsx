@@ -20,6 +20,7 @@ type RefreshTrigger='initial'|'periodic'|'manual'|'after_write'|'resume';
 type SourceAction=
   |{action:'scan'}
   |{action:'retry';jobId:string}
+  |{action:'retry-demae-vps'|'retry-rocket-vps';jobId:string;storeId:string}
   |{action:'approve-removal';reviewToken:string}
   |{action:'approve-removal-for-store';reviewToken:string;storeId:string};
 
@@ -27,7 +28,7 @@ type RemovalReview=UberRemovalReview&{
   storePublication?:{approvedAt:string;expectedCaptureId?:string;queuedAt?:string;failed?:boolean;preflightFailed?:boolean};
 };
 
-type Job={id:string;platform:string;storePublicationCaptureId?:string|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
+type Job={id:string;platform:string;storePublicationCaptureId?:string|null;scopedRetry?:'demae_login_cooldown'|'rocket_group_timeout'|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
 
 type OrderScopeResult={
   kind:'categories'|'category_items'|'item_groups'|'options';
@@ -162,7 +163,7 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
       if(readerRef.current!==reader)return;
       if(!response.ok){
         if(response.status===401||response.status===403){reader?.stop();setData(null);}
-        if(response.status===409&&command.action==='approve-removal-for-store')await requestRefreshRef.current?.('manual');
+        if(response.status===409&&['approve-removal-for-store','retry-demae-vps','retry-rocket-vps'].includes(command.action))await requestRefreshRef.current?.('manual');
         throw new Error(value.error??'保存できませんでした。');
       }
       switch(command.action){
@@ -174,6 +175,12 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
           break;
         case 'retry':
           setNotice('このプラットフォームだけ再試行を予約しました。');
+          break;
+        case 'retry-demae-vps':
+          setNotice(label('東京 VPS で出前館の同期を再試行します。','已安排东京 VPS 重试这笔出前館同步。','已安排東京 VPS 重試這筆出前館同步。'));
+          break;
+        case 'retry-rocket-vps':
+          setNotice(label('東京 VPS で Rocket Now の同期を再確認します。','已安排东京 VPS 重新核对 Rocket Now 并继续同步。','已安排東京 VPS 重新核對 Rocket Now 並繼續同步。'));
           break;
         case 'scan':
           setNotice(value.queued?'Uber の読み取りを予約しました。':'読み取りはすでに待機・処理中です。');
@@ -336,8 +343,22 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
             </details>}
             {job.status==='pending'&&job.attempts>0&&<small>{t('次の再試行')}：{dateLabel(job.available_at)} · {job.attempts} / 3</small>}
             {issue&&<><div className={styles.failure}><strong>{job.status==='pending'?label('現在の状況','当前情况','目前情況'):label('失敗理由','失败原因','失敗原因')}</strong><p>{t(issue.title)}</p><strong>{label('次の対応','下一步','下一步')}</strong><p>{t(issue.action)}</p></div><details><summary>{label('技術情報（調査用）','技术信息（排查用）','技術資訊（排查用）')}</summary><code>{job.last_error}</code></details></>}
+            {job.scopedRetry==='demae_login_cooldown'&&<>
+              <small>{label('出前館のログイン制限が解除されてから再試行してください。','等出前館的登录冷却结束后再重试。','等出前館的登入冷卻結束後再重試。')}</small>
+              <button type="button" className="secondary-button compact-button" disabled={busy||active||!source.enabled}
+                onClick={()=>void submit({action:'retry-demae-vps',jobId:job.id,storeId:source.store_id})}>
+                {label('東京 VPS で再試行','由东京 VPS 重试','由東京 VPS 重試')}
+              </button>
+            </>}
+            {job.scopedRetry==='rocket_group_timeout'&&<>
+              <small>{label('現在の設定を読み取ってから、差分を反映します。','重新读取平台现状后继续处理差异。','重新讀取平台現況後繼續處理差異。')}</small>
+              <button type="button" className="secondary-button compact-button" disabled={busy||active||!source.enabled}
+                onClick={()=>void submit({action:'retry-rocket-vps',jobId:job.id,storeId:source.store_id})}>
+                {label('差分を再確認して続行','重新核对差异并继续','重新核對差異並繼續')}
+              </button>
+            </>}
             {job.status==='failed'&&platform!=='uber_eats'&&!fullDemae&&<MenuSyncRecovery key={`${brandId}:${job.id}`} brandId={brandId} jobId={job.id} language={language}/>}
-            {job.status==='failed'&&platform!=='uber_eats'&&issue?.retry!==false&&<details><summary>{label('接続確認後の再試行','连接检查后重试','連線檢查後重試')}</summary>{retryButton(job)}</details>}
+            {job.status==='failed'&&platform!=='uber_eats'&&!job.scopedRetry&&issue?.retry!==false&&<details><summary>{label('接続確認後の再試行','连接检查后重试','連線檢查後重試')}</summary>{retryButton(job)}</details>}
           </>}
           <small>{t('最終成功')}：{success?`${success.revision?`${t('取込版')} ${success.revision} · `:''}${dateLabel(success.completed_at)}`:t('未実行')}</small>
           {offline&&<small>{t('Bridge の接続を確認してください')} · {device?.last_seen_at?dateLabel(device.last_seen_at):t('接続記録なし')}</small>}

@@ -6,6 +6,7 @@ import { demaeMenuOrderCommand, demaeMenuOrderScope, demaeMenuOrderSourceCurrent
 import { demaeVpsFullEnabledSql, isShimizuDemaeVpsFull } from "./demae-vps-execution";
 import { OrderPushTransportError, sendOrderPush, type OrderPushDevice } from "./store-order-push-transport";
 import { createOsNotification } from "./web-push";
+import { storeMenuPublicationScopeSql } from "./uber-store-publication";
 
 type MenuCommand = {
   id: string; platform: string; status: string; verified: boolean;
@@ -202,7 +203,11 @@ function latestDemaeVpsFallbackSql() {
       select 1 from menu_uber_sources s where s.enabled and s.store_id=local_bridge_commands.store_id
         and s.id::text=local_bridge_commands.payload->>'sourceId'
         and s.revision::text=local_bridge_commands.payload->>'revision'
-        and nullif(s.publish_config->'removalReview','null'::jsonb) is null
+        and (
+          (not (local_bridge_commands.payload ? 'storePublication')
+            and nullif(s.publish_config->'removalReview','null'::jsonb) is null)
+          or ${storeMenuPublicationScopeSql(sql,{source:sql`s`,command:sql`local_bridge_commands`})}
+        )
     )) and not exists (
       select 1 from local_bridge_commands newer
       where newer.store_id=local_bridge_commands.store_id and newer.platform='demae_can'

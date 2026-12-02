@@ -109,3 +109,49 @@ export function storeMenuPublicationCommandCurrentSql(sql: Sql, command = sql`lo
     )
   )`;
 }
+
+// This exact failed group write can be reconciled by the ordinary Rocket
+// preflight and compare-before-write path. Callers must still enforce current
+// approval, job ordering, idle scope, and an explicit manual retry.
+export function rocketStorePublicationTimeoutRetrySql(sql: Sql, command: SqlFragment) {
+  const payload = sql`${command}.payload`;
+  const timeout = `^merchant_menu_operation_failed:POST:/api/v1/merchant/web/catalog/stores/${rocketMenuOrderScope.merchantId}/options/([1-9][0-9]{0,15})/update:TimeoutError: signal timed out$`;
+  const timedOutGroup = sql`substring(${command}.last_error from ${timeout})`;
+  const mappingId = '^(?:sub_checkbox_([1-9][0-9]{0,15})_)?([1-9][0-9]{0,15})$';
+  return sql`coalesce((
+    ${command}.platform='rocket_now' and ${command}.command_type='publish_menu_changes'
+    and ${command}.status='failed' and ${command}.attempts>0
+    and ${command}.completed_at between now()-interval '24 hours' and now()
+    and ${command}.result='{}'::jsonb
+    and ${payload}->'storePublication'->'rocketReadbackVersion'='1'::jsonb
+    and not (${payload} ? 'scopedRocketGroupRetryAt')
+    and ${timedOutGroup} is not null
+    and exists (
+      with targets as (
+        select target,
+          case when jsonb_typeof(target->'mappings')='array' then target->'mappings' else '[]'::jsonb end as mappings
+        from jsonb_array_elements(case when jsonb_typeof(${payload}->'targets')='array'
+          then ${payload}->'targets' else '[]'::jsonb end) as target
+      ), active as (
+        select target,mappings from targets
+        where target->'archived' is distinct from 'true'::jsonb
+          and target->'quarantined' is distinct from 'true'::jsonb
+      ), mapped as (
+        select target,mappings,mapping,regexp_match(mapping->>'externalId',${mappingId}) as ids
+        from active cross join lateral jsonb_array_elements(active.mappings) as mapping
+      )
+      select 1 where not exists (
+        select 1 from targets where jsonb_typeof(target) is distinct from 'object'
+          or coalesce(jsonb_typeof(target->'archived'),'boolean')<>'boolean'
+          or coalesce(jsonb_typeof(target->'quarantined'),'boolean')<>'boolean'
+      ) and not exists (
+        select 1 from active where jsonb_array_length(mappings)=0
+      ) and not exists (
+        select 1 from mapped where jsonb_typeof(mapping->'externalId') is distinct from 'string'
+          or jsonb_typeof(mapping->'externalParentId') is distinct from 'string'
+          or ids is null or ids[2]::numeric>9007199254740991 or ids[1]::numeric>9007199254740991
+      ) and (select count(*)=1 and bool_and(jsonb_array_length(mappings)=1) from mapped
+        where target->>'kind'='option_group' and ids[2]=${timedOutGroup})
+    )
+  ),false)`;
+}
