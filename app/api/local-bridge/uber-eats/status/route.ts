@@ -38,6 +38,8 @@ async function handlePost(request: Request) {
       && source.demaeFullVersion===demaeFullVersion ? demaeFullVersion : 0,
     rocketMenuOrderVersion: isVps && storeId===rocketMenuOrderScope.storeId && authorization.deviceId===tokyoRocketOrderDeviceId
       && source.rocketMenuOrderVersion === rocketMenuOrderVersion ? rocketMenuOrderVersion : 0,
+    storePublicationReadbackVersion: isVps && storeId===rocketMenuOrderScope.storeId && authorization.deviceId===tokyoRocketOrderDeviceId
+      && source.storePublicationReadbackVersion===1 ? 1 : 0,
     level: ["healthy", "attention", "error"].includes(cleanText(source.level, 20))
       ? cleanText(source.level, 20)
       : "attention",

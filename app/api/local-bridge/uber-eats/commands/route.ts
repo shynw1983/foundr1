@@ -326,6 +326,10 @@ async function handleGet(request: Request) {
   annotateTraffic({ storeId: authorization.deviceId ? authorization.storeId : undefined, action: "claim" });
   const mayClaimDemaeOrder = mayClaimDemaeMenuOrderSql(authorization.deviceId,authorization.supportsDemaeOrder,authorization.supportsDemaeOrderV2);
   const mayClaimDemaeVps = mayClaimDemaeVpsSql(authorization.storeId,authorization.deviceId,authorization.supportsDemaeFull);
+  const scopedRocketReadbackAvailable=sql`(platform<>'rocket_now'
+    or payload->'storePublication'->'rocketReadbackVersion' is distinct from '1'::jsonb
+    or exists(select 1 from local_bridge_devices d where d.id::text=${authorization.deviceId}
+      and d.store_id=local_bridge_commands.store_id and d.is_enabled and d.health_status->'storePublicationReadbackVersion'='1'::jsonb))`;
   const activeDemaeVps = demaeVpsFullEnabledSql(authorization.storeId);
   const scopedDemaeOrder = sql`(command_type=${demaeMenuOrderCommand} and ${mayClaimDemaeOrder})`;
   const mayClaimRocketOrder=mayClaimRocketOrderSql(authorization.deviceId,authorization.supportsRocketOrder);
@@ -539,6 +543,8 @@ async function handleGet(request: Request) {
         or (${authorization.isDesktop} = false and command_type not in ('set_inventory_availability', 'audit_inventory', 'publish_menu_changes', 'capture_menu_snapshot', 'capture_competitor_menu_snapshot', 'inspect_menu_sync', 'repair_menu_sync', 'reset_platform_connection', 'bridge_read_probe', ${demaeMenuOrderCommand}, ${rocketMenuOrderCommand}))
       )
       and status = 'processing'
+      and (command_type<>'publish_menu_changes' or not (payload ? 'storePublication')
+        or (${storeMenuPublicationCommandCurrentSql(sql)} and ${scopedRocketReadbackAvailable} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
       and command_type not in (${demaeMenuOrderCommand},${rocketMenuOrderCommand})
       and (not ${authorization.isVps} or command_type = 'bridge_read_probe' or command_type = any(${vpsSyncCommands}::text[]))
       and (
@@ -651,7 +657,7 @@ async function handleGet(request: Request) {
         ), not ${authorization.isVps} and command_type <> 'bridge_read_probe'))
         and status = 'pending'
         and (command_type<>'publish_menu_changes' or not (payload ? 'storePublication')
-        or (${storeMenuPublicationCommandCurrentSql(sql)} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
+        or (${storeMenuPublicationCommandCurrentSql(sql)} and ${scopedRocketReadbackAvailable} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
         and (command_type <> ${demaeMenuOrderCommand} or (attempts=0 and ${isDemaeMenuOrderClaimWindowSql()} and not exists (
           select 1 from local_bridge_commands concurrent
           where concurrent.store_id=local_bridge_commands.store_id and concurrent.platform='demae_can'
@@ -809,6 +815,10 @@ async function handlePost(request: Request) {
 
   const mayClaimDemaeOrder = mayClaimDemaeMenuOrderSql(authorization.deviceId,authorization.supportsDemaeOrder,authorization.supportsDemaeOrderV2);
   const mayClaimDemaeVps = mayClaimDemaeVpsSql(authorization.storeId,authorization.deviceId,authorization.supportsDemaeFull);
+  const scopedRocketReadbackAvailable=sql`(platform<>'rocket_now'
+    or payload->'storePublication'->'rocketReadbackVersion' is distinct from '1'::jsonb
+    or exists(select 1 from local_bridge_devices d where d.id::text=${authorization.deviceId}
+      and d.store_id=local_bridge_commands.store_id and d.is_enabled and d.health_status->'storePublicationReadbackVersion'='1'::jsonb))`;
   const activeDemaeVps = demaeVpsFullEnabledSql(authorization.storeId);
   const mayClaimRocketOrder=mayClaimRocketOrderSql(authorization.deviceId,authorization.supportsRocketOrder);
   const commandRows = await sql`
@@ -846,7 +856,7 @@ async function handlePost(request: Request) {
           then (payload->>'manualRetryAt')::timestamptz else null end
         else null end) + interval '2 hours' > now()
       and (command_type<>'publish_menu_changes' or not (payload ? 'storePublication')
-        or (${storeMenuPublicationCommandCurrentSql(sql)} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
+        or (${storeMenuPublicationCommandCurrentSql(sql)} and ${scopedRocketReadbackAvailable} and (platform<>'demae_can' or ${mayClaimDemaeVps})))
       and (
         ${authorization.deviceId} = ''
         or claimed_by_device_id::text = ${authorization.deviceId}

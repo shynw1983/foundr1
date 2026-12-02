@@ -336,7 +336,8 @@ for (;;) {
         accessibilityConnected: true,
         notificationConnected: false,
         connectionRecoveryVersion: 1,
-        menuSyncRecoveryVersion: 1
+        menuSyncRecoveryVersion: 1,
+        ...(enabledPlatforms.includes('rocket_now') ? { storePublicationReadbackVersion: 1 } : {})
       });
       lastStatusAt = Date.now();
     }

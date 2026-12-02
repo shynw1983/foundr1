@@ -173,10 +173,16 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
     order by platform,completed_at desc,created_at desc,id desc`:[];
   const devices=sources.length?await sql`select platform,max(last_seen_at) as last_seen_at from local_bridge_devices where store_id=${sources[0].store_id} and is_enabled=true group by platform`:[];
   const prices = sources.length ? await sql`select o.target_id::text as id,o.kind,o.price_mode as mode,o.last_uber_price::float as "uberPrice",coalesce(i.name,p.name) as name,case when o.kind='item' then i.base_price else p.price_delta end::float as price from menu_uber_objects o left join menu_catalog_items i on o.kind='item' and i.id=o.target_id left join menu_options p on o.kind='option' and p.id=o.target_id where o.source_id=${sources[0].id} and o.kind in ('item','option') and not o.archived order by o.kind,name` : [];
+  const scopedReview=sourceRow?.removalReview?.storePublication;
+  const scopedJobs=scopedReview?.queuedAt?history.filter(job=>job.storePublicationCaptureId===scopedReview.expectedCaptureId):[];
+  const scopedPreflightFailed=scopedJobs.length===2&&scopedJobs.every(job=>job.status==='failed'&&(
+    job.platform==='rocket_now'&&String(job.last_error).startsWith('uber_authority_preflight_blocked:')
+    ||job.platform==='demae_can'&&job.last_error==='demae_vps_confirmed_failed'));
   const source=sourceRow?{
     ...Object.fromEntries(Object.entries(sourceRow).filter(([key])=>!['demaeOrderConfig','publish_config','reviewCaptureStatus'].includes(key))),
-    removalReview:sourceRow.reviewCaptureStatus==='failed' && sourceRow.removalReview?.storePublication
-      ? {...sourceRow.removalReview,storePublication:{...sourceRow.removalReview.storePublication,failed:true}}
+    removalReview:scopedReview && (sourceRow.reviewCaptureStatus==='failed'||scopedPreflightFailed)
+      ? {...sourceRow.removalReview,storePublication:{...scopedReview,
+        ...(sourceRow.reviewCaptureStatus==='failed'?{failed:true}:{}),...(scopedPreflightFailed?{preflightFailed:true}:{})}}
       : sourceRow.removalReview,
     storeOnlyRemovalEnabled:storeMenuPublicationEnabled(sourceRow)&&Boolean(demaeVpsFull),
     storeOnlyRemovalRequired:storeMenuPublicationRequired(sourceRow),
@@ -215,6 +221,15 @@ export async function POST(request: Request) {
             or (s.publish_config->'removalReview'->'storePublication'->>'queuedAt' is null and exists(
               select 1 from local_bridge_commands failed where failed.store_id=s.store_id
                 and failed.id::text=s.publish_config->'removalReview'->'storePublication'->>'expectedCaptureId' and failed.status='failed'))
+            or (select count(*)=2 and count(distinct job.platform)=2 and bool_and(job.status='failed' and (
+              job.platform='rocket_now' and job.last_error like 'uber_authority_preflight_blocked:%'
+              or job.platform='demae_can' and job.last_error='demae_vps_confirmed_failed'
+                and job.result->'demaeVpsFailure'->>'state'='confirmed_failed'
+                and not (job.result ? 'demaeVpsWriteGrantedAt')
+            )) from local_bridge_commands job where job.store_id=s.store_id and job.command_type='publish_menu_changes'
+              and job.payload->>'sourceId'=s.id::text and job.platform in ('rocket_now','demae_can')
+              and job.payload->'storePublication'->>'expectedCaptureId'=s.publish_config->'removalReview'->'storePublication'->>'expectedCaptureId'
+              and job.payload->'storePublication'->>'token'=s.publish_config->'removalReview'->>'token')
           )
           and not exists(select 1 from local_bridge_commands active where active.store_id=s.store_id
             and active.status in ('pending','processing') and (

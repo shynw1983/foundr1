@@ -381,22 +381,46 @@ async function preparePublications(input:{
     sql`select platform,migration_key,state from menu_uber_option_migrations where source_id=${source.id}`
   ]);
   const retired: UberPublicationNode[]=[...archived,...(scope ? [] : sourceObjects.filter(row=>row.archived && !nodes.some(node=>node.sourceKey===row.sourceKey || (node.kind===row.kind && node.targetId===row.targetId))))].map(row=>({...row,name:'',displayNames:{},price:null,uberPrice:null,description:'',imageUrl:'',sortOrder:0,parentId:null,payload:{},archived:true}));
+  const legacyRocketItems:UberPublicationNode[]=[];
+  if(scope) {
+    // Previously verified hidden dishes can remain in a Rocket category.
+    // Retain their exact physical identity for verification, never as writes
+    // authorized by this review.
+    const [prior]=await sql`select result->'observations' as observations from local_bridge_commands
+      where store_id=${source.store_id} and platform='rocket_now' and command_type='publish_menu_changes'
+        and payload->>'sourceId'=${String(source.id)} and payload->'authoritativePublication'='true'::jsonb
+        and status='succeeded' and jsonb_typeof(result->'observations')='array'
+      order by completed_at desc nulls last,id desc limit 1`;
+    const categoryIds=new Set(deliveryMappings.filter(row=>row.platform==='rocket_now'&&row.kind==='category'
+      &&nodes.some(node=>node.kind==='category'&&node.targetId===row.targetId)).map(row=>String(row.externalId)));
+    for(const row of sourceObjects.filter(row=>row.archived&&row.kind==='item'&&!nodes.some(node=>node.targetId===row.targetId))) {
+      const bindings=deliveryMappings.filter(mapping=>mapping.platform==='rocket_now'&&mapping.kind==='item'&&mapping.targetId===row.targetId);
+      if(!bindings.length||!bindings.every(binding=>categoryIds.has(String(binding.externalParentId))
+        &&String(binding.externalId).split(',').every(rawId=>(prior?.observations??[]).some((obs:Record<string,unknown>)=>
+          obs.sourceKey===row.sourceKey&&obs.externalId===rawId.trim()&&(obs.hidden===true||obs.exists===false)))))continue;
+      legacyRocketItems.push({...row,archived:true,name:'',displayNames:{},price:null,uberPrice:null,description:'',imageUrl:'',sortOrder:0,parentId:null,payload:{}});
+    }
+  }
   for(const platform of ['rocket_now','demae_can'] as const) {
     if (platform === 'demae_can' && manualDemae) continue;
     if(!config?.[platform]?.merchantId || (platform==='demae_can' && !config[platform]?.menuPatternCode)) throw new Error(`uber_publish_store_not_configured:${platform}`);
     const platformMappings=deliveryMappings.filter(row=>row.platform===platform) as UberPublicationMapping[];
+    const readbackOnlyKeys=new Set(platform==='rocket_now'?legacyRocketItems.map(row=>row.sourceKey):[]);
+    const publicationNodes=[...nodes,...retired,...(platform==='rocket_now'?legacyRocketItems:[])];
     const creationHoldReleases=await loadVerifiedCreationHoldReleases({sourceId:String(source.id),storeId:String(source.store_id),platform,merchantId:config[platform].merchantId!,
-      releases:config[platform].creationHoldReleases,nodes:[...nodes,...retired],mappings:platformMappings});
-    const payload=buildUberPublication({creationHoldReleases,nameAdaptations:config[platform].nameAdaptations,sourceId:String(source.id),brandId:String(source.brand_id),storeId:String(source.store_id),revision,platform,merchantId:config[platform].merchantId!,menuPatternCode:config[platform].menuPatternCode,draftPatternCode:config[platform].draftPatternCode,draftCarrierItemCode:config[platform].draftCarrierItemCode,selectionPolicy:config[platform].selectionPolicy,quarantinedSourceKeys:config[platform].quarantinedSourceKeys,excludedSourceKeys:config[platform].excludedSourceKeys,nodes:[...nodes,...retired],mappings:platformMappings,creationIdentities:creationAttempts.filter(row=>row.platform===platform).map(row=>({sourceKey:String(row.sourceKey),status:String(row.status),externalId:String(row.externalId),externalParentId:String(row.externalParentId)}))});
+      releases:config[platform].creationHoldReleases,nodes:publicationNodes,mappings:platformMappings});
+    const payload=buildUberPublication({creationHoldReleases,nameAdaptations:config[platform].nameAdaptations,sourceId:String(source.id),brandId:String(source.brand_id),storeId:String(source.store_id),revision,platform,merchantId:config[platform].merchantId!,menuPatternCode:config[platform].menuPatternCode,draftPatternCode:config[platform].draftPatternCode,draftCarrierItemCode:config[platform].draftCarrierItemCode,selectionPolicy:config[platform].selectionPolicy,quarantinedSourceKeys:config[platform].quarantinedSourceKeys,excludedSourceKeys:config[platform].excludedSourceKeys,nodes:publicationNodes,mappings:platformMappings,creationIdentities:creationAttempts.filter(row=>row.platform===platform).map(row=>({sourceKey:String(row.sourceKey),status:String(row.status),externalId:String(row.externalId),externalParentId:String(row.externalParentId)}))});
     const pendingRemovals=pendingUberRemovals(missingObjects,archived).filter(row=>!config[platform].excludedSourceKeys?.includes(row.sourceKey)).map(row=>({
         sourceKey:row.sourceKey,kind:row.kind,targetId:row.targetId,
         name:String(objects.find(old=>old.sourceKey===row.sourceKey)?.sourceName??row.sourceKey),
         mappings:deliveryMappings.filter(mapping=>mapping.platform===platform&&mapping.kind===row.kind&&mapping.targetId===row.targetId)
           .map(mapping=>({externalId:mapping.externalId,externalParentId:mapping.externalParentId}))
       }));
+    const readbackOnly=payload.targets.filter(target=>readbackOnlyKeys.has(target.sourceKey));
+    for(const target of readbackOnly)Object.assign(target,{readbackOnly:true});
     Object.assign(payload,{
       pendingRemovals,
-      ...(scope ? {storePublication:scope} : {}),
+      ...(scope ? {storePublication:{...scope,...(readbackOnly.length?{rocketReadbackVersion:1}:{})}} : {}),
       ...(manualDemae ? {manualPlatforms:['demae_can']} : {}),
       ...(platform==='rocket_now'&&config[platform].optionMigrationPolicy?{optionMigrationPolicy:config[platform].optionMigrationPolicy}:{}),
       authorityState:Object.fromEntries(creationAttempts.filter(row=>row.platform===platform).map(row=>[row.sourceKey,row])),

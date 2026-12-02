@@ -492,6 +492,14 @@ test('Shimizu scoped approval queues two storeside native projections and never 
  const h=await fixture({shimizu:true,missing:true});
  try {
   await fullImportSchema(h);
+  const historicalId=randomUUID(), historicalKey='item:old-hidden-dish';
+  await h.db.query("insert into menu_uber_objects(source_id,source_key,kind,uber_id,parent_uber_id,target_id,price_mode,archived,source_payload) values($1,$2,'item','old-hidden-dish','',$3,'automatic',true,'{}')",
+   [h.ids.source,historicalKey,historicalId]);
+  await h.db.query("insert into menu_platform_object_mappings(brand_id,external_platform_id,target_type,target_id,external_id,external_parent_id) values($1,$2,'item',$3,'old-hidden-native-dish','native-c')",
+   [h.ids.brand,h.native.rocket_now,historicalId]);
+  await h.db.query("insert into local_bridge_commands(store_id,platform,command_type,status,payload,result,completed_at) values($1,'rocket_now','publish_menu_changes','succeeded',$2,$3,'2026-10-06T00:05:00Z')",
+   [h.ids.store,JSON.stringify({sourceId:h.ids.source,authoritativePublication:true}),
+    JSON.stringify({observations:[{sourceKey:historicalKey,externalId:'old-hidden-native-dish',exists:true,hidden:true}]})]);
   const changed={groups:h.catalog.groups.filter(group=>group.id!=='g1'),entities:h.catalog.entities.map(entity=>
    entity.id==='a'?{...entity,groupIds:['g2'],price:355}:entity)};
   const readShared=async()=>{
@@ -503,7 +511,7 @@ test('Shimizu scoped approval queues two storeside native projections and never 
   const sharedBefore=await readShared();
   const observe=await h.ingest(changed);
   assert.equal(observe.removalApprovalRequired,true);
-  assert.equal((await h.db.query("select count(*)::int as count from local_bridge_commands where command_type='publish_menu_changes'")).rows[0].count,0);
+  assert.equal((await h.db.query("select count(*)::int as count from local_bridge_commands where command_type='publish_menu_changes' and payload ? 'storePublication'")).rows[0].count,0);
   const review=(await h.db.query("select publish_config->'removalReview' as review from menu_uber_sources")).rows[0].review;
   const captureId=randomUUID();
   const scopedApproval={storeId:h.ids.store,expectedCaptureId:captureId,approvedBy:'operator',approvedAt:'2026-10-06T00:12:00Z'};
@@ -513,7 +521,7 @@ test('Shimizu scoped approval queues two storeside native projections and never 
   const imported=await h.ingest({...changed,capturedAt:'2026-10-06T00:15:00Z'},captureId);
   assert.equal(imported.removalApprovalRequired,true);
   assert.equal(imported.storePublication.captureCommandId,captureId);
-  const jobs=(await h.db.query("select store_id,platform,payload from local_bridge_commands where command_type='publish_menu_changes' order by platform")).rows;
+  const jobs=(await h.db.query("select store_id,platform,payload from local_bridge_commands where command_type='publish_menu_changes' and payload ? 'storePublication' order by platform")).rows;
   assert.deepEqual(jobs.map(row=>row.platform),['demae_can','rocket_now']);
   for(const job of jobs) {
    assert.equal(job.store_id,h.ids.store);
@@ -523,6 +531,14 @@ test('Shimizu scoped approval queues two storeside native projections and never 
    assert.equal(job.payload.targets.find(row=>row.sourceKey==='option:g1:b1').archived,true);
    assert.deepEqual(job.payload.targets.find(row=>row.sourceKey==='item:a').source.groupIds,['g2']);
    assert.equal(job.payload.targets.find(row=>row.sourceKey==='item:a').price,355);
+   const historical=job.payload.targets.find(row=>row.sourceKey===historicalKey);
+   assert.equal(Boolean(historical),job.platform==='rocket_now');
+   assert.equal(job.payload.storePublication.rocketReadbackVersion,job.platform==='rocket_now'?1:undefined);
+   if (historical) {
+    assert.equal(historical.archived,true);
+    assert.equal(historical.readbackOnly,true);
+    assert.deepEqual(historical.mappings,[{externalId:'old-hidden-native-dish',externalParentId:'native-c'}]);
+   }
   }
   assert.deepEqual(await readShared(),sharedBefore);
   const source=(await h.db.query('select revision,last_catalog,publish_config from menu_uber_sources')).rows[0];

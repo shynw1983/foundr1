@@ -128,9 +128,15 @@ export class AuthorityNativeDriver {
   children(target){return ordered(this.payload.targets.filter(row=>!row.archived&&!row.quarantined&&row.parentId===target.targetId));}
   categoryItemIds(target,rows){return this.children(target).filter(child=>child.kind==='item').flatMap(child=>this.ids(child))
     .filter(id=>!rows.some(row=>row.kind==='item'&&row.id===id&&row.staged));}
-  retainedCategoryItemIds(row,rows,{preflight=false}={}){return row.childIds.filter(id=>!this.payload.targets.some(child=>
-    child.archived&&!child.quarantined&&child.kind==='item'&&this.ids(child).includes(String(id))
-    &&(preflight||rows.some(item=>item.kind==='item'&&item.id===String(id)&&item.hidden))));}
+  readbackItemIds(){return new Set(this.payload.targets.filter(target=>target.readbackOnly===true).flatMap(target=>this.ids(target)));}
+  retainedCategoryItemIds(row,rows,{preflight=false}={}){return row.childIds.filter(id=>!this.payload.targets.some(child=>{
+    if(!child.archived||child.quarantined||child.kind!=='item'||!this.ids(child).includes(String(id)))return false;
+    if(child.readbackOnly===true) {
+      const occurrences=this.matches(child,rows,String(id));
+      return occurrences.length>0&&occurrences.every(item=>item.hidden===true);
+    }
+    return preflight||rows.some(item=>item.kind==='item'&&item.id===String(id)&&item.hidden);
+  }));}
   categoryIds(){return ordered(this.payload.targets.filter(target=>target.kind==='category'&&!target.archived&&!target.quarantined))
     .flatMap(target=>this.ids(target));}
   ownsItem(id){return this.payload.targets.some(target=>target.kind==='item'&&!target.quarantined&&this.ids(target).includes(String(id)));}
@@ -301,10 +307,15 @@ export class AuthorityNativeDriver {
   async readSnapshot({itemDetails=true}={}) {
     const c=this.client,remote=await c.catalog(),rows=[];
     if(this.platform==='rocket_now') {
+      const readbackIds=this.readbackItemIds();
       const items=[...new Map(remote.menus.flatMap(menu=>menu.dishes??[]).map(item=>[String(item.dishId),item])).values()];
       const details=itemDetails?await Promise.all(items.map(item=>{
         const parents=remote.menus.filter(menu=>(menu.dishes??[]).some(row=>String(row.dishId)===String(item.dishId)));
-        return this.withRequestProgress(this.nativeRequestContext('item',item.dishId,item.dishName,parents.length===1?parents[0].menuName:undefined),()=>c.detail(item.dishId));
+        return this.withRequestProgress(this.nativeRequestContext('item',item.dishId,item.dishName,parents.length===1?parents[0].menuName:undefined),async()=>{
+          const detail=await c.detail(item.dishId),requestedId=String(item.dishId),actualId=String(detail?.dishId);
+          if(requestedId!==actualId&&(readbackIds.has(requestedId)||readbackIds.has(actualId)))throw Error(`uber_authority_readback_item_identity_mismatch:${requestedId}`);
+          return detail;
+        });
       })):[];
       for(const item of details)rows.push({kind:'item',id:String(item.dishId),name:item.dishName,price:Number(item.salePrice),description:item.description??'',hidden:item.displayStatus==='NOT_EXPOSE',
         parentIds:(item.mappingMenus??[]).map(row=>String(row.menuId)),groupIds:(item.options??[]).map(row=>String(row.optionId)),native:item});
@@ -401,6 +412,10 @@ export class AuthorityNativeDriver {
           // Preflight may admit an owned move/reorder. The final read must
           // prove the customer-facing sequence, not merely the same ID set.
           if(!equalIds(retained,expected)&&!(preflight&&row.childIds.every(id=>this.ownsItem(id))))add('category_membership_migration_required');
+          if(preflight&&!equalIds(retained,expected)&&equalIds([...retained].sort(),[...expected].sort())) {
+            const readbackIds=this.readbackItemIds();
+            if(row.childIds.some(id=>readbackIds.has(String(id))))add('readback_only_category_order_requires_write');
+          }
           if(!preflight) {
             const expectedCategories=this.categoryIds();
             const actualCategories=rows.filter(row=>row.kind==='category'&&expectedCategories.includes(row.id)).map(row=>row.id);
@@ -486,10 +501,14 @@ export class AuthorityNativeDriver {
       if(this.platform==='demae_can'&&target.kind==='option_group'&&!target.archived&&target.source?.min!==undefined&&payload.selectionPolicy!=='preserve_native')issues.push({sourceKey:target.sourceKey,code:'selection_policy_requires_confirmation'});
       for(const id of this.ids(target)) {
         const key=`${target.kind}:${id}`,other=owners.get(key);
-        if(other&&(other.name!==target.name||other.price!==target.price||other.archived!==target.archived))issues.push({sourceKey:target.sourceKey,code:'conflicting_physical_object'});
+        if(other&&other!==target&&(other.name!==target.name||other.price!==target.price||other.archived!==target.archived
+          ||other.readbackOnly===true||target.readbackOnly===true))issues.push({sourceKey:target.sourceKey,code:'conflicting_physical_object'});
         owners.set(key,target);
       }
       if(target.archived) {
+        if(target.readbackOnly===true&&this.ids(target).some(id=>this.matches(target,rows,id).some(row=>row.hidden!==true))) {
+          issues.push({sourceKey:target.sourceKey,code:'readback_only_item_not_hidden'});
+        }
         if(this.platform==='demae_can')for(const id of this.ids(target)) {
           const row=rows.find(row=>row.kind===target.kind&&row.id===id);
           if(target.kind==='category'&&row?.childIds.some(childId=>!this.ownsItem(childId)))issues.push({sourceKey:target.sourceKey,code:'retirement_unowned_item'});
@@ -696,7 +715,12 @@ export class AuthorityNativeDriver {
         // Never remove those records or reopen them just to sort active items.
         const retained=actual.childIds.filter(id=>!expected.includes(String(id)));
         if(this.platform==='demae_can')await this.client.updateCategory(id,{itemCodes:[...expected,...retained]});
-        else if(typeof this.client.reorderCategoryItems==='function')await this.client.reorderCategoryItems(id,[...expected,...retained]);
+        else if(typeof this.client.reorderCategoryItems==='function') {
+          // The native request assigns positions to every dish in the menu.
+          const readbackIds=this.readbackItemIds();
+          if(retained.some(id=>readbackIds.has(String(id))))throw Error(`uber_authority_readback_only_category_order_requires_write:${target.sourceKey}`);
+          await this.client.reorderCategoryItems(id,[...expected,...retained]);
+        }
         else throw Error(`uber_authority_category_order_unsupported:${target.sourceKey}`);
       }
       return;
@@ -706,6 +730,7 @@ export class AuthorityNativeDriver {
     if(this.structureIssues(target,this.relationshipSnapshot).length)throw Error(`uber_authority_relationship_drift:${target.sourceKey}`);
   }
   async retire(target) {
+    if(target.readbackOnly===true)return;
     for(const id of this.ids(target)) {
       if(this.platform==='demae_can'&&target.kind==='item'&&target.archived===true) {
         try {

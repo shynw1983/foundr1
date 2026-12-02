@@ -49,7 +49,11 @@ This workflow leaves the shared まぁ麻 catalog and its POS and Web予約
 consumers at their existing shared revision. The store publication and native
 receipts are tracked alongside that revision. New native choices remain hidden
 until normal stock confirmation. 出前館 keeps its Tokyo VPS route, public
-delivery price checks, and verified-write rules.
+delivery price checks, and verified-write rules. An already archived Rocket Now
+dish can remain hidden in a category. The Shimizu projection accepts that
+exact binding only for readback when its prior native receipt proves it was
+hidden or absent. The worker stops if it finds the dish exposed or a reorder
+would write that dish's position.
 
 ### POS-only store menu decision (2026-10-16)
 

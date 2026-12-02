@@ -24,7 +24,7 @@ type SourceAction=
   |{action:'approve-removal-for-store';reviewToken:string;storeId:string};
 
 type RemovalReview=UberRemovalReview&{
-  storePublication?:{approvedAt:string;expectedCaptureId?:string;queuedAt?:string;failed?:boolean};
+  storePublication?:{approvedAt:string;expectedCaptureId?:string;queuedAt?:string;failed?:boolean;preflightFailed?:boolean};
 };
 
 type Job={id:string;platform:string;storePublicationCaptureId?:string|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
@@ -207,7 +207,7 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
   const reviewStoreName=source?.store_name?.trim()||label('この店舗','本店','本店');
   const scopedMenuReview=storeOnlyRemoval&&review?.targets.length===0;
   const reviewApproved=storeOnlyRemoval?storePublication?.approvedAt:review?.approvedAt;
-  const reviewCaptureFailed=storeOnlyRemoval&&storePublication?.failed===true&&!storePublication.queuedAt;
+  const reviewCaptureFailed=storeOnlyRemoval&&(storePublication?.preflightFailed===true||storePublication?.failed===true&&!storePublication.queuedAt);
   const active=data?.jobs.some(job=>['pending','processing'].includes(job.status))||orderWorking;
   const failed=data?.jobs.filter(job=>job.status==='failed')??[];
   const jobLabel=(job:Job)=>{
@@ -266,6 +266,7 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
           <ul>{review.targets.map((target,index)=><li key={`${target.key}-${index}`}>{target.name}</li>)}</ul>
         </details>}
         {reviewCaptureFailed&&<p role="status">{label('Uber の再読み取りで変更を確認できませんでした。','重新读取 Uber 时未能核实变更。','重新讀取 Uber 時未能核實變更。')}</p>}
+        {storePublication?.preflightFailed&&<p role="status">{label('両方の配信が書き込み前に停止しました。Uber を再確認してから再配信できます。','两平台均在写入前停止。重新核对 Uber 后可以再同步。','兩平台均在寫入前停止。重新核對 Uber 後可以再同步。')}</p>}
         {reviewApproved&&!reviewCaptureFailed?<p role={storeOnlyRemoval?'status':undefined}>{storeOnlyRemoval&&storePublication?.queuedAt
           ?label('Rocket Now・出前館への配信を予約しました。各連携先の反映結果は下に表示します。','已将 Rocket Now 和出前館的发布任务加入队列。请在下方查看各平台的同步结果。','已將 Rocket Now 和出前館的發佈工作加入佇列。請在下方查看各平台的同步結果。')
           :storeOnlyRemoval&&storePublication?.expectedCaptureId

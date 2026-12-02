@@ -13,7 +13,8 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 - **范围**　清水店的审核只发布到清水店 Rocket Now 和出前館。两店共用的 まぁ麻 菜单、POS、Web 预约保留共用版本。出前館继续由东京 VPS 执行并校验公开配送价，现有库存保护继续适用。
 - **实现**　OS 审核绑定门店和最新 Uber 完整快照。重新读取一致后才发给两家平台，领取和回执也验证同一审批。主要入口为 `app/api/menus/uber-source/route.ts`、`app/os/menus/UberSourcePanel.tsx`、`lib/uber-menu-source-sync.ts` 和 `lib/uber-store-publication.ts`。无需数据库迁移或更新 Bridge 安装包。
 - **验证**　从 GitHub main `24c5f9b` 独立检出。PGlite 中模拟审核、重新读取、两个命令和共用菜单保持原样，共 102 项测试通过。日文、简体中文和繁体中文界面以桌面、平板和手机尺寸验证，隔离环境 webpack 生产构建通过。
-- **上线验收**　发布代码前已核对生产共享菜单仍为第 84 版、48 条待审。上线后按正常 OS 入口提交清水店审核，确认 Uber 复读和两平台独立回执，记录全部完成或平台保留待核对的范围。
+- **首轮上线与原生证据**　`eadc443` 的 Vercel 生产候选 `dpl_C1hEGdeTFHr5t4Tk6h8V3cmiX5va` 已切换两个域名。23:14 JST 清水店审核复读一致，正常生成两平台任务。两店共用菜单 783 条商品、类别、分组、选项和关系摘要保持一致，第 84 版未前进。首次两平台均停止在写入前。
+- **恢复原因与验证**　Rocket 原生读取证实饮料和小食各留一条已隐藏的历史归档商品，活跃商品顺序与 Uber 相符。恢复时这些对象只参与回读。东京 VPS 的 systemd 专用只读凭据有效，兼容其根用户所有的 0440 文件；保留加密配置、禁止符号链接及其他权限限制。OS 仅在同一审核的两平台均确认写入前停止时允许重新读取并构建任务。
 
 ### 2026-12-01 · Codex 与 Antigravity 交接
 

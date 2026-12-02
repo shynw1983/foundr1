@@ -1,5 +1,31 @@
 import {ensureUberAuthorityObject} from './uber-authority-create.mjs';
 import {isCreationHoldReleased} from './uber-authority-hold-release.mjs';
+import {rocketPhysicalId} from './rocket-menu-client.mjs';
+
+const shimizuRocketPublication = {
+  sourceId:'87e2dfe2-a0a8-4a1a-b6ab-29d552e155ff',
+  storeId:'ed6c3b1f-e68a-4cbd-92e2-06a800eb7183',
+  merchantId:'118575',
+};
+const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
+
+function isScopedRocketPublication(payload) {
+  const scope=payload.storePublication;
+  return payload.platformKey==='rocket_now'
+    &&Object.entries(shimizuRocketPublication).every(([key,value])=>payload[key]===value)
+    &&scope?.storeId===payload.storeId&&typeof scope.token==='string'&&uuid.test(scope.token)
+    &&typeof scope.hash==='string'&&/^[0-9a-f]{64}$/u.test(scope.hash)
+    &&typeof scope.expectedCaptureId==='string'&&uuid.test(scope.expectedCaptureId)
+    &&typeof scope.queuedAt==='string'&&Number.isFinite(Date.parse(scope.queuedAt));
+}
+
+function validReadbackMapping(mapping) {
+  if(typeof mapping?.externalId!=='string')return false;
+  try {
+    const id=rocketPhysicalId(mapping.externalId);
+    return String(Number(id))===id;
+  } catch {return false;}
+}
 
 export function authorityTargetProgress(target,payload) {
   const parent=payload.targets.find(row=>row.targetId===target.parentId);
@@ -18,6 +44,9 @@ export function validateAuthorityCommand(payload,platform,merchantId) {
       ||!['category','option_group','item','option'].includes(target.kind)
       ||!Array.isArray(target.mappings)||!/^FS[0-9a-f]{14}$/.test(target.marker))throw Error('uber_authority_target_invalid');
     keys.add(target.sourceKey);
+    if(target.readbackOnly===true&&(!isScopedRocketPublication(payload)||target.kind!=='item'
+      ||target.archived!==true||target.quarantined||!target.mappings.length
+      ||!target.mappings.every(validReadbackMapping)))throw Error('uber_authority_readback_target_invalid');
     if(!target.archived&&['item','option'].includes(target.kind)&&(!Number.isSafeInteger(target.price)||target.price<0))throw Error('uber_authority_price_invalid');
   }
 }
@@ -51,6 +80,7 @@ export async function runUberAuthorityPublication(payload,driver,reportProgress)
   const contentSummary={checkedTargets:active.length,totalTargets:active.length,
     skippedTargets:active.length-contentWork.length,contentChanges:contentWork.length};
   await reportProgress({phase:'preflight',...contentSummary,contentCompleted:0});
+  const retirements=payload.targets.filter(target=>target.archived&&!target.quarantined&&target.readbackOnly!==true);
   const retireTargets=async targets=>{
     if(!targets.length)return;
     let retired=0;
@@ -80,7 +110,7 @@ export async function runUberAuthorityPublication(payload,driver,reportProgress)
   }
   // Remove retired choices before validating the remaining group membership.
   // Content updates never restore stock; removals cannot expose a new choice.
-  await retireTargets(payload.targets.filter(target=>target.archived&&!target.quarantined&&['option','item'].includes(target.kind)));
+  await retireTargets(retirements.filter(target=>['option','item'].includes(target.kind)));
   // Relationship changes come last, after children are persisted and hidden.
   const relationshipTotal=active.filter(target=>['option_group','item','category'].includes(target.kind)).length;
   completed=0;
@@ -94,7 +124,7 @@ export async function runUberAuthorityPublication(payload,driver,reportProgress)
       await reportProgress({phase:'relationships',completed:++completed,total:relationshipTotal});
     }
   }
-  await retireTargets(['option_group','category'].flatMap(kind=>payload.targets.filter(target=>target.archived&&!target.quarantined&&target.kind===kind)));
+  await retireTargets(['option_group','category'].flatMap(kind=>retirements.filter(target=>target.kind===kind)));
   if(typeof driver.updateCategoryOrder==='function') {
     await reportProgress({phase:'relationships',completed:relationshipTotal,total:relationshipTotal,orderScope:'categories'});
     await driver.updateCategoryOrder(payload);
@@ -121,6 +151,7 @@ export async function runUberAuthorityPublication(payload,driver,reportProgress)
       // hidden; all parent memberships are independently verified above.
       const occurrence=target.mappings.find(mapping=>mapping.externalId===row.externalId);
       if(['item','option'].includes(target.kind)&&occurrence?.created===true
+        &&!(target.readbackOnly===true&&row.exists===false)
         &&!isCreationHoldReleased(payload,target,occurrence)&&row.hidden!==true)throw Error(`uber_authority_draft_exposed:${target.sourceKey}`);
     }
     for(const mapping of target.mappings)if(!rows.some(row=>row.externalId===mapping.externalId))throw Error(`uber_authority_occurrence_unverified:${target.sourceKey}`);

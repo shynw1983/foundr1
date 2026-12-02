@@ -393,3 +393,31 @@ test('store-scoped approval rejects stale tokens, foreign stores, and active wor
     assert.deepEqual(f.h.signals,[]);
   }finally {await f.db.close();}
 });
+
+
+test('scoped rebuild requires both exact platform tasks to have stopped before writing',sqlTestOptions,async()=>{
+  const f=await getFixture(true);
+  try {
+    const approval={action:'approve-removal-for-store',brandId:'brand-id',storeId:f.source.store_id,reviewToken:f.review.token};
+    assert.equal((await f.h.post(request(approval))).status,200);
+    const {rows:[capture]}=await f.db.query("select id from local_bridge_commands where command_type='capture_menu_snapshot'");
+    await f.db.query("update local_bridge_commands set status='succeeded' where id=$1",[capture.id]);
+    await f.db.query("update menu_uber_sources set publish_config=jsonb_set(publish_config,'{removalReview,storePublication,queuedAt}',to_jsonb(now()))");
+    const payload={sourceId:f.source.id,revision:39,authoritativePublication:true,
+      storePublication:{token:f.review.token,expectedCaptureId:capture.id}};
+    await f.add({id:'rocket-stop',status:'failed',payload});
+    await f.add({id:'demae-stop',platform:'demae_can',status:'failed',payload,
+      result:{demaeVpsFailure:{state:'confirmed_failed'},demaeVpsWriteGrantedAt:'old-grant'}});
+    await f.db.query("update local_bridge_commands set last_error=case platform when 'rocket_now' then 'uber_authority_preflight_blocked:2' else 'demae_vps_confirmed_failed' end where id in ('rocket-stop','demae-stop')");
+    assert.equal((await f.h.post(request(approval))).status,409,'a write grant cannot be replayed');
+    await f.db.query("update local_bridge_commands set result=result-'demaeVpsWriteGrantedAt',status='succeeded' where id='demae-stop'");
+    assert.equal((await f.h.post(request(approval))).status,409,'a completed sibling is not rebuilt');
+    await f.db.query("update local_bridge_commands set status='failed' where id='demae-stop'");
+    assert.equal((await f.state()).source.removalReview.storePublication.preflightFailed,true);
+    assert.equal((await f.h.post(request(approval))).status,200);
+    const {rows:[updated]}=await f.db.query("select publish_config->'removalReview'->'storePublication' as approval from menu_uber_sources");
+    assert.notEqual(updated.approval.expectedCaptureId,capture.id);
+    assert.equal(updated.approval.queuedAt,undefined);
+    assert.equal((await f.h.post(request(approval))).status,409,'rebuild reserves one capture');
+  }finally{await f.db.close();}
+});
