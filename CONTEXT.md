@@ -13,7 +13,8 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 - 总部在 OS 本部受注补录实际线下交付，门店按批确认实收数量。按日本月末阻止未确认交付漏账，零收、短收、历史月份、取消余量及重复提交沿用原单价及门店权限。
 - 总部在 `/os/settings/invoice`、门店在 `/os/stores/invoice` 设置品牌名、Logo、电子角印、开票及收款资料。开具的 PDF 和 Excel 固定编号、金额及当时的品牌图像。无 Logo 时使用品牌文字；单一有效品牌的门店预填该品牌，多品牌门店可自行填写。
 - 数据入口为 `lib/hq-supply-orders-api.ts`、`app/api/invoice-documents/` 及 `app/components/invoices/`。定向迁移为 `20261204_hq_supply_invoice_receipt_guard.sql`、`20261204_invoice_documents.sql`、`20261204_hq_supply_manual_handover.sql`。不要用全量 schema 替代。
-- 从生产 SHA `2f3cae0` 隔离检出。PGlite 供货、账单、权限和图片历史测试通过，Chrome 验证 390/768/1400px、PDF 实际导出及 Excel 两张图片的锚点。webpack 生产构建通过 191 页。发布后由门店在设置中保存自己的实际 Logo、角印与收款资料。
+- 从生产 SHA `2f3cae0` 隔离检出。PGlite 供货、账单、权限和图片历史测试通过，Chrome 验证 390/768/1400px、PDF 实际导出及 Excel 两张图片的锚点。webpack 生产构建通过 191 页。下一步由门店在设置中保存自己的实际 Logo、角印与收款资料。
+- 2026-12-04 21:39 JST 完成正式回读。GitHub main 应用提交 `7997b837bb8b0e9f4f58a4a9c64d1fd7041b644c` 对应 Vercel Production `dpl_Cbhh3M3jnjpEpTsjB3Xcwkm7STND`。三个迁移在生产分支 `br-divine-star-ap7iwkgk` 的同一事务完成，已回读收货保护、线下交付函数及 Logo 快照字段。两个正式域名均指向此部署，自动域名指派关闭。已核对两域的请求书模板、登录保护、Store 0.2.45（57）下载摘要、Bridge 清单及切换后 21:39:26 JST 的试点自然心跳。实际商户的图像、账单与付款记录由经办人按真实业务填写。
 
 ### 2026-12-02 · 清水店 Uber 限定门店同步
 
