@@ -41,6 +41,7 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   serverExternalPackages: ["@sparticuz/chromium"],
   outputFileTracingIncludes: {
+    "/api/invoice-documents/pdf": ["./node_modules/@sparticuz/chromium/bin/**/*", "./fonts/NotoSansCJKjp-Regular.otf"],
     "/api/sns": ["./assets/sns/*.png"],
     "/api/public/orders/receipt/preview-pdf": [
       "./node_modules/@sparticuz/chromium/bin/**/*",
@@ -59,6 +60,7 @@ const nextConfig: NextConfig = {
     ]
   },
   outputFileTracingExcludes: {
+    "/api/invoice-documents/pdf": ["./public/downloads/**/*", "./outputs/**/*", "./output/**/*"],
     "/api/public/orders/receipt/preview-pdf": [
       "./public/downloads/**/*",
       "./Foundr1Android/**/*",

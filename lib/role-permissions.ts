@@ -45,6 +45,24 @@ export const rolePermissionDefinitions: RolePermissionDefinition[] = [
     navPaths: ["/os/supply-orders"]
   },
   {
+    key: "invoices.manageIssuer",
+    label: "請求書の発行者設定",
+    description: "請求書に使用する自社情報、振込先、電子角印を変更できます。",
+    category: "請求書",
+    defaultRoles: ["owner", "store_owner"],
+    availableRoles: ["owner", "manager", "store_owner", "store_manager"],
+    lockedRoles: ["owner"]
+  },
+  {
+    key: "invoices.issue",
+    label: "取引先への請求書発行",
+    description: "担当範囲の発行者情報と角印で請求書を発行し、発行履歴を閲覧できます。",
+    category: "請求書",
+    defaultRoles: ["owner", "manager", "store_owner"],
+    availableRoles: ["owner", "manager", "store_owner", "store_manager"],
+    lockedRoles: ["owner"]
+  },
+  {
     key: "module.analytics",
     label: "経営分析",
     description: "売上、人件費、原価、経費、月次損益を表示します。",

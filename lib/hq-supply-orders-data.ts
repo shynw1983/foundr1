@@ -90,7 +90,7 @@ export async function readHqSupplyOrders(storeId: string, headquarters: boolean,
       coalesce((
         select jsonb_agg(jsonb_build_object(
           'id', o.id, 'createdAt', o.created_at, 'status', o.status, 'expectedDate', o.expected_date,
-          'source', o.source,
+          'source', case when o.manual_request ? 'manualHandover' then 'headquarters_handover' else o.source end,
           'enteredAt', case when ${headquarters} then o.entered_at end,
           'enteredByName', case when ${headquarters} then submitter.name end,
           'manualReason', case when ${headquarters} then o.manual_reason end,
@@ -213,6 +213,10 @@ export async function readHqSupplyOrders(storeId: string, headquarters: boolean,
 
 export async function applyHqSupplyAction(storeId: string, employeeId: string, action: string, payload: Record<string, unknown>, enqueuePush = false) {
   const serialized = JSON.stringify(payload);
+  if (action === "manualDelivery") {
+    const [row] = await sql`select hq_supply_manual_handover(${storeId}::uuid, ${employeeId}::uuid, ${serialized}::jsonb)::text as id`;
+    return typeof row?.id === "string" ? row.id : null;
+  }
   if (action === "manualOrder") {
     const [row] = await sql`select hq_supply_manual_order(${storeId}::uuid, ${employeeId}::uuid, ${serialized}::jsonb)::text as id`;
     return typeof row?.id === "string" ? row.id : null;

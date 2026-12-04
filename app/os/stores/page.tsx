@@ -1,5 +1,6 @@
 "use client";
 
+import { InvoiceSettingsLink } from "../../components/invoices/InvoiceWorkspace";
 import { Boxes, ClipboardList, FileText, Lightbulb, MessageSquareWarning, MonitorSmartphone, PackageCheck, Search, Store, Truck, LogOut, UserCog } from "lucide-react";
 import { loadCurrentEmployee } from "../components/currentEmployeeStore";
 import { canSendHqAlert } from "../../../lib/store-hq-alert-policy";
@@ -920,6 +921,7 @@ function HeadquartersStoresPage() {
           <div>
             <p className="eyebrow">店舗とブランドの基本情報</p>
             <h2>店舗・ブランド</h2>
+            <InvoiceSettingsLink hq={false}/>
             {canSendAlert ? <a className="secondary-button" href="/os/stores/alerts">本部からの即時連絡</a> : null}
             <span className="source-indicator">{dataSource === "neon" ? "データ同期済み" : "読み込み中"}</span>
           </div>

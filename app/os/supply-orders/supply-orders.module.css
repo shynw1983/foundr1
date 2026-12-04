@@ -584,3 +584,11 @@
 }
 
 .manualEntry[open] .disclosureIcon { transform: rotate(180deg); }
+
+.statuses { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.statuses .badge { white-space: normal; }
+.receiptWarning { padding: 12px; border: 1px solid #edce9d; border-radius: 8px; background: #fff8eb; }
+.receiptWarning p, .receiptWarning ul { margin: 5px 0 0; }
+.receiptWarning ul { display: grid; gap: 6px; padding-inline-start: 1.2em; }
+.receiptWarning li span { display: block; font-size: 13px; overflow-wrap: anywhere; }
+.receiptWarning a { text-decoration: underline; }

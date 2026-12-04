@@ -1,5 +1,6 @@
 "use client";
 
+import { InvoiceWorkspace } from "../../components/invoices/InvoiceWorkspace";
 import { Bell, CalendarDays, ChevronDown, ClipboardList, Package, PackageCheck, ReceiptText, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { MobileNavMenu } from "../components/MobileNavMenu";
@@ -8,7 +9,7 @@ import { useOsTranslation } from "../components/OsTranslationProvider";
 import { UserBadge } from "../components/UserBadge";
 import { useOsSupplyPush } from "../components/OsSupplyPushProvider";
 import { HqSupplyChangeForm } from "../../components/HqSupplyChangeForm";
-import { supplyChangeReasonLimit, supplyAccountedQuantity, supplyCancelledOrderLabel, supplyRemainingPlans, supplyRemainingQuantity, type SupplyChangePayload, type SupplyChangeRecord, type SupplyPlanBatch } from "../../../lib/hq-supply-order-changes";
+import { supplyChangeReasonLimit, supplyReceivedQuantity, supplyReceiptProgress, supplyHandoverLabel, supplyCancelledOrderLabel, supplyRemainingPlans, supplyRemainingQuantity, type SupplyChangePayload, type SupplyChangeRecord, type SupplyPlanBatch } from "../../../lib/hq-supply-order-changes";
 import { supplyOrderMaxLines, supplyOrderMaxQuantity } from "../../../lib/store-supply-order-policy";
 import { translateSupplyOrderCopy } from "./copy";
 import styles from "./supply-orders.module.css";
@@ -34,7 +35,7 @@ type Order = {
   fulfillmentMethod: "delivery" | "pickup" | null;
   preferredAt: string | null;
   scheduledAt: string | null;
-  source?: "store" | "headquarters_manual";
+  source?: "store" | "headquarters_manual" | "headquarters_handover";
   enteredAt?: string | null;
   enteredByName?: string | null;
   manualReason?: string | null;
@@ -64,6 +65,7 @@ type Invoice = {
 };
 type Overview = {
   employeeId: string;
+  canIssueInvoices?: boolean;
   stores: { id: string; name: string }[];
   storeId: string | null;
   catalog: SupplyProduct[];
@@ -92,7 +94,8 @@ type CorrectHandoverTimeAction = {
   action: "correctHandoverTime"; deliveryId: string; requestId: string; shippedAt: string; expectedShippedAt: string;
 };
 type ManualOrderAction = {
-  action: "manualOrder";
+  action: "manualOrder" | "manualDelivery";
+  shippedAt?: string;
   requestId: string;
   fulfillmentMethod: "pickup" | "delivery";
   orderedAt?: string;
@@ -107,7 +110,7 @@ type Action = RetryAction
   | { action: "resolveChange"; changeId: string; decision: "approve" | "reject" }
   | { action: "catalog"; productId: string; unitPrice: number; active: boolean }
   | { action: "accept"; orderId: string; expectedDate: string | null; scheduledAt: string | null; items: { itemId: string; quantity: number }[] }
-  | { action: "invoice"; month: string }
+  | { action: "invoice"; month: string; expectedAmount: number }
   | { action: "paid"; invoiceId: string };
 type Translate = (text: string) => string;
 type Save = (action: Action) => Promise<boolean>;
@@ -158,9 +161,7 @@ function orderStatus(order: Order) {
   if (order.closeReason === "cancelled") return supplyCancelledOrderLabel(order.items);
   if (order.closeReason === "replaced") return "再発注に切替済み";
   if (order.status !== "accepted") return orderLabels[order.status];
-  if (order.items.some(item => supplyRemainingQuantity(item) > 0)) return order.fulfillmentMethod === "pickup" ? "引渡待ち" : "未発送";
-  if (order.items.some(item => item.deliveries.some(delivery => delivery.receivedQuantity === null))) return "受領待ち";
-  return "受領済み";
+  return supplyHandoverLabel(order.items, order.fulfillmentMethod === "pickup");
 }
 
 function pendingActionKey(employeeId: string, storeId: string) {
@@ -177,7 +178,7 @@ function readPendingAction(key: string): RetryAction | null {
       && (action.shippedAt === undefined || typeof action.shippedAt === "string") ? action : null;
     if (action.action === "correctHandoverTime") return typeof action.deliveryId === "string" && typeof action.shippedAt === "string"
       && typeof action.expectedShippedAt === "string" ? action : null;
-    if (action.action === "manualOrder" && ["pickup", "delivery"].includes(action.fulfillmentMethod)
+    if ((action.action === "manualOrder" || action.action === "manualDelivery" && typeof action.shippedAt === "string") && ["pickup", "delivery"].includes(action.fulfillmentMethod)
       && Array.isArray(action.items) && action.items.length > 0 && action.items.length <= supplyOrderMaxLines
       && action.items.every(item => typeof item.productId === "string" && typeof item.unit === "string"
         && Number.isSafeInteger(item.quantity) && item.quantity > 0 && item.quantity <= supplyOrderMaxQuantity
@@ -246,6 +247,7 @@ function OrderCard({ order, storeId, t, saving, pending, focused, onSave }: {
   order: Order; storeId: string; t: Translate; saving: boolean; pending: boolean; focused: boolean; onSave: Save;
 }) {
   const status = orderStatus(order);
+  const receipt = supplyReceiptProgress(order.items);
   const pickup = order.fulfillmentMethod === "pickup";
   const closed = Boolean(order.closeReason);
   const editable = !closed && order.status !== "declined";
@@ -272,6 +274,7 @@ function OrderCard({ order, storeId, t, saving, pending, focused, onSave }: {
       <div>
         <h3 title={order.id}>{t("発注番号")} {shortId(order.id)}</h3>
         <span className={styles.muted}>{dateTime(order.createdAt)}</span>
+        {order.source === "headquarters_handover" && <span className={styles.badge}>{t("システム外の引渡")}</span>}
         {order.source === "headquarters_manual" && <span className={styles.badge}>{t("本部で登録")}</span>}
         {!pickup && !order.revision && !closed && order.status !== "declined" && order.expectedDate && <span className={styles.muted}>{t("発送予定日")} {order.expectedDate}</span>}
         {order.fulfillmentMethod && <dl className={styles.schedule}>
@@ -280,9 +283,12 @@ function OrderCard({ order, storeId, t, saving, pending, focused, onSave }: {
           {!order.revision && !closed && order.scheduledAt && <div><dt>{t(pickup ? "受取確定日時" : "納品確定日時")}</dt><dd><ScheduledTime value={order.scheduledAt} /></dd></div>}
         </dl>}
       </div>
-      <span className={styles.badge} data-state={status === "確認待ち" ? "waiting" : status === "受領済み" ? "done" : undefined}>{t(status)}</span>
+      <div className={styles.statuses}>
+        <span className={styles.badge} data-state={status === "確認待ち" ? "waiting" : undefined}>{t(status)}</span>
+        {receipt.label && <strong className={styles.badge} data-state={receipt.pendingBatches ? "waiting" : "done"}>{t(receipt.label)}</strong>}
+      </div>
     </header>
-    {order.source === "headquarters_manual" && <div className={styles.manualRecord}>
+    {(order.source === "headquarters_manual" || order.source === "headquarters_handover") && <div className={styles.manualRecord}>
       {order.enteredAt && <p className={styles.help}>{t("登録日時")} {dateTime(order.enteredAt)}{order.enteredByName ? ` · ${order.enteredByName}` : ""}</p>}
       {order.manualReason && <p className={styles.help}>{t("受付メモ")} · {order.manualReason}</p>}
     </div>}
@@ -326,14 +332,16 @@ function OrderCard({ order, storeId, t, saving, pending, focused, onSave }: {
           <div>
             <h4>{item.name}</h4>
             <p>{t("当初発注")} {item.requestedQuantity} {item.unit} · {t("現行数量")} {item.effectiveQuantity ?? item.acceptedQuantity ?? item.requestedQuantity} {item.unit} · {yen.format(item.unitPrice)}</p>
-            <p>{t("記録済み数量")} {supplyAccountedQuantity(item)} {item.unit}</p>
+            <p>{t("店舗の実受領数量")} {supplyReceivedQuantity(item)} {item.unit}</p>
             {plans.length > 0 && <ul className={styles.deliveries} aria-label={t("未交付分の予定")}>
               {plans.map((batch, index) => <li key={batch.id ?? index}><span>{batch.scheduledAt ? <ScheduledTime value={batch.scheduledAt} /> : t("日付未定")}</span><span>{batch.quantity} {item.unit}</span></li>)}
             </ul>}
             {item.deliveries.length > 0 && <ul className={styles.deliveries}>{item.deliveries.map(delivery => <li key={delivery.id}>
               <strong>{dateTime(delivery.shippedAt)}</strong>
               <span>{t(pickup ? "引渡済み" : "発送済み")} {delivery.quantity} {item.unit}</span>
-              <span>{delivery.receivedQuantity === null ? t("受領待ち") : `${t("受領")} ${delivery.receivedQuantity} ${item.unit}`}</span>
+              <span>{delivery.receivedQuantity === null ? t("店舗受領待ち") : `${t("受領")} ${delivery.receivedQuantity} ${item.unit}`}</span>
+              {delivery.receivedQuantity !== null && delivery.receivedQuantity < delivery.quantity &&
+                <strong>{t("店舗確認済み（数量差異あり）")}</strong>}
               <HandoverTimeCorrection delivery={delivery} pickup={pickup} disabled={saving || pending} t={t} onSave={onSave} />
             </li>)}</ul>}
           </div>
@@ -423,7 +431,7 @@ function HandoverForm({ itemId, remaining, pickup, disabled, t, onSave }: {
   </form>;
 }
 
-function ManualOrderForm({ data, t, disabled, onSave }: { data: Overview; t: Translate; disabled: boolean; onSave: Save }) {
+function ManualOrderForm({ data, t, disabled, onSave, delivered = false }: { delivered?: boolean; data: Overview; t: Translate; disabled: boolean; onSave: Save }) {
   type DraftLine = SupplyProduct & { quantity: string };
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [productId, setProductId] = useState("");
@@ -451,8 +459,8 @@ function ManualOrderForm({ data, t, disabled, onSave }: { data: Overview; t: Tra
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (disabled || !valid) return;
-    await onSave({ action: "manualOrder", requestId: crypto.randomUUID(), fulfillmentMethod: method,
-      ...(timeChanged ? { orderedAt } : {}), scheduledAt: scheduledAt || null,
+    await onSave({ action: delivered ? "manualDelivery" : "manualOrder", requestId: crypto.randomUUID(), fulfillmentMethod: method,
+      ...(delivered ? { shippedAt: orderedAt } : timeChanged ? { orderedAt } : {}), scheduledAt: delivered ? null : scheduledAt || null,
       ...(reason.trim() ? { reason: reason.trim() } : {}),
       items: lines.map(line => ({ productId: line.productId, unit: line.unit, unitPrice: line.unitPrice, quantity: Number(line.quantity) })) });
   }
@@ -460,19 +468,19 @@ function ManualOrderForm({ data, t, disabled, onSave }: { data: Overview; t: Tra
   return <details className={`panel ${styles.manualEntry}`} onToggle={event => {
     if (event.currentTarget.open && !timeChanged) setOrderedAt(tokyoMinute());
   }}>
-    <summary><ClipboardList size={17} aria-hidden="true" />{t("電話・店頭の発注を登録")}<ChevronDown size={15} aria-hidden="true" className={styles.disclosureIcon} /></summary>
-    <p className={styles.help}>{t("電話やメッセージで合意した発注を、受注確定済みで登録します。")}</p>
-    <p className={styles.help}>{t("登録後、発送・引渡と店舗の受領をそれぞれ記録してください。")}</p>
+    <summary><ClipboardList size={17} aria-hidden="true" />{t(delivered ? "システム外の引渡を登録" : "電話・店頭の発注を登録")}<ChevronDown size={15} aria-hidden="true" className={styles.disclosureIcon} /></summary>
+    <p className={styles.help}>{t(delivered ? "システム外で実際に引き渡した商品・数量・日時を記録します。店舗の受領確認後に請求対象となります。" : "電話やメッセージで合意した発注を、受注確定済みで登録します。")}</p>
+    {!delivered && <p className={styles.help}>{t("登録後、発送・引渡と店舗の受領をそれぞれ記録してください。")}</p>}
     {!offers.length ? <p className={styles.help}>{t("この店舗の供給商品を先に登録してください。")}</p> : <form onSubmit={event => void submit(event)}>
       <fieldset disabled={disabled}>
         <div className={styles.manualFields}>
           <label>{t("受取方法")}<select value={method} onChange={event => setMethod(event.target.value === "delivery" ? "delivery" : "pickup")}>
             <option value="pickup">{t("本部で受取")}</option><option value="delivery">{t("店舗へ配送")}</option>
           </select></label>
-          <label>{t("発注日時 (JST)")}<input type="datetime-local" value={orderedAt} max={tokyoMinute()} required
+          <label>{t(delivered ? "実際の引渡日時 (JST)" : "発注日時 (JST)")}<input type="datetime-local" value={orderedAt} max={tokyoMinute()} required
             onChange={event => { setOrderedAt(event.target.value); setTimeChanged(true); }} /></label>
-          <label>{t(method === "pickup" ? "受取確定日時 (JST)" : "納品確定日時 (JST)")}
-            <input type="datetime-local" value={scheduledAt} onChange={event => setScheduledAt(event.target.value)} /></label>
+          {!delivered && <label>{t(method === "pickup" ? "受取確定日時 (JST)" : "納品確定日時 (JST)")}
+            <input type="datetime-local" value={scheduledAt} onChange={event => setScheduledAt(event.target.value)} /></label>}
           <label>{t("受付メモ（任意）")}<textarea rows={2} maxLength={supplyChangeReasonLimit} value={reason}
             placeholder={t("電話・メッセージなど、受付内容を記録")}
             onChange={event => setReason(event.target.value)} /></label>
@@ -494,7 +502,7 @@ function ManualOrderForm({ data, t, disabled, onSave }: { data: Overview; t: Tra
         {stale && <p className={styles.warning} role="alert">{t("供給内容が変わりました。商品を追加し直してください。")}</p>}
         <div className={`${styles.formActions} ${styles.manualTotal}`}>
           <span>{t("合計（税込）")} <strong>{yen.format(total)}</strong></span>
-          <button type="submit" className="primary-button" disabled={!valid}>{t("受注として登録")}</button>
+          <button type="submit" className="primary-button" disabled={!valid}>{t(delivered ? "引渡済みとして登録" : "受注として登録")}</button>
         </div>
       </fieldset>
     </form>}
@@ -508,7 +516,7 @@ function Orders({ orders, storeId, t, saving, pending, focusedOrderId, onSave }:
   const [query, setQuery] = useState("");
   const search = query.trim().toLocaleLowerCase();
   const match = (order: Order) => !search || [order.id, ...order.items.map(item => item.name)].some(part => part.toLocaleLowerCase().includes(search));
-  const needsAttention = (order: Order) => !order.closeReason && (order.status === "requested"
+  const needsAttention = (order: Order) => supplyReceiptProgress(order.items).pendingBatches > 0 || !order.closeReason && (order.status === "requested"
     || order.status === "accepted" && order.items.some(item => supplyRemainingQuantity(item) > 0)
     || order.changes?.some(change => change.status === "pending"));
   const shown = orders.filter(order => match(order) && (!unhandled || needsAttention(order)));
@@ -604,24 +612,40 @@ function Invoices({ data, t, saving, onSave }: { data: Overview; t: Translate; s
   const [month, setMonth] = useState(closedMonth);
   const issued = data.invoices.reduce((total, invoice) => total + invoice.total, 0);
   const unpaid = data.invoices.reduce((total, invoice) => total + (invoice.paidAt ? 0 : invoice.total), 0);
-  const unbilled = data.unbilled?.reduce((total, batch) => total + batch.amount, 0);
-  const billable = data.unbilled?.some(batch => batch.month <= month);
+  const amount = data.unbilled?.filter(batch => batch.month <= month).reduce((total, batch) => total + batch.amount, 0);
+  const pendingReceipts = data.orders.flatMap(order => order.items.flatMap(item => item.deliveries
+    .filter(batch => batch.receivedQuantity === null && tokyoMinute(Date.parse(batch.shippedAt)).slice(0, 7) <= month)
+    .map(batch => ({ orderId: order.id, item, batch }))));
+  const pendingAmount = pendingReceipts.reduce((total, { item, batch }) => total + item.unitPrice * batch.quantity, 0);
   const monthClosed = data.invoices.some(invoice => invoice.month >= month);
   const store = data.stores.find(option => option.id === data.storeId)?.name ?? "";
+  const canIssue = Boolean(month && month <= closedMonth && !monthClosed && amount && !pendingReceipts.length && !saving);
   const stats = data.monthlyStats?.find(period => period.month === month);
 
   return <>
+    {data.canIssueInvoices && data.storeId && <InvoiceWorkspace hq storeId={data.storeId} storeName={store}/>}
     <section className={`panel ${styles.panel}`}>
       <dl className={styles.metrics}>
-        {unbilled !== undefined && <div><dt>{t("未請求額")}</dt><dd>{yen.format(unbilled)}</dd></div>}
+        {amount !== undefined && <div><dt>{t("対象月末までの受領済み未請求額")}</dt><dd>{yen.format(amount)}</dd></div>}
         <div><dt>{t("請求済み")}</dt><dd>{yen.format(issued)}</dd></div>
         <div><dt>{t("未入金額")}</dt><dd>{yen.format(unpaid)}</dd></div>
       </dl>
-      <form className={styles.toolbar} onSubmit={event => { event.preventDefault(); void onSave({ action: "invoice", month }); }}>
+      <form className={styles.toolbar} onSubmit={event => { event.preventDefault(); if (canIssue && amount !== undefined) void onSave({ action: "invoice", month, expectedAmount: amount }); }}>
         <label>{t("請求対象月")}<input type="month" value={month} max={currentTokyoMonth()} required disabled={saving} onChange={event => setMonth(event.target.value)} /></label>
-        <button type="submit" className="primary-button" disabled={saving || !month || month > closedMonth || billable === false || monthClosed}>{t("請求確定")}</button>
+        <button type="submit" className="primary-button" disabled={!canIssue}>{t("請求確定")}</button>
       </form>
-      <p className={styles.help}>{t("選択月の月末までに店舗が受領した未請求分をまとめます。")}</p>
+      {month && !monthClosed && pendingReceipts.length > 0 && <div className={styles.receiptWarning} role="status">
+        <strong>{t("店舗の受領確認が必要なため、請求を確定できません。")}</strong>
+        <p>{t("未確認の交付分")} · {pendingReceipts.length} {t("件")} · {yen.format(pendingAmount)}</p>
+        <ul>{pendingReceipts.map(({ orderId, item, batch }) => <li key={batch.id}>
+          <a href={`/store/supply-orders?storeId=${data.storeId}&orderId=${orderId}`}>{t("発注番号")} {shortId(orderId)} · {t("店舗の受領画面")}</a>
+          <span>{dateTime(batch.shippedAt)} · {item.name} · {batch.quantity} {item.unit}</span>
+        </li>)}</ul>
+      </div>}
+      <p className={styles.help}>{t(monthClosed ? "この月は締め済みです。"
+        : month > closedMonth ? "終了した月を選択してください。"
+        : !pendingReceipts.length && amount === 0 ? "対象月末までに請求できる受領分はありません。"
+        : "選択月の月末までに店舗が受領した未請求分をまとめます。")}</p>
     </section>
     {month && data.monthlyStats && <section className={`panel ${styles.panel}`}>
       <header className={styles.cardHeader}><h3>{t("月別集計")} · {month}</h3></header>
@@ -659,6 +683,7 @@ function Invoices({ data, t, saving, onSave }: { data: Overview; t: Translate; s
         </li>)}</ul>
       </details>
       <div className={styles.formActions}>
+        {data.canIssueInvoices && data.storeId && <InvoiceWorkspace hq storeId={data.storeId} storeName={store} source={invoice}/>}
         <button type="button" className="secondary-button" onClick={() => downloadInvoice(invoice, store, t)}>{t("CSVを出力")}</button>
         {!invoice.paidAt && <button type="button" className="primary-button" disabled={saving} onClick={() => void onSave({ action: "paid", invoiceId: invoice.id })}>{t("入金済みとして記録")}</button>}
       </div>
@@ -786,6 +811,7 @@ export default function OsSupplyOrdersPage() {
     const params = new URLSearchParams(window.location.search);
     const storeId = params.get("storeId") ?? "";
     const orderId = params.get("orderId") ?? "";
+    if (params.get("tab") === "invoices" && !orderId) setTab("invoices");
     const targetStore = idPattern.test(storeId) ? storeId.toLowerCase() : "";
     if (idPattern.test(orderId)) setFocusedOrderId(orderId.toLowerCase());
     void load(targetStore, true, Boolean(targetStore));
@@ -797,7 +823,7 @@ export default function OsSupplyOrdersPage() {
     const storeId = scoped.storeId!;
     if (pendingAction && (action.action !== pendingAction.action || !("requestId" in action) || action.requestId !== pendingAction.requestId)) return false;
     const key = pendingActionKey(employeeId, storeId);
-    const retryable = action.action === "ship" || action.action === "applyChange" || action.action === "manualOrder" || action.action === "correctHandoverTime";
+    const retryable = action.action === "ship" || action.action === "applyChange" || action.action === "manualOrder" || action.action === "manualDelivery" || action.action === "correctHandoverTime";
     if (retryable) {
       setPendingMutation({ key, action });
       cachePendingAction(key, action);
@@ -828,15 +854,15 @@ export default function OsSupplyOrdersPage() {
       }
       if (!result.id) throw new Error();
       clearPending();
-      if (action.action === "manualOrder") {
+      if (action.action === "manualOrder" || action.action === "manualDelivery") {
         setManualFormVersion(current => current + 1);
         setFocusedOrderId(result.id);
       }
-      setNotice(action.action === "manualOrder" ? "電話・店頭の発注を登録しました。" : "保存しました。");
+      setNotice(action.action === "manualDelivery" ? "引渡を登録しました。店舗の受領確認待ちです。" : action.action === "manualOrder" ? "電話・店頭の発注を登録しました。" : "保存しました。");
       await load(storeId, false);
       return true;
     } catch {
-      setError(action.action === "ship" ? "発送・引渡の結果を確認できません。同じ内容で再確認してください。"
+      setError((action.action === "ship" || action.action === "manualDelivery") ? "発送・引渡の結果を確認できません。同じ内容で再確認してください。"
         : action.action === "applyChange" || action.action === "correctHandoverTime" ? "変更結果を確認できません。同じ内容で再確認してください。"
         : action.action === "manualOrder" ? "発注登録の結果を確認できません。同じ内容で再確認してください。"
         : "操作結果を確認できません。更新して最新の状態を確認してください。");
@@ -881,12 +907,13 @@ export default function OsSupplyOrdersPage() {
         {error && <p className={styles.warning} role="alert">{t(error)}</p>}
         {notice && <p className={styles.success} role="status">{t(notice)}</p>}
         {pendingAction && !saving && <div className={styles.warning} role="status">
-          <span>{t(pendingAction.action === "ship" ? "発送・引渡の結果を確認できません。同じ内容で再確認してください。"
+          <span>{t((pendingAction.action === "ship" || pendingAction.action === "manualDelivery") ? "発送・引渡の結果を確認できません。同じ内容で再確認してください。"
             : pendingAction.action === "manualOrder" ? "発注登録の結果を確認できません。同じ内容で再確認してください。" : "変更結果を確認できません。同じ内容で再確認してください。")}</span>
-          <button className="secondary-button" type="button" disabled={saving || loading || !scoped} onClick={() => void save(pendingAction)}>{t(pendingAction.action === "ship" ? "発送・引渡の結果を再確認" : pendingAction.action === "manualOrder" ? "発注登録の結果を再確認" : "変更結果を再確認")}</button>
+          <button className="secondary-button" type="button" disabled={saving || loading || !scoped} onClick={() => void save(pendingAction)}>{t((pendingAction.action === "ship" || pendingAction.action === "manualDelivery") ? "発送・引渡の結果を再確認" : pendingAction.action === "manualOrder" ? "発注登録の結果を再確認" : "変更結果を再確認")}</button>
         </div>}
         {scoped ? <div key={scoped.storeId!} className={styles.contentBody} aria-busy={loading || saving}>
           {tab === "orders" && <>
+            <ManualOrderForm delivered key={"handover-"+manualFormVersion} data={scoped} t={t} disabled={saving || loading || !employeeId || Boolean(pendingAction)} onSave={save} />
             <ManualOrderForm key={manualFormVersion} data={scoped} t={t} disabled={saving || loading || !employeeId || Boolean(pendingAction)} onSave={save} />
             {scoped.dailyFulfillment && <DailyFulfillment rows={scoped.dailyFulfillment} t={t} scope={dailyScope} disabled={loading || saving}
               onScopeChange={nextScope => {

@@ -1,10 +1,11 @@
 "use client";
 
+import { InvoiceWorkspace, ReceivedInvoice } from "../../components/invoices/InvoiceWorkspace";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { FileText, Package, PackageCheck, RefreshCw, ShoppingCart } from "lucide-react";
 import { supplyOrderMaxLines, supplyOrderMaxQuantity } from "../../../lib/store-supply-order-policy";
-import { supplyAccountedQuantity, supplyCancelledOrderLabel, supplyRemainingPlans, supplyRemainingQuantity, type SupplyChangePayload, type SupplyChangeRecord, type SupplyPlanBatch } from "../../../lib/hq-supply-order-changes";
+import { supplyReceivedQuantity, supplyReceiptProgress, supplyHandoverLabel, supplyCancelledOrderLabel, supplyRemainingPlans, supplyRemainingQuantity, type SupplyChangePayload, type SupplyChangeRecord, type SupplyPlanBatch } from "../../../lib/hq-supply-order-changes";
 import { HqSupplyChangeForm } from "../../components/HqSupplyChangeForm";
 import { StoreSupplyPushSettings } from "../../components/SupplyPushSettings";
 import { useOsTranslation } from "../../os/components/OsTranslationProvider";
@@ -26,6 +27,7 @@ type OrderItem = Omit<CatalogItem, "productId" | "photoUrl"> & {
   deliveries: Delivery[];
 };
 type SupplyOrder = {
+  source?: "store" | "headquarters_manual" | "headquarters_handover";
   id: string;
   createdAt: string;
   status: "requested" | "accepted" | "declined";
@@ -50,6 +52,7 @@ type Invoice = {
 };
 type SupplyData = {
   employeeId: string;
+  canIssueInvoices?: boolean;
   stores: Array<{ id: string; name: string }>;
   storeId: string | null;
   catalog: CatalogItem[];
@@ -82,7 +85,7 @@ const orderNumber = (id: string) => id.slice(0, 8).toUpperCase();
 function orderStatus(order: SupplyOrder) {
   if (order.closeReason === "cancelled") return supplyCancelledOrderLabel(order.items);
   if (order.closeReason === "replaced") return "再発注へ移行済み";
-  return statusLabels[order.status];
+  return order.status === "accepted" ? supplyHandoverLabel(order.items, order.fulfillmentMethod === "pickup") : statusLabels[order.status];
 }
 
 function CatalogThumbnail({ photoUrl }: { photoUrl: string | null }) {
@@ -124,6 +127,37 @@ function readQuantity(value: string, min: number, max: number) {
   return Number.isSafeInteger(quantity) && quantity >= min && quantity <= max ? quantity : null;
 }
 
+function ReceiptActions({ delivery, unit, pickup, disabled, t, onFull, onShort }: {
+  delivery: Delivery; unit: string; pickup: boolean; disabled: boolean; t: (text: string) => string;
+  onFull: () => void; onShort: (quantity: number, receivedAt: string) => void;
+}) {
+  const handoverMinute = new Date(Date.parse(delivery.shippedAt) + 9 * 3600000).toISOString().slice(0, 16);
+  function recordShortReceipt(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const quantity = readQuantity(String(fields.get("quantity") ?? ""), 0, delivery.quantity - 1);
+    if (!disabled && quantity !== null) onShort(quantity, String(fields.get("receivedAt")));
+  }
+  return <div className={styles.receiptActions}>
+    <strong>{t("店舗受領待ち")}</strong>
+    <button type="button" className="primary-button" disabled={disabled} onClick={onFull}>
+      {t(pickup ? "受取を確認" : "納品を確認")} · {delivery.quantity} {unit}
+    </button>
+    <details className={styles.shortReceipt}>
+      <summary>{t("受領数量が少ない場合")}</summary>
+      <form onSubmit={recordShortReceipt}>
+        <label className={styles.quantity}>{t("店舗の実受領数量")} ({unit})
+          <input type="number" name="quantity" required step={1} min={0} max={delivery.quantity - 1} disabled={disabled} />
+        </label>
+        <label>{t("受取・納品日時（日本時間）")}
+          <input type="datetime-local" name="receivedAt" required min={handoverMinute} defaultValue={handoverMinute} disabled={disabled} />
+        </label>
+        <button type="submit" className="secondary-button" disabled={disabled}>{t("実受領数量で確定")}</button>
+      </form>
+    </details>
+  </div>;
+}
+
 async function readDashboard(storeId: string, signal?: AbortSignal) {
   const query = storeId ? `?storeId=${encodeURIComponent(storeId)}` : "";
   const response = await fetch(`${endpoint}${query}`, { cache: "no-store", signal: signal ?? AbortSignal.timeout(12000) });
@@ -144,6 +178,7 @@ export default function StoreSupplyOrdersPage() {
   const [pageError, setPageError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [pendingOnly, setPendingOnly] = useState(false);
   const [section, setSection] = useState<Section>("catalog");
   const [search, setSearch] = useState("");
   const [quantities, setQuantities] = useState<Record<string, string>>({});
@@ -165,6 +200,7 @@ export default function StoreSupplyOrdersPage() {
     const params = new URLSearchParams(window.location.search);
     const explicitStore = params.get("storeId");
     const selectedStore = explicitStore ?? getStoredStoreSelection();
+    if (params.get("tab") === "billing") setSection("billing");
     const requestedOrder = params.get("orderId") ?? "";
     if (idPattern.test(requestedOrder)) {
       setFocusedOrderId(requestedOrder.toLowerCase());
@@ -223,6 +259,9 @@ export default function StoreSupplyOrdersPage() {
     timeZone: "Asia/Tokyo"
   }).format(new Date(`${timestamp}+09:00`));
   const storeId = data?.storeId ?? "";
+  const orders = (data?.orders ?? []).map(order => ({ order, receipt: supplyReceiptProgress(order.items) }));
+  const pendingOrders = orders.filter(({ receipt }) => receipt.pendingBatches > 0);
+  const visibleOrders = pendingOnly ? pendingOrders : orders;
   const items = data?.catalog ?? [];
   const selectedItems = items.flatMap(item => {
     const quantity = readQuantity(quantities[item.productId] ?? "", 1, supplyOrderMaxQuantity);
@@ -292,6 +331,7 @@ export default function StoreSupplyOrdersPage() {
         setQuantities({});
         setFulfillmentMethod(defaultFulfillmentMethod);
         setPreferredAt("");
+        setPendingOnly(false);
         setSection("orders");
         setNotice("本部へ発注しました。");
       } else if (input.action === "requestChange") {
@@ -320,6 +360,8 @@ export default function StoreSupplyOrdersPage() {
 
   function showLinkedOrder(orderId: string | null | undefined) {
     if (!orderId) return;
+    setPendingOnly(false);
+    setFocusedOrderId(orderId);
     const target = document.getElementById(`supply-order-${orderId}`);
     if (target instanceof HTMLDetailsElement) target.open = true;
   }
@@ -394,6 +436,10 @@ export default function StoreSupplyOrdersPage() {
       </div> : null}
 
       {storeId ? <>
+        {section !== "orders" && pendingOrders.length > 0 && <div className={styles.pending}>
+          <strong>{t("店舗受領待ち")} · {t("{count}件の発注", { count: pendingOrders.length })}</strong>
+          <button type="button" className="primary-button" onClick={() => { setPendingOnly(true); setSection("orders"); }}>{t("対象の発注を確認")}</button>
+        </div>}
         <StoreSupplyPushSettings storeId={storeId} t={t} />
         <nav className={styles.sections} aria-label={t("本部発注")}>
           {sections.map(({ id, title, icon: Icon }) => <button type="button" key={id}
@@ -457,11 +503,16 @@ export default function StoreSupplyOrdersPage() {
           {focusedOrderId && !data?.orders.some(order => order.id === focusedOrderId) ? <p className={styles.warning} role="status">
             {t("通知の発注が見つかりません。店舗と閲覧権限をご確認ください。")}
           </p> : null}
-          {!data?.orders.length ? <p className={styles.muted}>{t("発注履歴はありません。")}</p> : null}
-          {data?.orders.map(item => <details className={styles.record} id={`supply-order-${item.id}`} key={item.id}
+          <label className={styles.receiptFilter}><input type="checkbox" checked={pendingOnly}
+            onChange={event => setPendingOnly(event.target.checked)} />{t("店舗受領待ち")} ({pendingOrders.length})</label>
+          {!visibleOrders.length && <p className={styles.muted}>{t(pendingOnly ? "受領確認待ちの発注はありません。" : "発注履歴はありません。")}</p>}
+          {visibleOrders.map(({ order: item, receipt }) => <details className={styles.record} id={`supply-order-${item.id}`} key={item.id}
             data-notification-target={item.id === focusedOrderId || undefined}
-            open={item.id === focusedOrderId || item.items.some(line => line.deliveries.some(delivery => delivery.receivedQuantity === null)) || item.changes?.some(change => change.status === "pending") || undefined}>
-            <summary><span><strong>{orderNumber(item.id)}</strong><small>{date(item.createdAt)}</small></span><span className={styles.badge}>{t(orderStatus(item))}</span></summary>
+            open={item.id === focusedOrderId || receipt.pendingBatches > 0 || item.changes?.some(change => change.status === "pending") || undefined}>
+            <summary><span><strong>{orderNumber(item.id)}</strong>{item.source === "headquarters_handover" && <small>{t("システム外の引渡")}</small>}<small>{date(item.createdAt)}</small></span><span className={styles.statuses}>
+              <span>{t(orderStatus(item))}</span>
+              {receipt.label && <strong className={styles.badge} data-pending={receipt.pendingBatches > 0}>{t(receipt.label)}</strong>}
+            </span></summary>
             <div className={styles.recordBody}>
               {item.replacesOrderId || item.replacedByOrderId ? <div className={styles.orderLinks}>
                 {item.replacesOrderId ? <a href={`#supply-order-${item.replacesOrderId}`} onClick={() => showLinkedOrder(item.replacesOrderId)}>
@@ -483,7 +534,7 @@ export default function StoreSupplyOrdersPage() {
                   <span>{t("発注数量")} <strong>{line.requestedQuantity} {line.unit}</strong></span>
                   {line.acceptedQuantity !== null ? <span>{t("受注数量")} <strong>{line.acceptedQuantity} {line.unit}</strong></span> : null}
                   <span>{t("現在の発注数量")} <strong>{line.effectiveQuantity ?? line.acceptedQuantity ?? line.requestedQuantity} {line.unit}</strong></span>
-                  <span>{t("手配済み数量")} <strong>{supplyAccountedQuantity(line)} {line.unit}</strong></span>
+                  <span>{t("店舗の実受領数量")} <strong>{supplyReceivedQuantity(line)} {line.unit}</strong></span>
                   <span>{t("残数")} <strong>{supplyRemainingQuantity(line)} {line.unit}</strong></span>
                 </div>
                 {supplyRemainingQuantity(line) > 0 ? <div className={styles.plans}>
@@ -502,10 +553,14 @@ export default function StoreSupplyOrdersPage() {
                     {delivery.receivedQuantity !== null ? <span>{t(item.fulfillmentMethod === "pickup" ? "確定受取数量" : "確定納品数量")} <strong>{delivery.receivedQuantity} {line.unit}</strong></span> : null}
                     {delivery.receivedAt ? <span>{t(item.fulfillmentMethod === "pickup" ? "受取日時（日本時間）" : "納品日時（日本時間）")} {actualTime(delivery.receivedAt)}</span> : null}
                   </div>
-                  {delivery.receivedQuantity === null ? <button type="button" className={`secondary-button ${styles.receive}`}
-                    disabled={Boolean(pending) || Boolean(pageError) || busy || loading} onClick={() => receive(delivery)}>
-                    {t(item.fulfillmentMethod === "pickup" ? "受取を確認" : "納品を確認")}
-                  </button> : null}
+                  {delivery.receivedQuantity === null ? <ReceiptActions delivery={delivery} unit={line.unit}
+                    pickup={item.fulfillmentMethod === "pickup"} t={t} disabled={Boolean(pending) || Boolean(pageError) || busy || loading}
+                    onFull={() => receive(delivery)} onShort={(quantity, receivedAt) => {
+                      if (data) void submit({ action: "receive", deliveryId: delivery.id, expectedEmployeeId: data.employeeId,
+                        storeId, quantity, receivedAt });
+                    }} /> : <strong className={styles.receiptState}>
+                    {t(delivery.receivedQuantity < delivery.quantity ? "店舗確認済み（数量差異あり）" : "交付分は店舗確認済み")}
+                  </strong>}
                 </div>)}
               </div>)}
               {item.changes?.some(change => change.status === "pending") ? <p className={styles.changePending} role="status">{t("本部が変更依頼を確認しています。")}</p> : null}
@@ -547,6 +602,7 @@ export default function StoreSupplyOrdersPage() {
 
         {section === "billing" ? <section className={styles.panel} aria-labelledby="supply-invoices-heading">
           <h2 id="supply-invoices-heading">{t("請求明細")}</h2>
+          {data?.canIssueInvoices && <InvoiceWorkspace hq={false} storeId={storeId} storeName={data?.stores.find(s=>s.id===storeId)?.name??""}/>}
           {!data?.invoices.length ? <p className={styles.muted}>{t("発行済みの請求はありません。")}</p> : null}
           {data?.invoices.map(invoice => <details className={styles.record} key={invoice.id}>
             <summary>
@@ -558,6 +614,7 @@ export default function StoreSupplyOrdersPage() {
                 <span>{t("請求発行日")} {date(invoice.issuedAt)}</span>
                 {invoice.paidAt ? <span>{t("入金日")} {date(invoice.paidAt)}</span> : null}
               </div>
+              <ReceivedInvoice key={storeId+invoice.id} storeId={storeId} sourceId={invoice.id}/>
               {invoice.lines.map((line, index) => <div className={styles.line} key={`${line.orderId}:${index}`}>
                 <div><strong>{line.name}</strong><span className={styles.muted}>{t("発注番号")} {orderNumber(line.orderId)}</span></div>
                 <div className={styles.facts}><span>{t("受取・納品日時（日本時間）")} {actualTime(line.receivedAt)}</span>

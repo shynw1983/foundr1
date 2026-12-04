@@ -6,7 +6,7 @@ import { canOrderStoreSupply, supplyOrderMaxLines, supplyOrderMaxQuantity } from
 import { supplyChangeReasonLimit, supplyPlanBatchLimit, type SupplyChangeLine, type SupplyPlanBatch } from "./hq-supply-order-changes";
 
 const headquartersRoles = new Set(["owner", "manager"]);
-const headquartersActions = new Set(["catalog", "accept", "manualOrder", "ship", "correctHandoverTime", "invoice", "paid", "applyChange", "resolveChange"]);
+const headquartersActions = new Set(["catalog", "accept", "manualOrder", "manualDelivery", "ship", "correctHandoverTime", "invoice", "paid", "applyChange", "resolveChange"]);
 const storeActions = new Set(["order", "receive", "confirmReceipt", "requestChange"]);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const inputError = "入力内容を確認してください。";
@@ -92,6 +92,7 @@ function actionPayload(action: string, body: Record<string, unknown>): Record<st
       if (method === undefined && body.preferredAt != null) return null;
       return { requestId: body.requestId.toLowerCase(), items, fulfillmentMethod: method, preferredAt: body.preferredAt ?? null };
     }
+    case "manualDelivery":
     case "manualOrder": {
       const items = cleanLines(body.items, true);
       const { requestId, fulfillmentMethod, orderedAt, scheduledAt } = body;
@@ -99,6 +100,10 @@ function actionPayload(action: string, body: Record<string, unknown>): Record<st
       if (!validId(requestId) || !items || (fulfillmentMethod !== "pickup" && fulfillmentMethod !== "delivery")
         || !validOccurredAt(orderedAt) || !validOptionalTime(scheduledAt)
         || (body.reason != null && typeof body.reason !== "string") || reason.length > supplyChangeReasonLimit) return null;
+      if (action === "manualDelivery") {
+        if (typeof body.shippedAt !== "string" || !validOccurredAt(body.shippedAt) || orderedAt != null || scheduledAt != null) return null;
+        return { requestId: requestId.toLowerCase(), items, fulfillmentMethod, shippedAt: body.shippedAt, reason };
+      }
       return { requestId: requestId.toLowerCase(), items, fulfillmentMethod,
         orderedAt: orderedAt ?? null, scheduledAt: scheduledAt ?? null, reason };
     }
@@ -133,7 +138,9 @@ function actionPayload(action: string, body: Record<string, unknown>): Record<st
         ? { deliveryId: body.deliveryId, quantity: body.quantity,
           ...(body.receivedAt == null ? {} : { receivedAt: body.receivedAt }) } : null;
     case "invoice":
-      return typeof body.month === "string" && /^[2-9]\d{3}-(0[1-9]|1[0-2])$/.test(body.month) ? { month: body.month } : null;
+      if (body.expectedAmount !== undefined && (typeof body.expectedAmount !== "number"
+        || !Number.isSafeInteger(body.expectedAmount) || body.expectedAmount < 0)) return null;
+      return typeof body.month === "string" && /^[2-9]\d{3}-(0[1-9]|1[0-2])$/.test(body.month) ? { month: body.month, ...(body.expectedAmount === undefined ? {} : { expectedAmount: body.expectedAmount }) } : null;
     case "paid":
       return validId(body.invoiceId) ? { invoiceId: body.invoiceId } : null;
     case "requestChange":
@@ -179,7 +186,7 @@ export async function handleHqSupplyOrderApi(request: Request, headquarters: boo
       const storeId = requestedStore?.toLowerCase() || stores[0]?.id || null;
       const dailyStoreIds = headquarters && params.get("dailyScope") === "all" ? stores.map(store => store.id) : [];
       const data = storeId ? await readHqSupplyOrders(storeId, headquarters, dailyStoreIds) : emptyData;
-      return reply({ ...data, stores, storeId, employeeId: employee.id });
+      return reply({ ...data, stores, storeId, employeeId: employee.id, canIssueInvoices: await roleHasPermission(employee.role, "invoices.issue") });
     }
 
     const body: unknown = await request.json().catch(() => null);
@@ -204,6 +211,12 @@ export async function handleHqSupplyOrderApi(request: Request, headquarters: boo
     }
     return reply(body.action === "receive" ? { id, receivedQuantity: payload.quantity } : { id });
   } catch (error) {
+    if (error instanceof Error && error.message === "hq_supply_pending_receipts") {
+      return fail("店舗の受領確認が必要なため、請求を確定できません。", 409);
+    }
+    if (error instanceof Error && error.message === "hq_supply_invoice_amount_changed") {
+      return fail("請求対象額が変わりました。最新の金額を確認してください。", 409);
+    }
     if (error instanceof Error && error.message === "hq_supply_quantity_changed") return fail(conflictError, 409);
     if (error instanceof Error && error.message === "hq_supply_handover_after_receipt") {
       return fail("発送・引渡日時は店舗の受領日時以前を指定してください。", 409);

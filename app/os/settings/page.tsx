@@ -1,5 +1,6 @@
 "use client";
 
+import { InvoiceSettingsLink } from "../../components/invoices/InvoiceWorkspace";
 import { Boxes, ClipboardList, FileText, Lightbulb, MessageSquareWarning, PackageCheck, Save, Search, Settings, Store, Truck, Upload, UserCog } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
@@ -632,7 +633,8 @@ export default function OsSettingsPage() {
           </button>
         </header>
 
-        <section className="settings-section-tabs" aria-label="設定カテゴリ">
+        <InvoiceSettingsLink hq/>
+          <section className="settings-section-tabs" aria-label="設定カテゴリ">
           {settingsSections.map((section) => (
             <button
               className={activeSection === section.key ? "is-active" : ""}

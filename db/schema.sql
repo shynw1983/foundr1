@@ -5539,6 +5539,7 @@ declare
   target_id uuid;
   requested_qty integer;
   billing_period date;
+  cutoff timestamptz;
   promise_date date;
   expected_lines integer;
   actual_lines integer;
@@ -5655,15 +5656,26 @@ begin
       if found then return result_id; end if;
       if exists (select 1 from hq_supply_invoices where store_id = target_store and billing_month > billing_period)
         then return null; end if;
+      cutoff := (billing_period + interval '1 month') at time zone 'Asia/Tokyo';
+      -- All handover, receipt, time-correction and invoice writers share this store lock.
+      if exists (
+        select 1 from hq_supply_deliveries d
+        join hq_supply_order_items i on i.id = d.order_item_id
+        join hq_supply_orders o on o.id = i.order_id
+        where o.store_id = target_store and d.shipped_at < cutoff and d.received_quantity is null
+      ) then raise exception 'hq_supply_pending_receipts'; end if;
+      if payload ? 'expectedAmount' and (payload->>'expectedAmount')::numeric is distinct from (
+        select coalesce(sum(amount), 0) from hq_supply_billable_deliveries(target_store) where received_at < cutoff
+      ) then raise exception 'hq_supply_invoice_amount_changed'; end if;
       insert into hq_supply_invoices(store_id, billing_month, issued_by)
         select target_store, billing_period, actor where exists (
           select 1 from hq_supply_billable_deliveries(target_store)
-          where received_at < ((billing_period + interval '1 month') at time zone 'Asia/Tokyo')
+          where received_at < cutoff
         ) returning id into result_id;
       if result_id is not null then
         insert into hq_supply_invoice_deliveries(invoice_id, delivery_id)
           select result_id, delivery_id from hq_supply_billable_deliveries(target_store)
-          where received_at < ((billing_period + interval '1 month') at time zone 'Asia/Tokyo');
+          where received_at < cutoff;
       end if;
 
     when 'paid' then
@@ -6864,6 +6876,76 @@ begin
   -- No existing invoice is changed. Backdated, still-unbilled receipts retain the
   -- established cutoff rule and are collected by the next eligible invoice.
   return result_id;
+end
+$$;
+
+commit;
+
+begin;
+create table if not exists invoice_issuer_profiles (
+  issuer_key text primary key,
+  store_id uuid unique references stores(id),
+  details jsonb not null,
+  seal_path text,
+  logo_path text,
+  revision integer not null default 1 check (revision > 0),
+  updated_by uuid not null references employees(id),
+  updated_at timestamptz not null default now(),
+  check ((issuer_key = 'hq' and store_id is null) or (store_id is not null and issuer_key = store_id::text))
+);
+create table if not exists issued_customer_invoices (
+  id uuid primary key,
+  serial_no bigint generated always as identity unique,
+  issuer_key text not null references invoice_issuer_profiles(issuer_key),
+  store_id uuid not null references stores(id),
+  supply_invoice_id uuid unique references hq_supply_invoices(id),
+  request_hash text not null,
+  issuer_snapshot jsonb not null,
+  seal_path text,
+  logo_path text,
+  document jsonb not null,
+  issued_by uuid not null references employees(id),
+  created_at timestamptz not null default now(),
+  check (issuer_key = 'hq' or (issuer_key = store_id::text and supply_invoice_id is null))
+);
+create index if not exists issued_customer_invoices_scope_idx on issued_customer_invoices(issuer_key, store_id, serial_no desc);
+commit;
+
+begin;
+
+-- Record an outside-system delivery as one transaction. The accepted order
+-- holds the price snapshot and links these batches to normal receipt and billing.
+create or replace function hq_supply_manual_handover(target_store uuid, actor uuid, payload jsonb)
+returns uuid language plpgsql as $$
+declare
+  prior hq_supply_orders%rowtype;
+  order_key uuid;
+  item record;
+  shipped timestamptz := hq_supply_jst_minute(payload->>'shippedAt');
+begin
+  if shipped is null or shipped > clock_timestamp() then return null; end if;
+  perform pg_advisory_xact_lock(hashtextextended('hq-supply:' || target_store::text, 0));
+  perform 1 from stores where id = target_store and status = 'active' for share;
+  if not found then return null; end if;
+  select * into prior from hq_supply_orders
+    where store_id = target_store and request_id = (payload->>'requestId')::uuid;
+  if found then
+    if prior.entered_by = actor and prior.manual_request->'manualHandover' = payload then return prior.id; end if;
+    return null;
+  end if;
+
+  order_key := hq_supply_manual_order(target_store, actor,
+    payload || jsonb_build_object('orderedAt',payload->>'shippedAt','scheduledAt',null));
+  if order_key is null then return null; end if;
+  for item in select id, accepted_quantity from hq_supply_order_items where order_id = order_key order by id loop
+    if hq_supply_record_delivery(target_store, actor, 'ship',
+      jsonb_build_object('itemId',item.id,'requestId',gen_random_uuid(),'quantity',item.accepted_quantity,'shippedAt',payload->>'shippedAt')) is null then
+      raise exception 'hq_supply_quantity_changed' using errcode = 'P0001';
+    end if;
+  end loop;
+  update hq_supply_orders set manual_request = manual_request || jsonb_build_object('manualHandover',payload)
+    where id = order_key;
+  return order_key;
 end
 $$;
 

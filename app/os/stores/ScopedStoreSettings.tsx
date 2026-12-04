@@ -1,5 +1,6 @@
 "use client";
 
+import { InvoiceSettingsLink } from "../../components/invoices/InvoiceWorkspace";
 import { useEffect, useState, type FormEvent } from "react";
 import { ActionNotice, useActionNotice } from "../components/ActionNotice";
 import { MobileNavMenu } from "../components/MobileNavMenu";
@@ -93,6 +94,7 @@ export function ScopedStoreSettings() {
             setDraft(stores.find(store => store.id === event.target.value) ?? null);
             setDirty(false); setError(""); clearNotice();
           }}>{stores.map(store => <option key={store.id} value={store.id}>{store.name}</option>)}</select></label>
+          <InvoiceSettingsLink hq={false} storeId={draft.id}/>
           {!canEdit ? <p>{t("この店舗設定は閲覧のみです。")}</p> : null}
           <form onSubmit={save}>
             <fieldset disabled={!canEdit || saving || closureSaving} className={styles.fields}>

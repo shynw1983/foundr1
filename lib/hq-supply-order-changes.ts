@@ -45,6 +45,35 @@ export function supplyAccountedQuantity(item: Pick<SupplyQuantities, "deliveries
   return item.deliveries.reduce((total, delivery) => total + (delivery.receivedQuantity ?? delivery.quantity), 0);
 }
 
+export function supplyReceiptProgress(items: ReadonlyArray<Pick<SupplyQuantities, "deliveries">>) {
+  let pendingBatches = 0;
+  let confirmedBatches = 0;
+  let hasShortReceipt = false;
+  for (const item of items) {
+    for (const delivery of item.deliveries) {
+      if (delivery.receivedQuantity === null) pendingBatches++;
+      else {
+        confirmedBatches++;
+        if (delivery.receivedQuantity < delivery.quantity) hasShortReceipt = true;
+      }
+    }
+  }
+  if (pendingBatches) {
+    return { pendingBatches, label: confirmedBatches ? "一部確認済み・残りは店舗受領待ち" : "店舗受領待ち" };
+  }
+  if (hasShortReceipt) return { pendingBatches, label: "店舗確認済み（数量差異あり）" };
+  return { pendingBatches, label: confirmedBatches ? "交付分は店舗確認済み" : null };
+}
+
+export function supplyReceivedQuantity(item: Pick<SupplyQuantities, "deliveries">) {
+  return item.deliveries.reduce((total, delivery) => total + (delivery.receivedQuantity ?? 0), 0);
+}
+
+export function supplyHandoverLabel(items: ReadonlyArray<SupplyQuantities>, pickup: boolean) {
+  if (items.some(item => supplyRemainingQuantity(item) > 0)) return pickup ? "引渡待ち" : "未発送";
+  return pickup ? "引渡済み" : "発送済み";
+}
+
 export function supplyCancelledOrderLabel(items: ReadonlyArray<Pick<SupplyQuantities, "deliveries">>) {
   return items.some(item => supplyAccountedQuantity(item) > 0) ? "変更済み" : "キャンセル済み";
 }

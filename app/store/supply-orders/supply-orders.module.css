@@ -451,3 +451,23 @@
     width: 100%;
   }
 }
+
+.statuses, .receiptActions, .shortReceipt form {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.statuses { margin-inline-start: auto; text-align: end; font-size: 12px; }
+.statuses .badge { max-width: 100%; white-space: normal; }
+.badge[data-pending="true"] { background: #fff3db; color: #704200; }
+.receiptFilter, .receiptActions { margin-block: 8px; }
+.receiptFilter { display: flex; align-items: center; gap: 6px; }
+.receiptFilter input { width: auto; }
+.receiptActions { justify-items: start; }
+.receiptActions strong, .receiptState { font-size: 13px; }
+.shortReceipt > summary { display: list-item; padding: 5px 0; }
+.shortReceipt > summary::after { content: none; }
+.shortReceipt form { padding-block: 6px; }
+.shortReceipt label { display: grid; gap: 4px; }
+.shortReceipt input { min-width: 0; max-width: 100%; }
