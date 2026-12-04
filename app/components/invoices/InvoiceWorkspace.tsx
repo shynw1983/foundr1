@@ -99,7 +99,15 @@ export function InvoiceWorkspace(props: Props) {
           <a href="/templates/foundr1-invoice.xlsx" download>
             {invoiceTranslate(language, "空のExcelテンプレート")}
           </a>
-          <a href="/templates/foundr1-invoice-example.pdf" target="_blank" rel="noreferrer">
+          <a
+            href={
+              props.hq || !props.storeId
+                ? "/templates/foundr1-invoice-example.pdf"
+                : "/api/invoice-documents?example=1&scope=store&storeId=" + encodeURIComponent(props.storeId)
+            }
+            target="_blank"
+            rel="noreferrer"
+          >
             {invoiceTranslate(language, "記入例（PDF）")}
           </a>
         </>

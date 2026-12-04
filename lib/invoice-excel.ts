@@ -160,8 +160,13 @@ export async function filledInvoiceExcel(invoice: IssuedInvoice, sealUrl?: strin
     const node = (name: string) => anchor.getElementsByTagNameNS("*", name)[0];
     node("col").textContent = "0";
     node("row").textContent = "0";
-    node("ext").setAttribute("cx", String(160 * 9525));
-    node("ext").setAttribute("cy", String(40 * 9525));
+    const height = invoice.systemLogo ? 56 : 40;
+    if (invoice.systemLogo) {
+      rows.get(1)?.setAttribute("ht", "46");
+      rows.get(1)?.setAttribute("customHeight", "1");
+    }
+    node("ext").setAttribute("cx", String(4 * height * 9525));
+    node("ext").setAttribute("cy", String(height * 9525));
     node("cNvPr").setAttribute("id", "2");
     node("cNvPr").setAttribute("name", "Invoice logo");
     node("blip").setAttributeNS(

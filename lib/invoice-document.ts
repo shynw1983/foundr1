@@ -51,6 +51,7 @@ export type IssuedInvoice = {
   draft: InvoiceDraft;
   hasSeal: boolean;
   hasLogo?: boolean;
+  systemLogo?: boolean;
 };
 export type BillingSource = {
   id: string;

@@ -9,7 +9,8 @@ type ProfileResponse = {
   details?: InvoiceProfile;
   revision?: number;
   hasSeal?: boolean;
-  hasLogo?: boolean;
+  hasCustomLogo?: boolean;
+  defaultLogoUrl?: string | null;
   canEdit: boolean;
   employeeId?: string;
   stores: { id: string; name: string }[];
@@ -77,7 +78,13 @@ export function IssuerSettings({ hq }: { hq: boolean }) {
       const res = await fetch(url, { method: "PUT", body });
       const next = await res.json();
       if (!res.ok) throw Error(next.error);
-      setData({ ...data, revision: next.revision, hasSeal: next.hasSeal, hasLogo: next.hasLogo });
+      setData({
+        ...data,
+        revision: next.revision,
+        hasSeal: next.hasSeal,
+        hasCustomLogo: next.hasCustomLogo,
+        defaultLogoUrl: next.defaultLogoUrl,
+      });
       setRemove(false);
       setImage(null);
       setRemoveLogo(false);
@@ -143,8 +150,8 @@ export function IssuerSettings({ hq }: { hq: boolean }) {
                   {
                     key: "logo",
                     label: "請求書のロゴ",
-                    removeLabel: "ロゴを外す",
-                    has: data.hasLogo,
+                    removeLabel: data.defaultLogoUrl ? "標準ロゴに戻す" : "ロゴを外す",
+                    has: data.hasCustomLogo,
                     file: logo,
                     setFile: setLogo,
                     removed: removeLogo,
@@ -162,6 +169,12 @@ export function IssuerSettings({ hq }: { hq: boolean }) {
                   },
                 ].map((asset) => (
                   <div key={asset.key}>
+                    {asset.key === "logo" && data.defaultLogoUrl && (!asset.has || asset.removed) && (
+                      <>
+                        <img className={styles.logo} src={data.defaultLogoUrl} alt={t(asset.label)} />
+                        <p>{t("システムのブランドロゴを使用")}</p>
+                      </>
+                    )}
                     {asset.has && !asset.removed && (
                       <img
                         className={asset.key === "logo" ? styles.logo : styles.seal}

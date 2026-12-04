@@ -67,6 +67,7 @@ function load(path) {
     File,
     Buffer,
     console,
+    process,
     require: (name) => {
       if (name.startsWith("node:")) return require(name);
       const key = name.split("/").at(-1);
@@ -77,6 +78,8 @@ function load(path) {
   });
   return exports;
 }
+modules["store-display-brand"] = load("lib/store-display-brand.ts");
+modules["invoice-system-logos"] = load("lib/invoice-system-logos.ts");
 modules["invoice-document"] = load("lib/invoice-document.ts");
 modules["store-supply-order-policy"] = load("lib/store-supply-order-policy.ts");
 modules["hq-supply-orders-data"] = load("lib/hq-supply-orders-data.ts");
@@ -151,6 +154,23 @@ try {
   await sql`insert into stores(id,name,status) values(${store},'中央店','active'),(${other},'他店','active')`;
   await sql`insert into employees values(${actor})`;
   assert.equal((await (await status(200, "GET", settings)).json()).details.storeName, "中央店");
+  const brand = randomUUID(),
+    secondBrand = randomUUID();
+  const imageBytes = async (path) => Buffer.from(await (await status(200, "GET", path)).arrayBuffer());
+  const settingsData = async () => (await status(200, "GET", settings)).json();
+  assert.equal((await settingsData()).hasLogo, false);
+  await sql`insert into brands values(${brand},'まぁ麻','active'),(${secondBrand},'nanacha','active')`;
+  await sql`insert into store_brands values(${store},${brand})`;
+  const initial = await settingsData();
+  assert(initial.hasLogo && !initial.hasCustomLogo);
+  assert.match(initial.defaultLogoUrl, /maamaa-/);
+  const expected = readFileSync(new URL("public" + initial.defaultLogoUrl, root));
+  assert(expected.equals(await imageBytes(settings + "&asset=logo&revision=0")));
+  assert.equal(
+    (await status(307, "GET", query + "&example=1")).headers.get("location"),
+    "/templates/maamaa-invoice-example.pdf",
+  );
+  await status(403, "GET", "?scope=store&storeId=" + other + "&example=1");
   await status(403, "GET", hq + "&settings=1");
   await status(403, "GET", "?scope=store&storeId=" + other);
   await status(403, "PUT", settings, form(0, profile), "https://elsewhere.test");
@@ -160,7 +180,7 @@ try {
   await status(400, "PUT", settings, form(0, profile, Buffer.from("not a picture")));
   const first = form(0, profile, picture);
   first.set("logo", new File([picture], "logo.png", { type: "image/png" }));
-  await status(200, "PUT", settings, first);
+  assert((await (await status(200, "PUT", settings, first)).json()).hasCustomLogo);
   await status(409, "PUT", settings, form(0, profile));
   const body = { id: randomUUID(), employeeId: actor, revision: 1, draft };
   const issued = await (await status(200, "POST", query, body)).json();
@@ -187,7 +207,21 @@ try {
   const next = await (await status(200, "POST", query, { ...body, id: randomUUID(), revision: 2 })).json();
   assert.notEqual(next.number, issued.number);
   assert(!next.hasSeal);
-  assert(!next.hasLogo);
+  assert(next.hasLogo && next.systemLogo);
+  assert(!issued.systemLogo);
+  const savedLogo = query + "&documentId=" + next.id + "&asset=logo";
+  assert(expected.equals(await imageBytes(savedLogo)));
+  await sql`insert into store_brands values(${store},${secondBrand})`;
+  assert(!(await settingsData()).hasLogo);
+  await sql`delete from store_brands where store_id=${store} and brand_id=${brand}`;
+  assert(!(await settingsData()).hasLogo);
+  const noLogo = await (await status(200, "POST", query, { ...body, id: randomUUID(), revision: 2 })).json();
+  assert(!noLogo.hasLogo);
+  await sql`update brands set status='inactive' where id=${secondBrand}`;
+  await sql`insert into store_brands values(${store},${brand})`;
+  assert((await settingsData()).hasLogo);
+  await status(404, "GET", query + "&documentId=" + noLogo.id + "&asset=logo");
+  assert(expected.equals(await imageBytes(savedLogo)));
   assert(originalLogo.equals(Buffer.from(await (await status(200, "GET", logoQuery)).arrayBuffer())));
   assert.equal(next.profile.bank, "新しい銀行");
   session.role = "owner";
@@ -196,6 +230,10 @@ try {
   await sql`insert into hq_supply_order_items values(${item},${order},'スープ','本',108)`;
   await sql`insert into hq_supply_deliveries values(${delivery},${item},3,'2026-12-03T00:00:00Z')`;
   await sql`insert into hq_supply_invoice_deliveries values(${source},${delivery})`;
+  const head = await (await status(200, "GET", hq + "&settings=1")).json();
+  assert.match(head.defaultLogoUrl, /foundr1-/);
+  const hqBytes = readFileSync(new URL("public" + head.defaultLogoUrl, root));
+  assert(!expected.equals(hqBytes));
   const linked = {
     ...body,
     id: randomUUID(),
@@ -215,6 +253,7 @@ try {
   const receive = query + "&recipient=1";
   assert.equal((await (await status(200, "GET", receive + "&sourceId=" + source)).json()).id, hqDoc.id);
   await status(200, "GET", receive + "&documentId=" + hqDoc.id + "&asset=seal");
+  assert(hqBytes.equals(await imageBytes(receive + "&documentId=" + hqDoc.id + "&asset=logo")));
   await status(404, "GET", receive + "&documentId=" + freeHq.id);
   await status(403, "GET", receive);
   await status(403, "GET", "?scope=store&recipient=1&storeId=" + other + "&documentId=" + hqDoc.id);

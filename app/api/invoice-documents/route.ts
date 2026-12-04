@@ -17,6 +17,13 @@ import {
   type InvoiceDraft,
 } from "../../../lib/invoice-document";
 
+import {
+  defaultInvoiceLogo,
+  isSystemInvoiceLogo,
+  maamaaInvoiceLogo,
+  readSystemInvoiceLogo,
+} from "../../../lib/invoice-system-logos";
+
 export const dynamic = "force-dynamic";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const reply = (value: unknown, status = 200) =>
@@ -69,11 +76,21 @@ function documentView(row: Record<string, any>) {
     draft: row.document,
     hasSeal: !!row.seal_path,
     hasLogo: !!row.logo_path,
+    systemLogo: isSystemInvoiceLogo(row.logo_path),
   };
 }
 async function read(req: Request) {
   const a = await access(req);
   if (!a.key) return reply({ stores: a.stores, canEdit: a.canEdit });
+  if (a.p.get("example") === "1") {
+    if (a.recipient || a.settings) throw deny();
+    const logo = await defaultInvoiceLogo(a.key);
+    const name = logo === maamaaInvoiceLogo ? "maamaa" : "foundr1";
+    return new Response(null, {
+      status: 307,
+      headers: { Location: "/templates/" + name + "-invoice-example.pdf", "Cache-Control": "private, no-store" },
+    });
+  }
   const sourceId = a.p.get("sourceId");
   if (sourceId) {
     if (a.settings || (!a.hq && !a.recipient) || !uuid.test(sourceId)) throw deny();
@@ -98,6 +115,7 @@ async function read(req: Request) {
   } else {
     const [profile] =
       await sql`select details, revision, seal_path, logo_path from invoice_issuer_profiles where issuer_key=${a.key}`;
+    const defaultLogoUrl = asset === "seal" ? null : await defaultInvoiceLogo(a.key);
     if (!asset) {
       const details = { ...emptyInvoiceProfile, brandName: a.hq ? "Foundr1" : "", ...profile?.details };
       if (!profile && !a.hq) {
@@ -125,29 +143,32 @@ async function read(req: Request) {
         canConfigure,
         revision: profile?.revision ?? 0,
         hasSeal: !!profile?.seal_path,
-        hasLogo: !!profile?.logo_path,
+        hasLogo: !!(profile?.logo_path || defaultLogoUrl),
+        hasCustomLogo: !!profile?.logo_path,
+        defaultLogoUrl,
         stores: a.stores,
         canEdit: a.canEdit,
         employeeId: a.session.id,
         docs,
       });
     }
-    assetPath = asset === "logo" ? profile?.logo_path : profile?.seal_path;
-    if (a.p.get("revision") !== String(profile?.revision))
+    assetPath = asset === "logo" ? (profile?.logo_path ?? defaultLogoUrl) : profile?.seal_path;
+    if (a.p.get("revision") !== String(profile?.revision ?? 0))
       throw new InvoiceError(409, "発行者情報が更新されました。");
   }
   const missing = asset === "logo" ? "ロゴが見つかりません。" : "角印が見つかりません。";
+  const headers = {
+    "Cache-Control": "private, no-store",
+    "Content-Type": "image/png",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (asset === "logo" && isSystemInvoiceLogo(assetPath))
+    return new Response(new Uint8Array(await readSystemInvoiceLogo(assetPath)), { headers });
   if (!assetPath || !assetPath.startsWith("invoice-" + asset + "s/" + issuerKey + "/"))
     throw new InvoiceError(404, missing);
   const image = await get(assetPath, { access: "private" });
   if (!image || image.statusCode !== 200) throw new InvoiceError(404, missing);
-  return new Response(image.stream, {
-    headers: {
-      "Cache-Control": "private, no-store",
-      "Content-Type": "image/png",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+  return new Response(image.stream, { headers });
 }
 async function invoiceImage(file: FormDataEntryValue | null, logo: boolean) {
   if (!(file instanceof File)) return null;
@@ -188,6 +209,7 @@ async function update(req: Request) {
   const [current] =
     await sql`select seal_path,logo_path,revision from invoice_issuer_profiles where issuer_key=${a.key}`;
   if ((current?.revision ?? 0) !== revision) throw new InvoiceError(409, "発行者情報が更新されました。");
+  const defaultLogoUrl = await defaultInvoiceLogo(a.key);
   const seal = await invoiceImage(f.get("seal"), false),
     logo = await invoiceImage(f.get("logo"), true);
   let path = f.get("removeSeal") === "1" ? null : (current?.seal_path ?? null);
@@ -218,7 +240,13 @@ async function update(req: Request) {
     if (uploaded.length) await del(uploaded).catch(() => {});
     throw new InvoiceError(409, "発行者情報が更新されました。");
   }
-  return reply({ revision: rows[0].revision, hasSeal: !!path, hasLogo: !!logoPath });
+  return reply({
+    revision: rows[0].revision,
+    hasSeal: !!path,
+    hasLogo: !!(logoPath || defaultLogoUrl),
+    hasCustomLogo: !!logoPath,
+    defaultLogoUrl,
+  });
 }
 async function issue(req: Request) {
   const origin = assertStoreInventorySameOrigin(req);
@@ -269,9 +297,10 @@ async function issue(req: Request) {
     )
       throw new InvoiceError(409, "確定済みの請求明細が一致しません。");
   }
+  const defaultLogoUrl = await defaultInvoiceLogo(a.key);
   const inserted =
     await sql`insert into issued_customer_invoices(id,issuer_key,store_id,supply_invoice_id,request_hash,issuer_snapshot,seal_path,logo_path,document,issued_by)
-    select ${b.id}::uuid,p.issuer_key,${a.storeId}::uuid,${sourceId}::uuid,${hash},p.details,p.seal_path,p.logo_path,${JSON.stringify(doc)}::jsonb,${a.session.id}::uuid
+    select ${b.id}::uuid,p.issuer_key,${a.storeId}::uuid,${sourceId}::uuid,${hash},p.details,p.seal_path,coalesce(p.logo_path,${defaultLogoUrl}::text),${JSON.stringify(doc)}::jsonb,${a.session.id}::uuid
     from invoice_issuer_profiles p where issuer_key=${a.key} and revision=${b.revision} for share of p
     on conflict do nothing returning *`;
   if (inserted.length) return reply(documentView(inserted[0]));
