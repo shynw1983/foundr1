@@ -16,7 +16,8 @@ async function fixture() {
   await db.exec(`
     create table employees(id uuid primary key, name text, role text, status text default 'active', session_version int default 1);
     create table stores(id uuid primary key, name text, status text default 'active', attendance_latitude float, attendance_longitude float);
-    create table employee_sessions(id uuid primary key, employee_id uuid, session_version int default 1, revoked_at timestamptz, expires_at timestamptz default now()+interval '14 days');
+    create table employee_sessions(id uuid primary key, employee_id uuid, session_version int default 1, revoked_at timestamptz,
+      expires_at timestamptz default now()+interval '14 days', surface text default 'store', created_at timestamptz default now());
     create table employee_scopes(employee_id uuid, scope_type text, store_id uuid);
     create table store_customer_orders(id uuid primary key, store_id uuid, order_source text, status text, payment_status text default 'paid', created_at timestamptz default now(), customer_summary jsonb default '{}', pickup_code text default 'T123', amount numeric default 3605);
     create table order_production_tasks(id uuid default gen_random_uuid(), order_id uuid, status text default 'new');
@@ -31,10 +32,15 @@ async function fixture() {
   await db.query('insert into order_production_tasks(order_id) values ($1)', [ids.order]);
   await db.query('insert into store_order_push_preferences(employee_id,store_id,enabled) values ($1,$2,true)', [ids.employee, ids.store]);
   await db.query("insert into store_order_push_devices(id,employee_id,session_id,endpoint_hash,presence_token_hash,registration) values ($1,$2,$3,'test','secret','{\"token\":\"test-token\"}')", [ids.device, ids.employee, ids.session]);
-  let currentSession = { id: ids.employee, role: 'owner', sessionId: ids.session };
+  let currentSession = { id: ids.employee, role: 'owner', sessionId: ids.session, sessionVersion: 1 };
   let allowed = true, failSend = false;
+  let beforeSql = async () => {};
   const sends = [], cache = new Map();
-  const sql = async (parts, ...params) => (await db.query(parts.map((part, i) => part + (i < params.length ? `$${i + 1}` : '')).join(''), params)).rows;
+  const sql = async (parts, ...params) => {
+    const query = parts.map((part, i) => part + (i < params.length ? `$${i + 1}` : '')).join('');
+    await beforeSql(query);
+    return (await db.query(query, params)).rows;
+  };
   class TransportError extends Error {}
   const mocks = {
     'lib/db.ts': { sql },
@@ -62,7 +68,7 @@ async function fixture() {
     await db.query("insert into store_order_push_presence(device_id,store_id,rule_key,state,observed_at) values ($1,$2,$3,'outside',now()) on conflict(device_id,store_id) do update set state='outside',rule_key=excluded.rule_key", [ids.device, ids.store, rule.key]);
   }
   const post = (body) => api.POST(new Request('https://test.invalid/api/store/order-notifications', { method: 'POST', body: JSON.stringify(body) }));
-  return { db, ids, service, api, presenceApi, alarmApi, preferenceApi, outside, sends, post, setAllowed: (value) => { allowed = value; }, setSession: (value) => { currentSession = value; }, setFail: (value) => { failSend = value; } };
+  return { db, ids, service, api, presenceApi, alarmApi, preferenceApi, outside, sends, post, setAllowed: (value) => { allowed = value; }, setSession: (value) => { currentSession = value; }, setFail: (value) => { failSend = value; }, setBeforeSql: (callback) => { beforeSql = callback; } };
 }
 
 test('accepted preparing order with kitchen task creates exactly one alert; replay/history does not create another', async () => {
@@ -150,6 +156,120 @@ test('device registration binds the login, presence ignores older updates and st
     await presenceRequest('inside', now + 1); row = (await h.db.query('select * from store_order_push_presence')).rows[0]; assert.equal(row.state, 'inside');
     await h.db.exec('update employee_sessions set revoked_at=now()');
     assert.equal((await presenceRequest('outside', now + 2)).status, 401);
+  } finally { await h.db.close(); }
+});
+
+test('same Store install rebinds after logout without enrolling, reviving old presence, or changing delivery capability', async () => {
+  const h = await fixture();
+  try {
+    const token = 'legacy-install-fcm-token-for-rebind';
+    const manual = await h.post({ action: 'register', deviceId: h.ids.device, token, language: 'zh-Hans' });
+    assert.equal(manual.status, 200);
+    const oldBinding = await manual.json();
+    const oldPresence = new Request('https://test.invalid/presence', {
+      method: 'POST', headers: { authorization: `Bearer ${oldBinding.presenceToken}` }, body: JSON.stringify({ token, inventorySyncVersion: 1 })
+    });
+    assert.equal((await h.presenceApi.POST(oldPresence)).status, 200);
+    await h.outside();
+    const nextSession = randomUUID();
+    await h.db.query("insert into employee_sessions(id,employee_id) values($1,$2)", [nextSession, h.ids.employee]);
+    await h.db.query("update employee_sessions set revoked_at=now() where id=$1", [h.ids.session]);
+    await h.db.exec("update store_order_push_preferences set enabled=false");
+    h.setSession({ id: h.ids.employee, role: 'owner', sessionId: nextSession, sessionVersion: 1 });
+    const request = { action: 'rebind', token, expectedSessionId: nextSession };
+    const replies = await Promise.all([h.post(request), h.post(request)]);
+    assert.equal(replies[0].status, 200);
+    assert.equal(replies[1].status, 200);
+    const [binding, replay] = await Promise.all(replies.map(response => response.json()));
+    assert.equal(binding.sessionId, nextSession);
+    assert.equal(binding.deviceId, h.ids.device);
+    assert.equal(binding.presenceToken, replay.presenceToken);
+    assert.notEqual(binding.presenceToken, oldBinding.presenceToken);
+    assert.deepEqual(binding.rules, []);
+    const [device] = (await h.db.query("select session_id::text, registration, language from store_order_push_devices")).rows;
+    assert.equal(device.session_id, nextSession);
+    assert.deepEqual(device.registration, { token, inventorySyncVersion: 1 });
+    assert.equal(device.language, 'zh-Hans');
+    assert.equal((await h.db.query("select count(*)::int as n from store_order_push_presence")).rows[0].n, 0);
+    assert.equal((await h.presenceApi.POST(new Request('https://test.invalid/presence', { method: 'POST', headers: { authorization: `Bearer ${oldBinding.presenceToken}` } }))).status, 401);
+    assert.equal((await h.presenceApi.POST(new Request('https://test.invalid/presence', { method: 'POST', headers: { authorization: `Bearer ${binding.presenceToken}` } }))).status, 200);
+    assert.equal((await h.post({ ...request, expectedSessionId: h.ids.session })).status, 409);
+    const confirm = (sessionId) => h.api.GET(new Request('https://test.invalid/api/store/order-notifications', {
+      headers: { 'X-Foundr1-Push-Session': sessionId, 'X-Foundr1-Push-Device': binding.deviceId }
+    }));
+    assert.equal((await confirm(nextSession)).status, 204);
+    assert.equal((await confirm(h.ids.session)).status, 409);
+    assert.equal((await h.post({ action: 'disable_device', deviceId: binding.deviceId })).status, 200);
+    assert.equal((await confirm(nextSession)).status, 403);
+  } finally { await h.db.close(); }
+});
+
+test('automatic rebind rejects unknown, cross-account, disabled and out-of-scope devices and older sessions', async () => {
+  const h = await fixture();
+  try {
+    const token = 'existing-store-fcm-token-shared-in-fixture';
+    assert.equal((await h.post({ action: 'register', deviceId: h.ids.device, token })).status, 200);
+    const nextSession = randomUUID(), otherEmployee = randomUUID(), otherSession = randomUUID();
+    await h.db.query("insert into employees(id,name,role) values($1,'Other manager','manager')", [otherEmployee]);
+    await h.db.query("insert into employee_sessions(id,employee_id) values($1,$2),($3,$4)", [nextSession, h.ids.employee, otherSession, otherEmployee]);
+    h.setSession({ id: otherEmployee, role: 'manager', sessionId: otherSession, sessionVersion: 1 });
+    assert.equal((await h.post({ action: 'rebind', token, expectedSessionId: otherSession })).status, 403);
+    h.setSession({ id: h.ids.employee, role: 'owner', sessionId: nextSession, sessionVersion: 1 });
+    const request = { action: 'rebind', token, expectedSessionId: nextSession };
+    assert.equal((await h.post({ ...request, token: 'unrecognized-store-install-token' })).status, 403);
+    assert.equal((await h.post({ ...request, deviceId: randomUUID() })).status, 403);
+    await h.db.query("update employee_sessions set surface='os' where id=$1", [nextSession]);
+    assert.equal((await h.post(request)).status, 403);
+    await h.db.query("update employee_sessions set surface='store' where id=$1", [nextSession]);
+    await h.db.query("update employees set role='store_owner' where id=$1", [h.ids.employee]);
+    h.setSession({ id: h.ids.employee, role: 'store_owner', sessionId: nextSession, sessionVersion: 1 });
+    assert.equal((await h.post(request)).status, 403);
+    await h.db.query("insert into employee_scopes values($1,'store',$2)", [h.ids.employee, h.ids.store]);
+    assert.equal((await h.post(request)).status, 200);
+    h.setSession({ id: h.ids.employee, role: 'store_owner', sessionId: h.ids.session, sessionVersion: 1 });
+    assert.equal((await h.post({ ...request, expectedSessionId: h.ids.session })).status, 403);
+    h.setSession({ id: h.ids.employee, role: 'store_owner', sessionId: nextSession, sessionVersion: 1 });
+    assert.equal((await h.post({ action: 'disable_device', deviceId: h.ids.device })).status, 200);
+    assert.equal((await h.post(request)).status, 403);
+    const [device] = (await h.db.query("select employee_id::text, session_id::text, revoked_at from store_order_push_devices")).rows;
+    assert.equal(device.employee_id, h.ids.employee);
+    assert.equal(device.session_id, nextSession);
+    assert.ok(device.revoked_at);
+  } finally { await h.db.close(); }
+});
+
+test('old native presence already in flight cannot alter a newer authenticated binding', { timeout: 5000 }, async () => {
+  const h = await fixture();
+  try {
+    const endpointToken = 'registered-fcm-token-before-session-expired';
+    const manual = await h.post({ action: 'register', deviceId: h.ids.device, token: endpointToken });
+    assert.equal(manual.status, 200);
+    const oldBinding = await manual.json();
+    const rule = oldBinding.rules[0];
+    let pauseReached, release;
+    const paused = new Promise(resolve => { pauseReached = resolve; });
+    const mayFinish = new Promise(resolve => { release = resolve; });
+    h.setBeforeSql(async query => {
+      if (!query.includes('saved_registration')) return;
+      pauseReached();
+      await mayFinish;
+    });
+    const inFlight = h.presenceApi.POST(new Request('https://test.invalid/presence', {
+      method: 'POST', headers: { authorization: `Bearer ${oldBinding.presenceToken}` },
+      body: JSON.stringify({ token: 'late-old-fcm-token-that-must-not-win', inventorySyncVersion: 1,
+        presence: [{ storeId: rule.storeId, ruleKey: rule.key, state: 'outside', observedAt: Date.now() }] })
+    }));
+    await paused;
+    try {
+      await h.db.query('update employee_sessions set revoked_at=now() where id=$1', [h.ids.session]);
+      const nextSession = randomUUID();
+      await h.db.query('insert into employee_sessions(id,employee_id) values($1,$2)', [nextSession, h.ids.employee]);
+      h.setSession({ id: h.ids.employee, role: 'owner', sessionId: nextSession, sessionVersion: 1 });
+      assert.equal((await h.post({ action: 'rebind', token: endpointToken, expectedSessionId: nextSession })).status, 200);
+    } finally { release(); }
+    assert.equal((await inFlight).status, 401);
+    assert.equal((await h.db.query("select registration->>'token' as token from store_order_push_devices")).rows[0].token, endpointToken);
+    assert.equal((await h.db.query("select count(*)::int as n from store_order_push_presence")).rows[0].n, 0);
   } finally { await h.db.close(); }
 });
 

@@ -277,3 +277,9 @@ test('next automatic check is noon Japan time, including day boundary',()=>{
  assert.equal(nextMenuCheck(new Date('2026-09-09T02:59:59Z')),'2026-09-09T03:00:00.000Z');
  assert.equal(nextMenuCheck(new Date('2026-09-09T03:00:00Z')),'2026-09-10T03:00:00.000Z');
 });
+test('the broker can retry Uber items-page outages without retrying login or access failures',()=>{
+ assert.equal(menuSyncIssue('uber_eats_page_load_failed:menu_load:Uber items list did not load before the page deadline')?.kind,'network');
+ assert.equal(menuSyncIssue('uber_eats_page_unresponsive:current_page')?.kind,'network');
+ assert.equal(menuSyncIssue('uber_eats_login_required:current_page')?.kind,'login');
+ assert.equal(menuSyncIssue('uber_eats_page_load_failed:menu_load:403 Forbidden')?.kind,'access');
+});

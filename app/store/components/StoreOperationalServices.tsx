@@ -2,25 +2,30 @@
 
 import { usePathname } from "next/navigation";
 import { StoreNativeOrderNotifier } from "./StoreNativeOrderNotifier";
+import { StoreOrderPushRecovery } from "./StoreOrderPushRecovery";
 import { StoreInventorySyncStatus } from "./StoreInventorySyncStatus";
 import { StorePrintStation } from "./StorePrintStation";
 import { StoreHqAlert } from "./StoreHqAlert";
 import { canReceiveHqAlert } from "../../../lib/store-hq-alert-policy";
 import { StoreVersionNotice } from "./StoreVersionNotice";
 
-export function StoreOperationalServices({ fullWorkbench, initialVersion, initialShortVersion }: {
+export function StoreOperationalServices({ fullWorkbench, pushSessionId, initialVersion, initialShortVersion }: {
   fullWorkbench: boolean;
+  pushSessionId?: string;
   initialVersion: string;
   initialShortVersion: string;
 }) {
   const pathname = usePathname();
   // A direct debug-page load must never briefly mount live order/print feeds
   // while the client is still resolving its route.
-  if (!pathname || ["/store/pos/debug", "/store/pos/customer-display/debug"].includes(pathname.replace(/\/+$/, ""))) return null;
+  const route = pathname?.replace(/\/+$/, "");
+  if (!route || ["/store/pos/debug", "/store/pos/customer-display/debug"].includes(route)) return null;
+  const shouldRestorePush = fullWorkbench && pushSessionId && !["/store/login", "/store/logout"].includes(route);
 
   return <>
-    {fullWorkbench && canReceiveHqAlert(pathname) ? <StoreHqAlert /> : null}
+    {fullWorkbench && canReceiveHqAlert(route) ? <StoreHqAlert /> : null}
     <StoreVersionNotice initialVersion={initialVersion} initialShortVersion={initialShortVersion} />
+    {shouldRestorePush ? <StoreOrderPushRecovery sessionId={pushSessionId} /> : null}
     {fullWorkbench ? <><StoreNativeOrderNotifier /><StorePrintStation /><StoreInventorySyncStatus /></> : null}
   </>;
 }

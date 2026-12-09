@@ -4,6 +4,7 @@ import { sql } from "../../../../../lib/db";
 import { after } from "next/server";
 import { notifyBridgeInventorySync, notifyBridgeMenuSync, notifyDemaeMenuOrderFallback, notifyDemaeVpsFallback } from "../../../../../lib/bridge-menu-sync-notifications";
 import { notifyInventorySyncAttention } from "../../../../../lib/inventory-sync-notifications";
+import { notifyUberItemsOutage, uberItemsOutageAck, uberItemsOutageAckPayloadSql } from "../../../../../lib/uber-items-outage-alert";
 import { reconcileInventoryCommandsSql } from "../../../../../lib/inventory-command-supersession";
 import { applyUberAvailabilitySync } from "../../../../../lib/inventory-manual-sync";
 import { menuSyncIssue } from "../../../../../lib/menu-sync-status";
@@ -1193,12 +1194,19 @@ async function handlePost(request: Request) {
   const stopAuthorityRetry = !nameAdapted&&(commandPayload.authoritativePublication===true||commandPayload.authoritativeSource===true)
     && menuSyncIssue(error)?.kind!=='network';
   const stopVpsWriteRetry = authorization.isVps && vpsWriteCommands.includes(String(commandRows[0].commandType));
+  const uberOutageAck = authorization.isVps && commandRows[0].platform === "uber_eats" ? uberItemsOutageAck({
+    storeId: authorization.storeId, deviceId: authorization.deviceId, isVps: authorization.isVps,
+    platform: String(commandRows[0].platform), commandType: String(commandRows[0].commandType),
+    attempts: Number(commandRows[0].attempts), payload: commandPayload, status, result, error,
+  }) : undefined;
+  const terminalPayload = uberOutageAck ? uberItemsOutageAckPayloadSql(uberOutageAck) : sql`payload`;
   // Name repairs were persisted and requeued atomically with their claim guard.
   const rows = nameAdapted ? [{id:commandId,status:'pending',platform:commandRows[0].platform,commandType:commandRows[0].commandType}] : status === "succeeded" ? await sql`
     update local_bridge_commands
     set
       status = 'succeeded',
       completed_at = now(),
+      payload = ${terminalPayload},
       result = ${JSON.stringify(result)}::jsonb || case when result ? 'nameAdaptationDiagnostic'
         then jsonb_build_object('nameAdaptationDiagnostic',result->'nameAdaptationDiagnostic') else '{}'::jsonb end
         || case when ${isDemaeOrder} and result ? 'demaeOrderWriteGrantedAt'
@@ -1236,6 +1244,7 @@ async function handlePost(request: Request) {
           or attempts >= 5 then 'failed'
         else 'pending'
       end,
+      payload = ${terminalPayload},
       available_at = now() + (case when ${commandPayload.authoritativePublication===true||commandPayload.authoritativeSource===true} then least(120,15*power(2,greatest(0,attempts-1))) else 15 end) * interval '1 second',
       result = ${JSON.stringify(result)}::jsonb || case when result ? 'nameAdaptationDiagnostic'
         then jsonb_build_object('nameAdaptationDiagnostic',result->'nameAdaptationDiagnostic') else '{}'::jsonb end
@@ -1273,9 +1282,14 @@ async function handlePost(request: Request) {
         ${authorization.deviceId} = ''
         or claimed_by_device_id::text = ${authorization.deviceId}
       )
-    returning id::text, status, platform, command_type as "commandType", last_error as "lastError"
+    returning id::text, status, platform, command_type as "commandType", last_error as "lastError",
+      payload ? 'uberItemsOutageFailureAt' as "uberItemsOutageObserved"
   `;
   if (!rows[0]) return Response.json({ error: "Command is no longer claimable." }, { status: 409 });
+  if (uberOutageAck === "failed" && rows[0].status === "failed" && "uberItemsOutageObserved" in rows[0] && rows[0].uberItemsOutageObserved === true) {
+    after(() => notifyUberItemsOutage(authorization.storeId)
+      .catch(() => console.error("uber_items_outage_notification_failed", commandId)));
+  }
   if (isDemaeOrder && "lastError" in rows[0]) error=String(rows[0].lastError);
   if(authoritativeCapture && rows[0].status==='succeeded' && (result.sourceImport as Record<string,unknown>|undefined)?.storePublication)
     await publishBridgeCommandAvailable(authorization.storeId).catch(()=>undefined);

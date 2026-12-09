@@ -4,6 +4,7 @@ import { sql } from "../../../../lib/db";
 import { getStoreOrderAccess } from "../../../../lib/store-order-access";
 import { getOrderPushRules, hashPushValue } from "../../../../lib/store-order-push";
 import { bridgeOrderAlertPhase } from "../../../../lib/store-order-push-policy";
+import { rebindStoreOrderPushDevice } from "../../../../lib/store-order-push-rebind";
 import { getOrderPushConfig, sendOrderPush, type OrderPushDevice } from "../../../../lib/store-order-push-transport";
 
 export const dynamic = "force-dynamic";
@@ -17,6 +18,16 @@ async function schemaReady() {
 export async function GET(request: Request) {
   const session = await requireOsSession();
   if (!session) return fail("ログインしてください。", 401);
+  const expectedSession = request.headers.get("x-foundr1-push-session");
+  if (expectedSession !== null) {
+    const deviceId = request.headers.get("x-foundr1-push-device") || "";
+    if (!session.sessionId || expectedSession !== session.sessionId) return fail("画面を再読み込みしてください。", 409);
+    if (!uuid.test(deviceId)) return fail("端末を確認してください。");
+    const [device] = await sql`select id from store_order_push_devices where id=${deviceId}::uuid
+      and employee_id=${session.id}::uuid and session_id=${session.sessionId}::uuid and revoked_at is null`;
+    if (!device) return fail("この端末の通知登録を確認してください。", 403);
+    return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+  }
   const config = getOrderPushConfig();
   const access = await getStoreOrderAccess(session);
   const ready = await schemaReady();
@@ -113,6 +124,16 @@ export async function POST(request: Request) {
   }
   const config = getOrderPushConfig();
   if (!config.enabled || !config.fcm) return fail("通知機能は準備中です。", 503);
+  if (body.action === "rebind") {
+    if (typeof body.token !== "string" || body.token.length < 20 || body.token.length > 4096
+      || (body.deviceId !== undefined && (typeof body.deviceId !== "string" || (body.deviceId !== "" && !uuid.test(body.deviceId))))) {
+      return fail("端末を確認してください。");
+    }
+    if (!session.sessionId || body.expectedSessionId !== session.sessionId) return fail("画面を再読み込みしてください。", 409);
+    const binding = await rebindStoreOrderPushDevice(session, body.token, body.deviceId || "");
+    if (!binding) return fail("この端末の通知登録を確認してください。", 403);
+    return Response.json({ ok: true, ...binding }, { headers: { "Cache-Control": "no-store" } });
+  }
   if (body.action === "register") {
     if (!uuid.test(body.deviceId || "") || typeof body.token !== "string" || body.token.length < 20 || body.token.length > 4096) return fail("端末を確認してください。");
     const rules = await getOrderPushRules(session.id);

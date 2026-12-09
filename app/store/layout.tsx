@@ -48,7 +48,8 @@ export default async function StoreLayout({
   const fullWorkbench=canUseFullStoreWorkbench(session?.role??"");
   return (
     <StoreThemeProvider employeeId={session?.id ?? ""}>
-      <StoreOperationalServices fullWorkbench={fullWorkbench} initialVersion={version} initialShortVersion={getShortAppVersion(version)} />
+      <StoreOperationalServices fullWorkbench={fullWorkbench} pushSessionId={fullWorkbench ? session?.sessionId : undefined}
+        initialVersion={version} initialShortVersion={getShortAppVersion(version)} />
       <SupplyPushProvider surface="store">{children}</SupplyPushProvider>
     </StoreThemeProvider>
   );

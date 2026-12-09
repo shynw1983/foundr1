@@ -31,6 +31,11 @@ function signPayload(payload: string) {
   return createHmac("sha256", getAuthSecret()).update(payload).digest("base64url");
 }
 
+export function createStoreOrderPushPresenceToken(employeeId: string, sessionId: string, endpointHash: string) {
+  // Retries for the same session can recover the same credential without storing it.
+  return signPayload(JSON.stringify(["foundr1:store-order-push-rebind:v1", employeeId, sessionId, endpointHash]));
+}
+
 export function hashPassword(password: string) {
   const salt = randomBytes(16).toString("base64url");
   const hash = pbkdf2Sync(password, salt, hashIterations, hashKeyLength, hashDigest).toString("base64url");

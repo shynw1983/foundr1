@@ -1,5 +1,6 @@
 import { notifyInventorySyncAttention } from "../../../../lib/inventory-sync-notifications";
 import { maintainDemaeMenuOrderAttention } from "../../../../lib/bridge-menu-sync-notifications";
+import { notifyUberItemsOutage } from "../../../../lib/uber-items-outage-alert";
 import { annotateTraffic, withTrafficDiagnostics } from "../../../../lib/foundr1-traffic-diagnostics";
 
 export const runtime = "nodejs";
@@ -13,16 +14,17 @@ async function handleGet(request: Request) {
     return Response.json({ error: "unauthorized" }, { status: 401 });
   }
   annotateTraffic({ action: "scan", trigger: "cron" });
-  const [result,orderAttention] = await Promise.all([
+  const [result,orderAttention,uberItemsOutage] = await Promise.all([
     notifyInventorySyncAttention(),
     maintainDemaeMenuOrderAttention().catch(()=>({expired:0,scanned:0,failed:1})),
+    notifyUberItemsOutage().catch(()=>({scanned:0,created:0,delivered:0,failed:1})),
   ]);
   annotateTraffic({
-    result: result.migrationRequired ? "error" : result.failed || orderAttention.failed ? "partial_failure"
-      : result.scanned || orderAttention.scanned || orderAttention.expired ? "work" : "empty",
-    jobs: result.scanned+orderAttention.scanned+orderAttention.expired,
+    result: result.migrationRequired ? "error" : result.failed || orderAttention.failed || uberItemsOutage.failed ? "partial_failure"
+      : result.scanned || orderAttention.scanned || orderAttention.expired || uberItemsOutage.scanned ? "work" : "empty",
+    jobs: result.scanned+orderAttention.scanned+orderAttention.expired+uberItemsOutage.scanned,
   });
-  return Response.json({...result,orderAttention}, { status: result.migrationRequired ? 503 : 200, headers: { "Cache-Control": "no-store" } });
+  return Response.json({...result,orderAttention,uberItemsOutage}, { status: result.migrationRequired ? 503 : 200, headers: { "Cache-Control": "no-store" } });
 }
 
 export const GET = withTrafficDiagnostics("cron_inventory_attention", handleGet);
