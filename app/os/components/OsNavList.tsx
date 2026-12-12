@@ -283,10 +283,29 @@ function buildPermittedNavModules(navItems: OsNavItem[], role: string, permitted
     });
 }
 
+// Concurrent navigation trees share only the in-flight read for this route.
+let snsRequest: { path: string; result: Promise<boolean> } | undefined;
+function useSnsAvailability(path: string) {
+  const [available, setAvailable] = useState(false);
+  useEffect(() => {
+    let active = true;
+    if (snsRequest?.path !== path) {
+      const result = fetch("/api/sns?surface=os", { cache: "no-store" })
+        .then(response => response.ok ? response.json() : null)
+        .then(body => Boolean(body?.stores?.length))
+        .catch(() => false)
+        .finally(() => { if (snsRequest?.result === result) snsRequest = undefined; });
+      snsRequest = { path, result };
+    }
+    void snsRequest.result.then(value => { if (active) setAvailable(value); });
+    return () => { active = false; };
+  }, [path]);
+  return available;
+}
+
 export function usePermittedNavItems(navItems: OsNavItem[]) {
   const pathname = usePathname();
-  const [snsAvailable, setSnsAvailable] = useState(false);
-  useEffect(() => { let alive = true; fetch("/api/sns?surface=os").then(r => r.ok ? r.json() : null).then(d => { if (alive) setSnsAvailable(Boolean(d?.stores?.length)); }).catch(() => {}); return () => { alive = false; }; }, [pathname]);
+  const snsAvailable = useSnsAvailability(pathname);
   const scopedNavItems = useMemo(() => navItems.filter(item => item.href !== "/os/sns" || snsAvailable), [navItems, snsAvailable]);
   const cachedEmployee = getCachedCurrentEmployee();
   const cachedNavigationSettings = getCachedNavigationSettings();
@@ -337,8 +356,7 @@ export function usePermittedNavItems(navItems: OsNavItem[]) {
 
 export function usePermittedNavModules(navItems: OsNavItem[]) {
   const pathname = usePathname();
-  const [snsAvailable, setSnsAvailable] = useState(false);
-  useEffect(() => { let alive = true; fetch("/api/sns?surface=os").then(r => r.ok ? r.json() : null).then(d => { if (alive) setSnsAvailable(Boolean(d?.stores?.length)); }).catch(() => {}); return () => { alive = false; }; }, [pathname]);
+  const snsAvailable = useSnsAvailability(pathname);
   const scopedNavItems = useMemo(() => navItems.filter(item => item.href !== "/os/sns" || snsAvailable), [navItems, snsAvailable]);
   const cachedEmployee = getCachedCurrentEmployee();
   const cachedNavigationSettings = getCachedNavigationSettings();
@@ -384,8 +402,7 @@ export function usePermittedNavModules(navItems: OsNavItem[]) {
 
 export function OsNavList({ navItems }: { navItems: OsNavItem[] }) {
   const pathname = usePathname();
-  const [snsAvailable, setSnsAvailable] = useState(false);
-  useEffect(() => { let alive = true; fetch("/api/sns?surface=os").then(r => r.ok ? r.json() : null).then(d => { if (alive) setSnsAvailable(Boolean(d?.stores?.length)); }).catch(() => {}); return () => { alive = false; }; }, [pathname]);
+  const snsAvailable = useSnsAvailability(pathname);
   const scopedNavItems = useMemo(() => navItems.filter(item => item.href !== "/os/sns" || snsAvailable), [navItems, snsAvailable]);
   const cachedEmployee = getCachedCurrentEmployee();
   const cachedNavigationSettings = getCachedNavigationSettings();

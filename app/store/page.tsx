@@ -62,7 +62,12 @@ export default function StoreHomePage() {
             {shortcuts.map(item => { const Icon = item.icon; return <a href={item.href} key={item.href}><Icon size={17} />{item.label}</a>; })}
           </nav>
         </section> : null}
-        {role === null ? <p className="store-home-notice" role="status">ログイン確認中</p> : visibleItems.length === 0 ? <p className="store-home-notice">利用できる機能がありません。</p> : null}
+        {role === null ? <p className="store-home-notice" role="status">ログイン確認中</p> : !role ? (
+          <div className="store-home-notice" role="alert">
+            <p>ログイン情報を確認できませんでした。</p>
+            <button type="button" className="secondary-button" onClick={() => window.location.reload()}>再読み込み</button>
+          </div>
+        ) : visibleItems.length === 0 ? <p className="store-home-notice">利用できる機能がありません。</p> : null}
       </div>
     </main>
   );

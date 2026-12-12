@@ -1,5 +1,7 @@
 "use client";
 
+import { canUseFullStoreWorkbench } from "../../../lib/store-inventory-policy";
+
 export type CurrentEmployee = {
   id: string;
   name: string;
@@ -61,4 +63,10 @@ export async function loadCurrentEmployee() {
     });
 
   return inflightRequest;
+}
+
+export function storeWorkbenchHref(employee: CurrentEmployee | null) {
+  if (!employee) return null;
+  if (canUseFullStoreWorkbench(employee.role)) return "/store";
+  return employee.permittedNavPaths?.includes("/store/inventory") ? "/store/inventory" : null;
 }

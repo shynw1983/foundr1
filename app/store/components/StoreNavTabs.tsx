@@ -2,6 +2,7 @@
 
 import { ChevronDown, Clock3, FlaskConical, Menu, Palette, Store } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { loadCurrentEmployee } from "../../os/components/currentEmployeeStore";
 import { UserBadge } from "../../os/components/UserBadge";
 import { useCloseOnOutside } from "../../os/components/useCloseOnOutside";
 import { defaultStoreModuleSettings, type StoreModuleSettings } from "../../../lib/module-setting-defaults";
@@ -111,7 +112,7 @@ export function StoreNavTabs({ active, storeId, urlStoreContext, posDebugAction,
   const selectedStoreId = currentStoreContext?.selectedStoreId ?? "";
   const selectedStoreName = storeOptions.find((store) => store.id === selectedStoreId)?.name ?? "";
   const canSwitchStore = Boolean(
-    !hideStoreSwitch && storeOptions.length > 1 &&
+    employeeRole && !hideStoreSwitch && storeOptions.length > 1 &&
     currentStoreContext?.access &&
     (currentStoreContext.access.canUseAllStoreView || !["staff", "store_terminal"].includes(currentStoreContext.access.role) ||
       (canUseInventory && ["inventory", "replenishment", "receiving"].includes(active) && currentStoreContext.access.role === "staff"))
@@ -168,17 +169,12 @@ export function StoreNavTabs({ active, storeId, urlStoreContext, posDebugAction,
 
   useEffect(() => {
     let isMounted = true;
-    async function loadCurrentEmployee() {
-      const response = await fetch("/api/auth/me", { cache: "no-store" });
-      if (!response.ok) return;
-      const body = await response.json() as { employee?: { role?: string; isTimecardEmployee?: boolean; permissions?: string[]; permittedNavPaths?: string[] } | null };
-      if (isMounted) {
-        setEmployeeRole(String(body.employee?.role ?? ""));
-        setCanUseInventory(Boolean(body.employee?.permissions?.includes("store.inventory") || body.employee?.permittedNavPaths?.includes("/store/inventory")));
-        setCanUseOrders(Boolean(body.employee?.permissions?.includes("module.orders")));
-      }
-    }
-    void loadCurrentEmployee().catch(() => undefined);
+    void loadCurrentEmployee().then(employee => {
+      if (!isMounted) return;
+      setEmployeeRole(employee?.role ?? "");
+      setCanUseInventory(Boolean(employee?.permissions?.includes("store.inventory") || employee?.permittedNavPaths?.includes("/store/inventory")));
+      setCanUseOrders(Boolean(employee?.permissions?.includes("module.orders")));
+    });
     return () => {
       isMounted = false;
     };
@@ -241,7 +237,7 @@ export function StoreNavTabs({ active, storeId, urlStoreContext, posDebugAction,
         alert={group.id === "orders" && shouldFlashOrdersTab} clearOrderAlert={clearOrderAlert}
         action={active === "pos" && group.id === "operations" ? posDebugAction && { ...posDebugAction, onSelect: () => { if (storeMenuRef.current) storeMenuRef.current.open = false; posDebugAction.onSelect(); } } : undefined} /> : null;
     })}
-    {themeContext?.canManageTheme ? <a href="/store/settings/appearance" className={active === "appearance" ? "is-active" : ""} aria-current={active === "appearance" ? "page" : undefined}><Palette size={17} /><span>表示設定</span></a> : null}
+    {employeeRole && themeContext?.canManageTheme ? <a href="/store/settings/appearance" className={active === "appearance" ? "is-active" : ""} aria-current={active === "appearance" ? "page" : undefined}><Palette size={17} /><span>表示設定</span></a> : null}
     {employeeRole === "staff" ? <a href="/staff">個人アプリ</a> : null}
   </>;
 
@@ -255,7 +251,7 @@ export function StoreNavTabs({ active, storeId, urlStoreContext, posDebugAction,
             {storeOptions.map(store => <option value={store.id} key={store.id}>{store.name}</option>)}
           </select>
         </label> : null}
-        <UserBadge showNotifications={settings.header.showNotifications} showLanguagePicker={settings.header.showLanguagePicker} logoutHref="/store/logout"
+        <UserBadge showStorePicker={false} showStorePickerInAccount showNotifications={settings.header.showNotifications} showLanguagePicker={settings.header.showLanguagePicker} logoutHref="/store/logout"
           showOsLink={Boolean(employeeRole && employeeRole !== "staff" && employeeRole !== "store_terminal")} />
       </div>
       <nav className="store-nav-tabs" aria-label="店舗ワークベンチ">{navigation}</nav>

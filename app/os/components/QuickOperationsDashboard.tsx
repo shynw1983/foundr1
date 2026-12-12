@@ -21,6 +21,8 @@ import {
   UserRoundCheck,
   X
 } from "lucide-react";
+import { canUseFullStoreWorkbench } from "../../../lib/store-inventory-policy";
+import type { CurrentEmployee } from "./currentEmployeeStore";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import {
@@ -102,7 +104,7 @@ function formatYen(value: number) {
   return `¥${new Intl.NumberFormat("ja-JP").format(value)}`;
 }
 
-export function QuickOperationsDashboard() {
+export function QuickOperationsDashboard({ employee }: { employee: CurrentEmployee }) {
   const drawerId = useId();
   const [dashboard, setDashboard] = useState<QuickDashboardPayload | null>(null);
   const [inventory, setInventory] = useState<InventoryPayload | null>(null);
@@ -356,7 +358,7 @@ export function QuickOperationsDashboard() {
           <header><span><Icon size={17} />{definition.label}</span>{editControls}</header>
           <div className="os-quick-widget-number-row"><strong>{lowItems.length}</strong><span>在庫わずか</span></div>
           <p>在庫切れ {outItems.length} 商品</p>
-          {!isEditing ? <button type="button" onClick={openShortage}>すばやく記録 <ChevronRight size={15} /></button> : null}
+          {!isEditing && employee.permittedNavPaths?.includes("/os/inventory") ? <button type="button" onClick={openShortage}>すばやく記録 <ChevronRight size={15} /></button> : null}
         </article>
       );
     }
@@ -369,7 +371,7 @@ export function QuickOperationsDashboard() {
           <header><span><Icon size={17} />{definition.label}</span>{editControls}</header>
           <div className="os-quick-widget-status"><strong>{mode === "force_open" ? "手動受付中" : mode === "force_closed" ? "手動停止中" : enabled ? "自動受付中" : "自動停止中"}</strong><span className={enabled ? "is-on" : "is-off"} /></div>
           <p>{dashboard?.operation?.minimumPickupMinutes ? `最短 ${dashboard.operation.minimumPickupMinutes}分後` : "ブランド初期時間で受付"}</p>
-          {!isEditing ? <a href="/store/orders">受付設定を開く <ChevronRight size={15} /></a> : null}
+          {!isEditing && canUseFullStoreWorkbench(employee.role) ? <a href="/store/orders">受付設定を開く <ChevronRight size={15} /></a> : null}
         </article>
       );
     }
@@ -385,7 +387,7 @@ export function QuickOperationsDashboard() {
         <header><span><Icon size={17} />{definition.label}</span>{editControls}</header>
         <div className="os-quick-widget-number-row"><strong>{metric.value}</strong></div>
         <p>{metric.note}</p>
-        {!isEditing ? <a href={metric.href}>開く <ChevronRight size={15} /></a> : null}
+        {!isEditing && employee.permittedNavPaths?.includes(metric.href) ? <a href={metric.href}>開く <ChevronRight size={15} /></a> : null}
       </article>
     );
   }

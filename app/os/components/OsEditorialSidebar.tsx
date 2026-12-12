@@ -15,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { OsLanguagePicker } from "./OsTranslationProvider";
 import { canonicalNavItems, type OsNavModuleWithChildren } from "./OsNavList";
 import { OsStoreContextPicker } from "./OsStoreContextPicker";
+import { getCachedCurrentEmployee, loadCurrentEmployee, storeWorkbenchHref } from "./currentEmployeeStore";
 import { UserBadge } from "./UserBadge";
 
 const SIDEBAR_PIN_KEY = "foundr1_os_ed_sidebar_pinned";
@@ -32,6 +33,13 @@ export function OsEditorialSidebar({
   badges?: Record<string, number>;
 }) {
   const pathname = usePathname();
+  const [employee, setEmployee] = useState(getCachedCurrentEmployee);
+  const storeHref = storeWorkbenchHref(employee);
+  useEffect(() => {
+    let active = true;
+    void loadCurrentEmployee().then(value => { if (active) setEmployee(value); });
+    return () => { active = false; };
+  }, []);
   const asideRef = useRef<HTMLElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const [pinned, setPinned] = useState(false);
@@ -169,7 +177,7 @@ export function OsEditorialSidebar({
           </div>
 
           {/* Global Store Switcher + Language Switcher near top of sidebar */}
-          {!collapsed ? (
+          {!collapsed && pathname !== "/os" ? (
             <div className="os-ed-sidebar-store">
               <OsStoreContextPicker />
             </div>
@@ -261,25 +269,25 @@ export function OsEditorialSidebar({
         <div className="os-ed-sidebar-bottom">
           {!collapsed ? (
             <>
-              <Link href="/store" className="os-ed-store-shortcut">
+              {storeHref ? <Link href={storeHref} className="os-ed-store-shortcut">
                 <Store size={14} />
                 <span>店舗ワークベンチ</span>
                 <ArrowUpRight size={13} className="os-ed-store-arrow" aria-hidden="true" />
-              </Link>
+              </Link> : null}
               <div className="os-ed-sidebar-user">
                 <UserBadge showLanguagePicker={false} showStorePicker={false} showQuickActions={false} />
               </div>
             </>
-          ) : (
+          ) : storeHref ? (
             <Link
-              href="/store"
+              href={storeHref}
               className="os-ed-nav-link"
               title="店舗ワークベンチ"
               aria-label="店舗ワークベンチ"
             >
               <Store size={16} />
             </Link>
-          )}
+          ) : null}
         </div>
       </aside>
     </div>

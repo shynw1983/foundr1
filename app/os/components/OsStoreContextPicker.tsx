@@ -14,7 +14,7 @@ type StoreContextResponse = {
   stores?: StoreOption[];
 };
 
-export function OsStoreContextPicker() {
+export function OsStoreContextPicker({ label = "対象店舗" }: { label?: string } = {}) {
   const [stores, setStores] = useState<StoreOption[]>([]);
   const [selectedStoreId, setSelectedStoreId] = useState("");
   const [canSelectStore, setCanSelectStore] = useState(false);
@@ -68,7 +68,7 @@ export function OsStoreContextPicker() {
     <label className="os-global-store-picker" title="すべてのOS機能に適用する店舗">
       <span className="os-global-store-picker-label">
         <Store size={14} aria-hidden="true" />
-        対象店舗
+        {label}
       </span>
       <select
         aria-label="OS全体の対象店舗"

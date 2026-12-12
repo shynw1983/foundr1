@@ -99,7 +99,7 @@ function getPurchaseChannel(order: MemberOrderHistory) {
 
 function localizedName(value: string, displayNames: Record<string, string> | undefined, language: string) {
   if (language === "ja") return value;
-  return displayNames?.[language] || value;
+  return displayNames?.[language] || displayNames?.en || value;
 }
 
 function orderItemSummary(order: MemberOrderHistory, text: typeof memberText[keyof typeof memberText], language: string) {
@@ -115,22 +115,21 @@ function orderItemSummary(order: MemberOrderHistory, text: typeof memberText[key
 }
 
 function itemOptionLabels(item: MemberOrderHistoryItem, language: string) {
-  if (language !== "ja" && Array.isArray(item.detailDisplayNames?.[language]) && item.detailDisplayNames[language].length) {
-    return item.detailDisplayNames[language].map((label) => String(label || "").trim()).filter(Boolean);
-  }
+  const preferred = item.detailDisplayNames?.[language];
+  const translated = language === "ja" ? undefined : preferred?.length ? preferred : item.detailDisplayNames?.en;
   const measuredQuantity = Number(item.measuredQuantity);
   const measuredLabel = Number.isFinite(measuredQuantity) && measuredQuantity > 0
     ? `${measuredQuantity.toLocaleString("ja-JP")} ${item.measuredUnit || ""}`.trim()
     : "";
-  return [
-    measuredLabel,
+  const options = translated?.length ? translated : [
     item.sizeLabel,
     item.temperature,
     item.sweetness,
     item.ice,
     item.optionLabel,
     ...(Array.isArray(item.toppingLabels) ? item.toppingLabels : [])
-  ].map((label) => String(label || "").trim()).filter(Boolean);
+  ];
+  return [measuredLabel, ...options].map(label => String(label || "").trim()).filter(Boolean);
 }
 
 function couponDisplayName(input: { couponName?: string; couponDisplayNames?: Record<string, string>; couponCode?: string; couponId?: string }, text: typeof memberText[keyof typeof memberText], language: string) {
@@ -252,7 +251,7 @@ export function MemberOrderHistoryPanel({ orders, compact = false, onRefresh }: 
             <div className="member-order-meta">
               <span>{formatPickupDate(order.pickupDate)} {order.pickupTime}</span>
               <b>{formatYen(order.amount)}</b>
-              {order.refundAmount > 0 ? <small>返金 {formatYen(order.refundAmount)}</small> : null}
+              {order.refundAmount > 0 ? <small>{text.refund} {formatYen(order.refundAmount)}</small> : null}
             </div>
             <div className="member-order-actions">
               <span className={order.paymentStatus === "refunded" || order.status === "cancelled" ? "is-cancelled" : ""}>{orderStatusLabel(order, text)}</span>

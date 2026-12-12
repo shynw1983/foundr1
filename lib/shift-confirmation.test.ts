@@ -9,11 +9,12 @@ import * as hours from './google-business-hours-policy.ts';
 const {PGlite}=await import(process.env.PGLITE_MODULE||'../outputs/inventory-reference-implementation-20261014/test-deps/node_modules/@electric-sql/pglite/dist/index.js');
 const id=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const clone=<T>(value:T):T=>JSON.parse(JSON.stringify(value));
-function load(file:string,deps:Record<string,unknown>,clock:typeof Date=Date){const exports:Record<string,unknown>={};runInNewContext(ts.transpileModule(readFileSync(new URL(file,import.meta.url),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{exports,process:{env:{}},Response,Request,Headers,URL,Date:clock,Intl,console,require:(name:string)=>{if(!(name in deps))throw new Error(name);return deps[name];}});return exports as any;}
+function load(file:string,deps:Record<string,unknown>,clock:new (value?: string | number) => Date=Date){const exports:Record<string,unknown>={};runInNewContext(ts.transpileModule(readFileSync(new URL(file,import.meta.url),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText,{exports,process:{env:{}},Response,Request,Headers,URL,Date:clock,Intl,console,require:(name:string)=>{if(!(name in deps))throw new Error(name);return deps[name];}});return exports as any;}
 async function fixture(){
  const db=new PGlite();
  await db.exec(`create table stores(id uuid primary key,status text default 'active',shift_first_half_submission_deadline_day int default 25,shift_second_half_submission_deadline_day int default 10,shift_submission_deadline_time time default '23:59');
  create table employees(id uuid primary key,status text default 'active',role text default 'owner');create table employee_sessions(id uuid primary key);create table employee_scopes(employee_id uuid,scope_type text,store_id uuid);create table employee_work_stores(employee_id uuid,store_id uuid);
+ create table business_calendar_events(source_type text,source_key text,is_active boolean);
  create table timecard_shifts(id uuid primary key default gen_random_uuid(),store_id uuid,work_date date,scheduled_start time,scheduled_end time,employee_id uuid,note text,break_minutes integer,created_by uuid,updated_at timestamptz);
  create table timecard_shift_publications(id uuid primary key default gen_random_uuid(),store_id uuid,schedule_month text,note text,published_by uuid,published_at timestamptz default now());
  insert into stores(id)values('${id(1)}'),('${id(2)}');insert into employees(id)values('${id(10)}');insert into employee_sessions values('${id(20)}');insert into employee_work_stores values('${id(10)}','${id(1)}');`);
@@ -257,7 +258,7 @@ test('reviewed half-month closes implicit empty dates, preserves explicit pendin
  const f=await fixture();try{
   await f.enable();
   await f.confirmation.saveScheduleDayStatus(id(1),'2099-11-03','pending',0,id(10));
-  const days=await f.confirmation.readScheduleDays(id(1),'2099-11-first_half');
+  const days: import('./shift-confirmation.ts').ScheduleDay[]=await f.confirmation.readScheduleDays(id(1),'2099-11-first_half');
   const review=Object.fromEntries(days.map(day=>[day.workDate,f.confirmation.scheduleDayReviewKey(day)]));
   await f.shift('2099-11-02');
   const result=await f.confirmation.confirmSchedulePeriod(id(1),'2099-11-first_half',id(10),'manual',undefined,undefined,undefined,review);

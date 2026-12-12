@@ -18,7 +18,7 @@ import {
   WalletCards
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createAvailabilityDrafts } from "../../../lib/staff-shift-availability";
 import { formatDuration, formatJstDateTime, formatJstTime, getJstMonthLabel } from "../../../lib/timecard";
 import { UserBadge } from "../../os/components/UserBadge";
@@ -292,12 +292,18 @@ function getStatusLabel(status: string) {
 
 function readStoredStoreId() {
   if (typeof window === "undefined") return "";
-  return window.localStorage.getItem(staffStoreSelectionKey) ?? "";
+  try { return window.localStorage.getItem(staffStoreSelectionKey) ?? ""; } catch { return ""; }
 }
 
 export function StaffPortalClient({ view }: { view: StaffView }) {
   const [timecard, setTimecard] = useState<TimecardPayload | null>(null);
-  const [selectedStoreId, setSelectedStoreId] = useState("");
+  const selectedStoreId = timecard?.selectedStoreId ?? "";
+  const [readError, setReadError] = useState("");
+  const [shiftError, setShiftError] = useState("");
+  const [punchUnconfirmed, setPunchUnconfirmed] = useState(false);
+  const timecardRead = useRef<AbortController | null>(null);
+  const shiftRead = useRef<AbortController | null>(null);
+  const activeStore = useRef("");
   const [shiftMonth, setShiftMonth] = useState(getJstMonthLabel());
   const [shiftPayload, setShiftPayload] = useState<ShiftRequestPayload | null>(null);
   const [isShiftLoading, setIsShiftLoading] = useState(false);
@@ -339,45 +345,78 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
   const latestPayroll = payrolls[0] ?? null;
 
   async function loadTimecard(nextStoreId = selectedStoreId || readStoredStoreId()) {
+    timecardRead.current?.abort();
+    const controller = new AbortController();
+    timecardRead.current = controller;
     setLoading(true);
+    setReadError("");
     setMessage("");
     const params = new URLSearchParams({ month: getJstMonthLabel(), selfOnly: "1", ts: String(Date.now()) });
     if (nextStoreId) params.set("storeId", nextStoreId);
-    const response = await fetch(`/api/timecard?${params.toString()}`, { cache: "no-store" });
-    const body = await response.json().catch(() => ({})) as TimecardPayload & { error?: string };
-    if (!response.ok) {
-      setMessage(body.error ?? "スタッフ情報を読み込めませんでした。");
-      setLoading(false);
-      return;
+    try {
+      const response = await fetch(`/api/timecard?${params}`, { cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error();
+      const body = await response.json() as TimecardPayload;
+      if (controller.signal.aborted) return false;
+      // A remembered preference can expire. An explicit switch must match exactly.
+      const confirmed = body.selectedStoreId;
+      if ((selectedStoreId && confirmed !== nextStoreId) ||
+          !Array.isArray(body.stores) || !Array.isArray(body.employees) || !Array.isArray(body.latestPunches) ||
+          (body.stores.length > 0 && !body.stores.some(store => store.id === confirmed))) throw new Error();
+      if (confirmed !== activeStore.current) {
+        shiftRead.current?.abort();
+        activeStore.current = confirmed;
+        setShiftPayload(null);
+        setShiftError("");
+        setShiftMessage("");
+        setSwapNote("");
+        setSwapTargetShiftId("");
+        setAvailabilityDrafts([]);
+      }
+      setTimecard(body);
+      setPunchUnconfirmed(false);
+      if (confirmed) {
+        try { window.localStorage.setItem(staffStoreSelectionKey, confirmed); } catch { /* Optional preference. */ }
+        if (view === "shifts" || view === "requests" || view === "home") void loadShiftRequests(confirmed);
+      }
+      return true;
+    } catch {
+      if (!controller.signal.aborted) setReadError("勤務店舗と打刻情報を確認できませんでした。更新してください。");
+      return false;
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
     }
-    const nextSelectedStoreId = body.selectedStoreId || body.stores[0]?.id || "";
-    setTimecard(body);
-    setSelectedStoreId(nextSelectedStoreId);
-    if (nextSelectedStoreId) window.localStorage.setItem(staffStoreSelectionKey, nextSelectedStoreId);
-    setLoading(false);
-    if (nextSelectedStoreId) void loadShiftRequests(nextSelectedStoreId);
   }
 
   async function loadShiftRequests(nextStoreId = selectedStoreId, nextMonth = shiftMonth) {
-    if (!nextStoreId) return;
+    if (!nextStoreId || nextStoreId !== activeStore.current) return;
+    shiftRead.current?.abort();
+    const controller = new AbortController();
+    shiftRead.current = controller;
     setIsShiftLoading(true);
+    setShiftError("");
     try {
       const params = new URLSearchParams({ storeId: nextStoreId, month: nextMonth, selfOnly: "1", ts: String(Date.now()) });
       if (view === "shifts") params.set("shiftRange", "month");
-      const response = await fetch(`/api/timecard/shift-requests?${params.toString()}`, { cache: "no-store" });
-      if (!response.ok) return;
-      const body = await response.json().catch(() => ({})) as ShiftRequestPayload;
+      const response = await fetch(`/api/timecard/shift-requests?${params}`, { cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error();
+      const body = await response.json() as ShiftRequestPayload;
+      if (controller.signal.aborted) return;
+      if (body.selectedStoreId !== nextStoreId ||
+          (view === "shifts" && !body.myShiftsPeriod?.startDate.startsWith(nextMonth + "-"))) throw new Error();
+      setShiftMonth(nextMonth);
       setShiftPayload(body);
       setAvailabilityDrafts(createAvailabilityDrafts(body.submissionDates ?? [], body.requests ?? [], body.submissionDefaults));
-      setSwapTargetShiftId((current) => current || body.myShifts?.[0]?.id || "");
+      setSwapTargetShiftId(current => body.myShifts?.some(shift => shift.id === current) ? current : body.myShifts?.[0]?.id ?? "");
+    } catch {
+      if (!controller.signal.aborted) setShiftError("シフトを読み込めませんでした。もう一度お試しください。");
     } finally {
-      setIsShiftLoading(false);
+      if (!controller.signal.aborted) setIsShiftLoading(false);
     }
   }
 
   function changeShiftMonth(nextMonth: string) {
-    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(nextMonth) || nextMonth === shiftMonth) return;
-    setShiftMonth(nextMonth);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(nextMonth) || nextMonth === shiftMonth || loading) return;
     void loadShiftRequests(selectedStoreId, nextMonth);
   }
 
@@ -397,8 +436,12 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
 
   useEffect(() => {
     void loadTimecard();
-    void loadPayrolls();
-    if (view === "documents") void loadDocuments();
+    if (view === "payroll" || view === "home") void loadPayrolls();
+    return () => {
+      timecardRead.current?.abort();
+      shiftRead.current?.abort();
+      activeStore.current = "";
+    };
   }, []);
 
   useEffect(() => {
@@ -447,35 +490,44 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
     });
   }
 
+  const punchDisabled = loading || Boolean(readError || isPunching) || !selectedStoreId || punchUnconfirmed;
+
   async function punch(punchType: string) {
-    if (!selectedStoreId) return;
+    if (punchDisabled || !canUsePunch(punchType, punchState)) return;
     setIsPunching(punchType);
     setMessage("");
     const requiresLocation = punchType === "clock_in" || punchType === "clock_out";
-    const nextLocation = requiresLocation ? await requestLocation() : null;
-    if (requiresLocation && !nextLocation) {
-      setIsPunching("");
-      return;
-    }
-    const response = await fetch("/api/timecard", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        storeId: selectedStoreId,
-        punchType,
-        source: "mobile",
-        mobileLatitude: nextLocation?.latitude ?? null,
-        mobileLongitude: nextLocation?.longitude ?? null,
-        mobileAccuracyMeters: nextLocation?.accuracyMeters ?? null
-      })
-    });
-    const body = await response.json().catch(() => ({})) as { error?: string; farewell?: TimecardFarewell | null };
-    setMessage(response.ok ? "打刻しました。" : body.error ?? "打刻できませんでした。");
-    if (response.ok) {
+    try {
+      const nextLocation = requiresLocation ? await requestLocation() : null;
+      if ((requiresLocation && !nextLocation) || selectedStoreId !== activeStore.current) return;
+      const response = await fetch("/api/timecard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          storeId: selectedStoreId,
+          punchType,
+          source: "mobile",
+          mobileLatitude: nextLocation?.latitude ?? null,
+          mobileLongitude: nextLocation?.longitude ?? null,
+          mobileAccuracyMeters: nextLocation?.accuracyMeters ?? null
+        })
+      });
+      if (response.status >= 500) throw new Error();
+      const body = await response.json() as { ok?: boolean; error?: string; farewell?: TimecardFarewell | null };
+      if (!response.ok) {
+        setMessage(body.error ?? "打刻できませんでした。");
+        return;
+      }
+      if (body.ok !== true) throw new Error();
       if (body.farewell) setFarewell(body.farewell);
       await loadTimecard(selectedStoreId);
+      setMessage("打刻しました。");
+    } catch {
+      // Never replay a write when the server may already have committed it.
+      setPunchUnconfirmed(true);
+    } finally {
+      setIsPunching("");
     }
-    setIsPunching("");
   }
 
   function updateAvailabilityDraft(workDate: string, patch: Partial<AvailabilityDayDraft>) {
@@ -580,7 +632,7 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
           <h1>{statusLabel}</h1>
           <p>{latestPunch?.punchedAt ? `${formatJstDateTime(latestPunch.punchedAt)} に最終打刻` : loading ? "読み込み中" : "本日の打刻を開始できます"}</p>
         </div>
-        <button className="secondary-button" type="button" disabled={loading} aria-busy={loading} onClick={() => loadTimecard(selectedStoreId)}>
+        <button className="secondary-button" type="button" disabled={loading || !!isPunching} aria-busy={loading} onClick={() => loadTimecard(selectedStoreId)}>
           <RefreshCw size={16} />
           更新
         </button>
@@ -590,12 +642,8 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
         <section className="staff-store-select" aria-label="勤務店舗">
           <label className="staff-store-select-control">
             <span>勤務店舗</span>
-            <select value={selectedStoreId} onChange={(event) => {
-              const nextStoreId = event.target.value;
-              setSelectedStoreId(nextStoreId);
-              window.localStorage.setItem(staffStoreSelectionKey, nextStoreId);
-              void loadTimecard(nextStoreId);
-            }}>
+            <select value={selectedStoreId} disabled={loading || !!isPunching || punchUnconfirmed}
+              onChange={event => void loadTimecard(event.target.value)}>
               {timecard.stores.map((store) => (
                 <option value={store.id} key={store.id}>{store.name}</option>
               ))}
@@ -603,6 +651,10 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
           </label>
         </section>
       ) : null}
+
+      {readError ? <p className="timecard-message" role="alert">{readError}</p> : null}
+      {shiftError ? <p className="timecard-message" role="alert">{shiftError}</p> : null}
+      {punchUnconfirmed ? <p className="timecard-message" role="alert">打刻結果が不明です。再送せず、更新して最終打刻を確認してください。</p> : null}
 
       {view === "home" ? (
         <HomeView
@@ -619,6 +671,7 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
           selectedStore={selectedStore}
           message={message}
           isPunching={isPunching}
+          disabled={punchDisabled}
           punchState={punchState}
           myDays={myDays}
           onRequestLocation={requestLocation}
@@ -626,17 +679,17 @@ export function StaffPortalClient({ view }: { view: StaffView }) {
         />
       ) : null}
 
-      {view === "shifts" ? (
+      {view === "shifts" && (shiftPayload || !shiftError) ? (
         <ShiftsView
           myShifts={myShifts}
           month={shiftMonth}
           period={shiftPayload?.myShiftsPeriod ?? null}
-          isLoading={isShiftLoading}
+          isLoading={isShiftLoading || loading}
           onChangeMonth={changeShiftMonth}
         />
       ) : null}
 
-      {view === "requests" ? (
+      {view === "requests" && !loading && !isShiftLoading && shiftPayload && !readError && !shiftError ? (
         <RequestsView
           requests={requests}
           myShifts={myShifts}
@@ -741,7 +794,8 @@ function HomeView({ latestPayroll, nextShift, myDays, requests }: { latestPayrol
   );
 }
 
-function TimecardView({ location, selectedStore, message, isPunching, punchState, myDays, onRequestLocation, onPunch }: {
+function TimecardView({ disabled, location, selectedStore, message, isPunching, punchState, myDays, onRequestLocation, onPunch }: {
+  disabled: boolean;
   location: LocationState;
   selectedStore: StoreOption | null;
   message: string;
@@ -775,7 +829,7 @@ function TimecardView({ location, selectedStore, message, isPunching, punchState
         <div className="timecard-punch-actions">
           {punchActions.map((action) => {
             const Icon = action.icon;
-            const enabled = canUsePunch(action.type, punchState) && !isPunching;
+            const enabled = canUsePunch(action.type, punchState) && !disabled;
             return (
               <button className="timecard-punch-button" type="button" disabled={!enabled} onClick={() => onPunch(action.type)} key={action.type}>
                 <Icon size={22} />

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { AlertTriangle, ChevronDown, Plus, Store, TrendingDown, TrendingUp } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { NotificationMenu } from "./components/NotificationMenu";
 import { OsEditorialChart, type EditorialSeriesPoint } from "./components/OsEditorialChart";
 import { canonicalNavItems, usePermittedNavModules } from "./components/OsNavList";
@@ -12,6 +12,7 @@ import { getCachedCurrentEmployee, loadCurrentEmployee } from "./components/curr
 
 type PeriodKey = "today" | "yesterday" | "this_week" | "last_week" | "last_month";
 
+const switchPeriodKey = "foundr1:os:home:switch-period";
 const PERIOD_OPTIONS: Array<{ key: PeriodKey; label: string; currentLabel: string; previousLabel: string }> = [
   { key: "today", label: "今日", currentLabel: "本日", previousLabel: "先週同日" },
   { key: "yesterday", label: "昨日", currentLabel: "昨日", previousLabel: "前週同日" },
@@ -33,6 +34,7 @@ type PayrollStatutoryAlert = {
 };
 
 type DashboardOrder = {
+  storeId: string;
   id: string;
   store: string;
   brand: string;
@@ -43,6 +45,7 @@ type DashboardOrder = {
 };
 
 type DashboardItem = {
+  orderId: string;
   id: string;
   purchased: boolean;
   unavailable: boolean;
@@ -128,15 +131,6 @@ type ActionStreamItem = {
   cta: string;
 };
 
-const moduleSummaries: Record<string, string> = {
-  orders: "発注・購入・納品・レシート・発注先",
-  "store-operations": "手順書・在庫確認・現場記録・連絡",
-  pos: "POS・レジ締め・メニュー・会員",
-  timecard: "勤怠・シフト・給与・スタッフ",
-  analytics: "売上・人件費・原価・月次損益",
-  "shared-data": "商品・店舗・外部連携・設定"
-};
-
 function formatNumber(value: number) {
   return new Intl.NumberFormat("ja-JP").format(value);
 }
@@ -170,11 +164,24 @@ function DeltaBadge({ pct }: { pct: number | null }) {
 
 export default function Foundr1OsHome() {
   const cachedEmployee = getCachedCurrentEmployee();
-  const [role, setRole] = useState(() => cachedEmployee?.role ?? "");
+  const [employee, setEmployee] = useState(cachedEmployee);
+  const role = employee?.role ?? "";
   const permittedNavModules = usePermittedNavModules(canonicalNavItems);
-  const [selectedStoreId, setSelectedStoreId] = useState<string>("");
-  const [period, setPeriod] = useState<PeriodKey>("today");
-  const [overview, setOverview] = useState<HomeOverviewData | null>(null);
+  const permitted = useMemo(() => new Set(permittedNavModules.flatMap(module => module.children.map(item => item.href))), [permittedNavModules]);
+  const canReadOrders = permitted.has("/os/orders");
+  const needsDashboard = canReadOrders || permitted.has("/os/products") || permitted.has("/os/history");
+  const canReadLoyalty = permitted.has("/os/loyalty") && (role === "owner" || role === "manager");
+  const [storeFilter, setStoreFilter] = useState("");
+  const [switching, setSwitching] = useState(false);
+  const [switchFailed, setSwitchFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [overviewError, setOverviewError] = useState(false);
+  const [dashboardError, setDashboardError] = useState(false);
+  const [savedStoreId, setSavedStoreId] = useState("");
+  const [period, setPeriod] = useState<PeriodKey | null>(null);
+  const [snapshot, setSnapshot] = useState<HomeOverviewData | null>(null);
+  const selectedStoreId = storeFilter || snapshot?.selectedStoreId || "";
+  const overview = !overviewError && snapshot?.period === period && snapshot.selectedStoreId === selectedStoreId ? snapshot : null;
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [loyalty, setLoyalty] = useState<LoyaltyData | null>(null);
@@ -183,74 +190,108 @@ export default function Foundr1OsHome() {
 
   useEffect(() => {
     let isMounted = true;
+    // Restore the active period only for the reload caused by a successful store switch.
+    let restored: PeriodKey = "today";
+    try {
+      const value = window.sessionStorage.getItem(switchPeriodKey);
+      window.sessionStorage.removeItem(switchPeriodKey);
+      restored = PERIOD_OPTIONS.find(option => option.key === value)?.key ?? "today";
+    } catch { /* Storage is optional. */ }
+    setPeriod(current => current ?? restored);
     void loadCurrentEmployee().then((employee) => {
-      if (isMounted) setRole(employee?.role ?? "");
+      if (isMounted) setEmployee(employee);
     });
     return () => {
       isMounted = false;
     };
   }, []);
 
-  const loadOverview = useCallback(async (storeId: string, nextPeriod: PeriodKey) => {
+  useEffect(() => {
+    if (!period) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     setOverviewLoading(true);
-    const params = new URLSearchParams();
-    params.set("period", nextPeriod);
-    if (storeId) params.set("storeId", storeId);
-    const response = await fetch(`/api/os/home-overview?${params.toString()}`, { cache: "no-store" }).catch(() => null);
-    if (response?.ok) {
-      const body = (await response.json()) as HomeOverviewData;
-      setOverview(body);
-      if (!storeId && body.selectedStoreId) {
-        setSelectedStoreId(body.selectedStoreId);
+    setOverviewError(false);
+    const params = new URLSearchParams({ period });
+    if (storeFilter) params.set("storeId", storeFilter);
+    async function readOverview() {
+      try {
+        const response = await fetch(`/api/os/home-overview?${params}`, { cache: "no-store", signal });
+        if (!response.ok) throw new Error();
+        const next = await response.json() as HomeOverviewData;
+        if (signal.aborted) return;
+        if (next.period !== period || !next.selectedStoreId || (storeFilter && next.selectedStoreId !== storeFilter) ||
+            !next.summary || !Array.isArray(next.stores)) throw new Error();
+        setSnapshot(next);
+        if (!storeFilter) setSavedStoreId(next.selectedStoreId);
+      } catch {
+        if (!signal.aborted) setOverviewError(true);
+      } finally {
+        if (!signal.aborted) setOverviewLoading(false);
       }
     }
-    setOverviewLoading(false);
-  }, []);
+    void readOverview();
+    return () => controller.abort();
+  }, [storeFilter, period, retry]);
 
-  useEffect(() => {
-    void loadOverview(selectedStoreId, period);
-  }, [loadOverview, selectedStoreId, period]);
-
-  const handleStoreChange = useCallback((nextStoreId: string) => {
-    setSelectedStoreId(nextStoreId);
-    if (nextStoreId && nextStoreId !== "all" && (role === "owner" || role === "manager")) {
-      void fetch("/api/os/store-context", {
+  async function handleStoreChange(nextStoreId: string) {
+    if (switching || !role || !nextStoreId || nextStoreId === selectedStoreId) return;
+    setSwitchFailed(false);
+    // "All" only changes the sales view. Never widen the global operating scope.
+    if (nextStoreId === "all" || (role !== "owner" && role !== "manager")) {
+      setStoreFilter(nextStoreId);
+      return;
+    }
+    setSwitching(true);
+    try {
+      const response = await fetch("/api/os/store-context", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ storeId: nextStoreId })
-      }).catch(() => null);
+      });
+      if (!response.ok || (await response.json()).selectedStoreId !== nextStoreId) throw new Error();
+      // Reset all cookie-scoped consumers, including the persistent sidebar and quick actions.
+      try { window.sessionStorage.setItem(switchPeriodKey, period ?? "today"); } catch { /* Default to today. */ }
+      window.location.reload();
+    } catch {
+      setSwitchFailed(true);
+      setSwitching(false);
     }
-  }, [role]);
+  }
 
   useEffect(() => {
-    let isMounted = true;
+    if (!needsDashboard) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setDashboardError(false);
+    setDashboard(null);
+    fetch("/api/dashboard", { cache: "no-store", signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const body = await response.json() as DashboardData;
+        if (!signal.aborted) setDashboard(body);
+      })
+      .catch(() => { if (!signal.aborted) setDashboardError(true); });
+    return () => controller.abort();
+  }, [needsDashboard, retry]);
 
-    async function loadOperationalData() {
-      const [dashboardResponse, loyaltyResponse, alertsResponse] = await Promise.allSettled([
-        fetch("/api/dashboard", { cache: "no-store" }),
-        fetch("/api/os/loyalty", { cache: "no-store" }),
-        fetch("/api/settings/payroll-statutory-alerts", { cache: "no-store" })
-      ]);
+  useEffect(() => {
+    if (!canReadLoyalty) return;
+    let active = true;
+    void fetch("/api/os/loyalty", { cache: "no-store" })
+      .then(response => response.ok ? response.json() : null)
+      .then(body => { if (active) setLoyalty(body); })
+      .catch(() => { if (active) setLoyalty(null); });
+    return () => { active = false; };
+  }, [canReadLoyalty]);
 
-      if (dashboardResponse.status === "fulfilled" && dashboardResponse.value.ok) {
-        const body = (await dashboardResponse.value.json()) as DashboardData;
-        if (isMounted) setDashboard(body);
-      }
-      if (loyaltyResponse.status === "fulfilled" && loyaltyResponse.value.ok) {
-        const body = (await loyaltyResponse.value.json()) as LoyaltyData;
-        if (isMounted) setLoyalty(body);
-      }
-      if (alertsResponse.status === "fulfilled" && alertsResponse.value.ok) {
-        const body = (await alertsResponse.value.json()) as { alerts?: PayrollStatutoryAlert[]; canView?: boolean };
-        if (isMounted && body.canView) setPayrollAlerts(body.alerts ?? []);
-      }
-    }
-
-    void loadOperationalData();
-
-    return () => {
-      isMounted = false;
-    };
+  useEffect(() => {
+    let active = true;
+    void fetch("/api/settings/payroll-statutory-alerts", { cache: "no-store" })
+      .then(response => response.ok ? response.json() : null)
+      .then(body => { if (active && body?.canView) setPayrollAlerts(body.alerts ?? []); })
+      .catch(() => {});
+    return () => { active = false; };
   }, []);
 
   async function dismissPayrollStatutoryAlert(alert: PayrollStatutoryAlert) {
@@ -275,18 +316,17 @@ export default function Foundr1OsHome() {
     setDismissingAlertKey("");
   }
 
-  const orders = dashboard?.orders ?? [];
-  const activePurchaseOrders = useMemo(
-    () => orders.filter((order) => order.status !== "完了"),
-    [orders]
+  const orderStoreId = selectedStoreId === "all" ? savedStoreId : selectedStoreId;
+  const scopedOrders = useMemo(() => (dashboard?.orders ?? []).filter(order =>
+    orderStoreId === "all" || (!!orderStoreId && order.storeId === orderStoreId)
+  ), [dashboard, orderStoreId]);
+  const orderIds = useMemo(() => new Set(scopedOrders.map(order => order.id)), [scopedOrders]);
+  const activePurchaseOrders = scopedOrders.filter(order => order.status !== "完了");
+  const pendingPurchaseItems = (dashboard?.purchaseOrderItems ?? []).filter(item =>
+    orderIds.has(item.orderId) && !item.purchased && !item.unavailable
   );
-  const pendingPurchaseItems = useMemo(
-    () => (dashboard?.purchaseOrderItems ?? []).filter((item) => !item.purchased && !item.unavailable),
-    [dashboard?.purchaseOrderItems]
-  );
-  const missingReceipts = useMemo(
-    () => (dashboard?.supplierFulfillments ?? []).filter((f) => f.status !== "not_started" && !f.receiptPhotoUrl),
-    [dashboard?.supplierFulfillments]
+  const missingReceipts = (dashboard?.supplierFulfillments ?? []).filter(item =>
+    orderIds.has(item.orderId) && item.status !== "not_started" && !item.receiptPhotoUrl
   );
 
   const actionStream = useMemo<ActionStreamItem[]>(() => {
@@ -331,20 +371,22 @@ export default function Foundr1OsHome() {
         cta: "原価を見る"
       });
     }
-    return items;
-  }, [activePurchaseOrders.length, dashboard?.priceSignals?.length, missingReceipts.length, overview?.summary.activeOrders, pendingPurchaseItems.length]);
+    return items.filter(item => permitted.has(item.href));
+  }, [permitted, activePurchaseOrders.length, dashboard?.priceSignals?.length, missingReceipts.length, overview?.summary.activeOrders, pendingPurchaseItems.length]);
 
-  const stores = overview?.stores ?? [];
+  const stores = snapshot?.stores ?? [];
+  const ordersReady = Boolean(dashboard && orderStoreId && !dashboardError);
+  const purchaseScope = stores.find(store => store.id === orderStoreId)?.name ?? (orderStoreId === "all" ? "全店舗" : "");
   const maxStoreSales = useMemo(
     () => Math.max(1, ...stores.map((store) => store.todaySales)),
     [stores]
   );
-  const activeStoreName = !selectedStoreId || selectedStoreId === "all"
+  const activeStoreName = !selectedStoreId ? "—" : selectedStoreId === "all"
     ? stores.length > 1 ? `全店舗（${stores.length}）` : (stores[0]?.name ?? "全店舗")
     : stores.find((store) => store.id === selectedStoreId)?.name ?? "対象店舗";
 
   const activePeriodMeta = PERIOD_OPTIONS.find((item) => item.key === period) ?? PERIOD_OPTIONS[0];
-  const canQuickActions = ["owner", "manager", "store_owner", "store_manager"].includes(role);
+  const canQuickActions = permitted.has("/os/inventory") && ["owner", "manager", "store_owner", "store_manager"].includes(role);
   const payrollAlertActionHref = ["store_owner", "store_manager"].includes(role) ? "/os/timecard/payroll" : "/os/settings";
   const payrollAlertActionLabel = ["store_owner", "store_manager"].includes(role) ? "給与へ" : "システム設定へ";
   const updatedTime = formatUpdatedTime(overview?.generatedAt);
@@ -364,10 +406,11 @@ export default function Foundr1OsHome() {
                 <Store size={14} aria-hidden="true" />
                 <select
                   aria-label="対象店舗"
+                  disabled={switching || !role}
                   value={selectedStoreId || "all"}
                   onChange={(event) => handleStoreChange(event.target.value)}
                 >
-                  {overview?.canSelectAllStores !== false ? (
+                  {snapshot?.canSelectAllStores !== false ? (
                     <option value="all">全店舗（{stores.length}）</option>
                   ) : null}
                   {stores.map((store) => (
@@ -401,6 +444,7 @@ export default function Foundr1OsHome() {
                   type="button"
                   role="tab"
                   key={option.key}
+                  disabled={switching}
                   aria-selected={period === option.key}
                   className={`os-f1-period-pill${period === option.key ? " is-active" : ""}`}
                   onClick={() => setPeriod(option.key)}
@@ -416,10 +460,11 @@ export default function Foundr1OsHome() {
                   <Store size={14} aria-hidden="true" />
                   <select
                     aria-label="対象店舗"
+                    disabled={switching || !role}
                     value={selectedStoreId || "all"}
                     onChange={(event) => handleStoreChange(event.target.value)}
                   >
-                    {overview?.canSelectAllStores !== false ? (
+                    {snapshot?.canSelectAllStores !== false ? (
                       <option value="all">全店舗（{stores.length}）</option>
                     ) : null}
                     {stores.map((store) => (
@@ -429,11 +474,11 @@ export default function Foundr1OsHome() {
                   <ChevronDown size={13} className="os-f1-store-caret" aria-hidden="true" />
                 </label>
               ) : null}
-              {canQuickActions ? <QuickOperationsDashboard /> : null}
-              <Link href="/os/orders" className="os-ed-primary-cta">
+              {canQuickActions && employee ? <QuickOperationsDashboard employee={employee} /> : null}
+              {canReadOrders ? <Link href="/os/orders" className="os-ed-primary-cta">
                 <Plus size={14} aria-hidden="true" />
                 <span>新規発注</span>
-              </Link>
+              </Link> : null}
             </div>
           </div>
 
@@ -456,12 +501,25 @@ export default function Foundr1OsHome() {
             </div>
           </div>
 
+          {switching ? <p role="status">店舗を切り替えています。</p> : null}
+          {switchFailed ? <p role="alert">店舗を切り替えられませんでした。更新して対象店舗を確認してください。</p> : null}
+          {overviewError || dashboardError || switchFailed ? (
+            <div className="os-f1-read-error" role="alert">
+              {overviewError ? <span>売上データを読み込めませんでした。</span> : null}
+              {dashboardError ? <span>業務データを読み込めませんでした。</span> : null}
+              <button type="button" className="os-f1-soft-btn" onClick={() => switchFailed ? window.location.reload() : setRetry(value => value + 1)}>更新</button>
+            </div>
+          ) : null}
+          {selectedStoreId === "all" && purchaseScope && orderStoreId !== "all" && (canReadOrders || permitted.has("/os/history")) ? (
+            <p className="os-f1-range-sub"><span>発注・購入の対象店舗</span><strong data-i18n-ignore>{purchaseScope}</strong></p>
+          ) : null}
+
           {/* Payroll Statutory Alerts */}
           {payrollAlerts.length > 0 ? (
             <section className="os-ed-statutory-strip" aria-label="給与法定データ更新アラート">
               <div className="os-ed-statutory-head">
                 <strong>給与計算データの更新が必要です</strong>
-                <Link className="os-ed-row-action" href={payrollAlertActionHref}>{payrollAlertActionLabel}</Link>
+                {permitted.has(payrollAlertActionHref) ? <Link className="os-ed-row-action" href={payrollAlertActionHref}>{payrollAlertActionLabel}</Link> : null}
               </div>
               {payrollAlerts.map((alert) => (
                 <article className="os-ed-statutory-item" key={alert.key}>
@@ -514,10 +572,10 @@ export default function Foundr1OsHome() {
           ) : null}
 
           {/* Foundr1 2-Column Primary Metric Pair + Interactive Sales Curve */}
-          {overview?.canViewSalesStats !== false ? (
+          {overview?.canViewSalesStats && (permitted.has("/os/analytics/sales") || permitted.has("/os/pos")) ? (
             <section className="os-f1-performance" aria-label="売上パフォーマンス">
               <div className="os-f1-metric-pair">
-                <Link href="/os/analytics/sales" className="os-f1-metric-card">
+                {permitted.has("/os/analytics/sales") ? <Link href="/os/analytics/sales" className="os-f1-metric-card">
                   <span className="os-f1-metric-label">総売上</span>
                   <strong className="os-f1-metric-value os-ed-tabular" data-i18n-ignore>
                     {formatYen(overview?.summary.todaySales ?? 0)}
@@ -531,9 +589,9 @@ export default function Foundr1OsHome() {
                       {formatYen(overview?.summary.avgOrderValue ?? 0)}
                     </b>
                   </div>
-                </Link>
+                </Link> : null}
 
-                <Link href="/os/pos" className="os-f1-metric-card">
+                {permitted.has("/os/pos") ? <Link href="/os/pos" className="os-f1-metric-card">
                   <span className="os-f1-metric-label">会計件数</span>
                   <strong className="os-f1-metric-value os-ed-tabular" data-i18n-ignore>
                     {formatNumber(overview?.summary.todayOrders ?? 0)}
@@ -548,10 +606,10 @@ export default function Foundr1OsHome() {
                       {formatNumber(overview?.summary.activeOrders ?? 0)}件 · {formatNumber(overview?.summary.channelBreakdown.web ?? 0)}件
                     </b>
                   </div>
-                </Link>
+                </Link> : null}
               </div>
 
-              <div className="os-f1-chart-card">
+              {overview.series?.length ? <div className="os-f1-chart-card">
                 <OsEditorialChart
                   series={overview?.series ?? []}
                   granularity={overview?.granularity ?? "hourly"}
@@ -559,27 +617,27 @@ export default function Foundr1OsHome() {
                   previousLabel={activePeriodMeta.previousLabel}
                   isLoading={overviewLoading}
                 />
-              </div>
+              </div> : null}
             </section>
           ) : null}
 
           {/* Procurement & Loyalty Compact Summary Strip */}
           <section className="os-f1-ops-strip" aria-label="業務サマリー">
-            <Link href="/os/orders" className="os-f1-ops-tile">
+            {canReadOrders && ordersReady ? <Link href="/os/orders" className="os-f1-ops-tile">
               <span>処理中の発注</span>
               <strong className={`os-ed-tabular${activePurchaseOrders.length > 0 ? " is-warn" : ""}`}>
                 {formatNumber(activePurchaseOrders.length)}件
               </strong>
               <small>購入待ち {formatNumber(pendingPurchaseItems.length)}品目</small>
-            </Link>
-            <Link href="/os/history" className="os-f1-ops-tile">
+            </Link> : null}
+            {permitted.has("/os/history") && ordersReady ? <Link href="/os/history" className="os-f1-ops-tile">
               <span>レシート未登録</span>
               <strong className={`os-ed-tabular${missingReceipts.length > 0 ? " is-danger" : ""}`}>
                 {formatNumber(missingReceipts.length)}件
               </strong>
               <small>購入済み証憑</small>
-            </Link>
-            <Link href="/os/loyalty" className="os-f1-ops-tile">
+            </Link> : null}
+            {canReadLoyalty && loyalty ? <Link href="/os/loyalty" className="os-f1-ops-tile">
               <span>会員数</span>
               <strong className="os-ed-tabular">
                 {formatNumber(Number(loyalty?.summary?.memberCount ?? 0))}名
@@ -587,19 +645,19 @@ export default function Foundr1OsHome() {
               <small>
                 クーポン {formatNumber(Number(loyalty?.summary?.availableCoupons ?? 0))}件
               </small>
-            </Link>
-            <Link href="/os/products" className="os-f1-ops-tile">
+            </Link> : null}
+            {permitted.has("/os/products") && dashboard ? <Link href="/os/products" className="os-f1-ops-tile">
               <span>商品マスタ</span>
               <strong className="os-ed-tabular">
                 {formatNumber(dashboard?.products?.length ?? 0)}品
               </strong>
               <small>発注先 {formatNumber(dashboard?.suppliers?.length ?? 0)}社</small>
-            </Link>
+            </Link> : null}
           </section>
 
           {/* Two-Column Hairline Workspace: Active Orders + Store Conditions */}
           <section className="os-ed-split">
-            <div>
+            {canReadOrders && ordersReady ? <div>
               <div className="os-ed-section-head">
                 <h2>進行中の発注</h2>
                 <Link href="/os/orders">すべて見る →</Link>
@@ -626,14 +684,14 @@ export default function Foundr1OsHome() {
               ) : (
                 <p className="os-ed-empty">処理中の発注はありません。</p>
               )}
-            </div>
+            </div> : null}
 
             <div>
               <div className="os-ed-section-head">
                 <h2>店舗コンディション</h2>
                 <span>タップで店舗切替</span>
               </div>
-              {stores.length > 0 ? (
+              {overview && stores.length > 0 ? (
                 <div className="os-ed-store-list">
                   {stores.map((store) => {
                     const ratio = store.todaySales > 0 ? Math.max(6, Math.round((store.todaySales / maxStoreSales) * 100)) : 0;
@@ -642,18 +700,19 @@ export default function Foundr1OsHome() {
                       <button
                         type="button"
                         key={store.id}
+                        disabled={switching || !role}
                         className={`os-ed-store-item${isSelected ? " is-selected" : ""}`}
                         onClick={() => handleStoreChange(isSelected && overview?.canSelectAllStores ? "all" : store.id)}
                       >
                         <div className="os-ed-store-top">
                           <strong data-i18n-ignore>{store.name}</strong>
-                          {overview?.canViewSalesStats !== false ? (
+                          {overview?.canViewSalesStats && permitted.has("/os/analytics/sales") ? (
                             <span className="os-ed-tabular" data-i18n-ignore>{formatYen(store.todaySales)}</span>
                           ) : (
                             <span className="os-ed-tabular">出勤 {store.workingStaff}名</span>
                           )}
                         </div>
-                        {overview?.canViewSalesStats !== false ? (
+                        {overview?.canViewSalesStats && permitted.has("/os/analytics/sales") ? (
                           <div className="os-ed-store-bar" aria-hidden="true">
                             <i style={{ width: `${ratio}%` }} />
                           </div>
@@ -700,7 +759,7 @@ export default function Foundr1OsHome() {
                           <strong>{module.label}</strong>
                           <small className="os-ed-tabular">{module.children.length}入口</small>
                         </span>
-                        <p>{moduleSummaries[module.id] ?? "関連画面を開きます"}</p>
+                        <p>{module.children.map(child => child.label).join("・")}</p>
                       </span>
                     </Link>
                   );

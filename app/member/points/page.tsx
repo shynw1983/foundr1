@@ -1,7 +1,7 @@
 "use client";
 
 import { BadgePercent, CalendarDays, Home, Loader2, LogOut, RefreshCw, Settings, ShoppingBag } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useMemberHistory } from "../../../components/member/useMemberHistory";
 import { MemberAccountMenu } from "../../../components/member/MemberAccountMenu";
 import { MemberAuthPanel } from "../../../components/member/MemberAuthPanel";
 import { MemberLanguageSwitcher, useMemberLanguage } from "../../../components/member/MemberLanguageProvider";
@@ -34,8 +34,6 @@ type MemberPointsResponse = {
   error?: string;
 };
 
-type PointHistoryRange = "latest" | "30d" | "90d" | "1y" | "custom";
-
 function formatYen(value: number) {
   return `¥${Math.round(value || 0).toLocaleString("ja-JP")}`;
 }
@@ -59,59 +57,14 @@ function getAccountDisplayName(member?: MemberProfile | null, user?: { displayNa
 }
 
 export default function MemberPointsPage() {
-  const { language, syncPreferredLanguage } = useMemberLanguage();
+  const { language } = useMemberLanguage();
   const text = memberText[language];
   const { isLoaded, isSignedIn, user } = useMemberSession();
-  const [data, setData] = useState<MemberPointsResponse>({});
-  const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
-  const [periodRange, setPeriodRange] = useState<PointHistoryRange>("latest");
-  const [fromDate, setFromDate] = useState("");
-  const [toDate, setToDate] = useState("");
-
-  async function loadPoints(range = periodRange, from = fromDate, to = toDate) {
-    setLoading(true);
-    setMessage("");
-    try {
-      const params = new URLSearchParams({ pointHistoryRange: range });
-      if (range !== "latest") params.set("pointHistoryLimit", "100");
-      if (range === "custom") {
-        if (from) params.set("pointHistoryFrom", from);
-        if (to) params.set("pointHistoryTo", to);
-      }
-      const response = await fetch(`/api/public/members/me?${params.toString()}`, { cache: "no-store" });
-      const body = await response.json().catch(() => ({})) as MemberPointsResponse;
-      if (!response.ok) {
-        setMessage(body.error || text.loadMemberError);
-        setData({});
-        return;
-      }
-      setData(body);
-      syncPreferredLanguage(body.member?.preferredLanguage);
-    } catch {
-      setMessage(text.networkError);
-      setData({});
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    if (isLoaded && isSignedIn) void loadPoints();
-  }, [isLoaded, isSignedIn]);
-
-  function changePeriodRange(value: string) {
-    const nextRange = ["latest", "30d", "90d", "1y", "custom"].includes(value) ? value as PointHistoryRange : "latest";
-    setPeriodRange(nextRange);
-    if (nextRange !== "custom" && isLoaded && isSignedIn) void loadPoints(nextRange, fromDate, toDate);
-  }
-
-  function clearFilter() {
-    setPeriodRange("latest");
-    setFromDate("");
-    setToDate("");
-    if (isLoaded && isSignedIn) void loadPoints("latest", "", "");
-  }
+  const {
+    data: result, hasResult, loading, message, periodRange, fromDate, toDate,
+    setFromDate, setToDate, changePeriodRange, clearFilter, load
+  } = useMemberHistory<MemberPointsResponse>("pointHistory");
+  const data = result ?? {};
 
   return (
     <main className="member-portal-page">
@@ -170,7 +123,7 @@ export default function MemberPointsPage() {
                 <option value="custom">{text.pointHistoryCustom}</option>
               </select>
             </label>
-            <button className="secondary-button" type="button" onClick={() => void loadPoints()} disabled={loading}>
+            <button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>
               {loading ? <Loader2 size={16} /> : <RefreshCw size={16} />}
               {text.refresh}
             </button>
@@ -201,7 +154,7 @@ export default function MemberPointsPage() {
                     <input type="date" value={toDate} onChange={(event) => setToDate(event.target.value)} />
                   </label>
                   <div className="member-portal-toolbar member-settings-field-wide">
-                    <button className="secondary-button" type="button" onClick={() => void loadPoints("custom", fromDate, toDate)} disabled={loading}>
+                    <button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>
                       {loading ? <Loader2 size={16} /> : <CalendarDays size={16} />}
                       {text.applyFilter}
                     </button>
@@ -212,13 +165,13 @@ export default function MemberPointsPage() {
                 </div>
               </article>
             ) : null}
-            {loading && !data.pointHistory ? (
+            {loading && !hasResult ? (
               <section className="member-portal-login-panel">
                 <Loader2 size={32} />
-                <h2>{text.purchaseHistoryLoading}</h2>
+                <h2>{text.pointHistory}</h2>
                 <p>{text.pleaseWait}</p>
               </section>
-            ) : (
+            ) : hasResult ? (
               <article className="member-portal-panel">
                 <div className="member-portal-panel-title">
                   <BadgePercent size={18} />
@@ -236,7 +189,7 @@ export default function MemberPointsPage() {
                   )) : <p>{text.noPointHistory}</p>}
                 </div>
               </article>
-            )}
+            ) : null}
           </section>
         </>
       ) : null}

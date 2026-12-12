@@ -580,6 +580,21 @@ body:has(.store-workbench-shell, .procedure-reader-shell, .store-inventory-histo
 .store-group-menu > summary:focus-visible,
 .store-home-shortcuts a:focus-visible { outline: 2px solid var(--store-focus-ring, var(--green)); outline-offset: 2px; }
 .store-user-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.store-user-tools .user-panel { width: auto; }
+.store-user-tools .account-menu-panel a[href="/os"] { color: var(--store-primary-text, var(--green)); }
+.store-user-tools .account-menu-panel .os-global-store-picker { width: 100%; padding: 6px 8px; }
+.store-user-tools .account-menu-panel .os-global-store-picker-label { display: flex; }
+@media (max-width: 767px) {
+  .store-user-tools .account-menu-panel {
+    position: fixed;
+    inset: 112px 12px auto auto;
+    max-height: calc(100dvh - 124px);
+    overflow-y: auto;
+  }
+  .store-user-tools > .store-nav-store-switch { flex: 1 1 96px; min-width: 0; padding-inline: 8px; }
+  .store-user-tools > .store-nav-store-switch span { display: none; }
+  .store-user-tools > .store-nav-store-switch select { min-width: 0; flex: 1; text-overflow: ellipsis; }
+}
 .store-user-tools > .store-nav-store-switch { margin-left: 0; }
 .store-home-sections { display: grid; gap: 24px; }
 .store-home-section > h2,

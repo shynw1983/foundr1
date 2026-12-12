@@ -29,6 +29,7 @@ export function UserBadge({
   showQuickActions = true,
   showOsLink = false,
   showStorePicker = true,
+  showStorePickerInAccount = false,
   logoutHref = "/os/logout"
 }: {
   showNotifications?: boolean;
@@ -36,6 +37,7 @@ export function UserBadge({
   showQuickActions?: boolean;
   showOsLink?: boolean;
   showStorePicker?: boolean;
+  showStorePickerInAccount?: boolean;
   logoutHref?: string;
 }) {
   const [employee, setEmployee] = useState<CurrentEmployee | null>(() => getCachedCurrentEmployee());
@@ -82,7 +84,7 @@ export function UserBadge({
     <div className="user-panel">
       {showStorePicker ? <OsStoreContextPicker /> : null}
       {showQuickActions && isOsSurface && ["owner", "manager", "store_owner", "store_manager"].includes(employee.role)
-        ? <QuickOperationsDashboard />
+        ? <QuickOperationsDashboard employee={employee} />
         : null}
       <details className="account-menu" ref={accountMenuRef}>
         <summary className="user-badge" title={`ログインID: ${employee.loginId}`}>
@@ -100,6 +102,9 @@ export function UserBadge({
               <span>{employee.loginId}</span>
             </div>
           </div>
+          {showStorePickerInAccount && ["owner", "manager"].includes(employee.role) ? (
+            <OsStoreContextPicker label="OS全体の対象店舗" />
+          ) : null}
           {showOsLink ? <a href="/os"><Settings size={16} />OS 管理画面</a> : null}
           <a href={logoutHref}>
             <LogOut size={16} />

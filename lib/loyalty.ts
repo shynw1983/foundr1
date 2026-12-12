@@ -2020,7 +2020,7 @@ export async function getMemberOnlineOrderHistory(memberId: string, options: Mem
     return Object.fromEntries(
       supportedMemberDisplayLanguages.map((language) => [
         language,
-        entries.map((entry) => entry.displayNames[language] || entry.raw).filter(Boolean)
+        entries.map((entry) => entry.displayNames[language] || entry.displayNames.en || entry.raw).filter(Boolean)
       ])
     );
   };

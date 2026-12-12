@@ -1,7 +1,7 @@
 "use client";
 
 import { BadgePercent, CalendarDays, Home, Loader2, LogOut, RefreshCw, Settings } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useMemberHistory } from "../../../components/member/useMemberHistory";
 import { MemberAccountMenu } from "../../../components/member/MemberAccountMenu";
 import { MemberAuthPanel } from "../../../components/member/MemberAuthPanel";
 import { MemberLanguageSwitcher, useMemberLanguage } from "../../../components/member/MemberLanguageProvider";
@@ -25,66 +25,19 @@ type MemberOrdersResponse = {
   error?: string;
 };
 
-type OrderHistoryRange = "latest" | "30d" | "90d" | "1y" | "custom";
-
 function getAccountDisplayName(member?: MemberProfile | null, user?: { displayName?: string; email?: string } | null, fallback = "会員") {
   return member?.displayName?.trim() || user?.displayName || user?.email || fallback;
 }
 
 export default function MemberOrdersPage() {
-  const { language, syncPreferredLanguage } = useMemberLanguage();
+  const { language } = useMemberLanguage();
   const text = memberText[language];
   const { isLoaded, isSignedIn, user } = useMemberSession();
-  const [data, setData] = useState<MemberOrdersResponse>({});
-  const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
-  const [periodRange, setPeriodRange] = useState<OrderHistoryRange>("latest");
-  const [fromDate, setFromDate] = useState("");
-  const [toDate, setToDate] = useState("");
-
-  async function loadOrders(range = periodRange, from = fromDate, to = toDate) {
-    setLoading(true);
-    setMessage("");
-    try {
-      const params = new URLSearchParams({ orderHistoryRange: range });
-      if (range !== "latest") params.set("orderHistoryLimit", "100");
-      if (range === "custom") {
-        if (from) params.set("orderHistoryFrom", from);
-        if (to) params.set("orderHistoryTo", to);
-      }
-      const response = await fetch(`/api/public/members/me?${params.toString()}`, { cache: "no-store" });
-      const body = await response.json().catch(() => ({})) as MemberOrdersResponse;
-      if (!response.ok) {
-        setMessage(body.error || text.loadMemberError);
-        setData({});
-        return;
-      }
-      setData(body);
-      syncPreferredLanguage(body.member?.preferredLanguage);
-    } catch {
-      setMessage(text.networkError);
-      setData({});
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    if (isLoaded && isSignedIn) void loadOrders();
-  }, [isLoaded, isSignedIn]);
-
-  function changePeriodRange(value: string) {
-    const nextRange = ["latest", "30d", "90d", "1y", "custom"].includes(value) ? value as OrderHistoryRange : "latest";
-    setPeriodRange(nextRange);
-    if (nextRange !== "custom" && isLoaded && isSignedIn) void loadOrders(nextRange, fromDate, toDate);
-  }
-
-  function clearFilter() {
-    setPeriodRange("latest");
-    setFromDate("");
-    setToDate("");
-    if (isLoaded && isSignedIn) void loadOrders("latest", "", "");
-  }
+  const {
+    data: result, hasResult, loading, message, periodRange, fromDate, toDate,
+    setFromDate, setToDate, changePeriodRange, clearFilter, load
+  } = useMemberHistory<MemberOrdersResponse>("orderHistory");
+  const data = result ?? {};
 
   return (
     <main className="member-portal-page">
@@ -143,7 +96,7 @@ export default function MemberOrdersPage() {
                 <option value="custom">{text.pointHistoryCustom}</option>
               </select>
             </label>
-            <button className="secondary-button" type="button" onClick={() => void loadOrders()} disabled={loading}>
+            <button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>
               {loading ? <Loader2 size={16} /> : <RefreshCw size={16} />}
               {text.refresh}
             </button>
@@ -174,7 +127,7 @@ export default function MemberOrdersPage() {
                     <input type="date" value={toDate} onChange={(event) => setToDate(event.target.value)} />
                   </label>
                   <div className="member-portal-toolbar member-settings-field-wide">
-                    <button className="secondary-button" type="button" onClick={() => void loadOrders("custom", fromDate, toDate)} disabled={loading}>
+                    <button className="secondary-button" type="button" onClick={() => void load()} disabled={loading}>
                       {loading ? <Loader2 size={16} /> : <CalendarDays size={16} />}
                       {text.applyFilter}
                     </button>
@@ -185,15 +138,15 @@ export default function MemberOrdersPage() {
                 </div>
               </article>
             ) : null}
-            {loading && !data.orders ? (
+            {loading && !hasResult ? (
               <section className="member-portal-login-panel">
                 <Loader2 size={32} />
                 <h2>{text.purchaseHistoryLoading}</h2>
                 <p>{text.pleaseWait}</p>
               </section>
-            ) : (
-              <MemberOrderHistoryPanel orders={data.orders} onRefresh={loadOrders} />
-            )}
+            ) : hasResult ? (
+              <MemberOrderHistoryPanel orders={data.orders} onRefresh={load} />
+            ) : null}
           </section>
         </>
       ) : null}

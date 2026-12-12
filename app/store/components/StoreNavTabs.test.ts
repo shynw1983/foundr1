@@ -17,6 +17,7 @@ function render(active = "replenishment", role = "staff", canUseInventory = true
     react: { useState: () => [state[stateIndex++], () => {}], useRef: (value: unknown) => ({ current: value }), useEffect: () => {} },
     "react/jsx-runtime": { jsx: (type: any, props: any) => ({ type, props }), jsxs: (type: any, props: any) => ({ type, props }) },
     "lucide-react": { ChevronDown: "ChevronDown", Clock3: "Clock3", Menu: "Menu", Palette: "Palette", Store: "Store" },
+    "../../os/components/currentEmployeeStore": { loadCurrentEmployee: async () => null },
     "../../os/components/UserBadge": { UserBadge: "UserBadge" },
     "../../os/components/useCloseOnOutside": { useCloseOnOutside() {} },
     "../../../lib/module-setting-defaults": { defaultStoreModuleSettings: settings },

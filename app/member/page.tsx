@@ -200,7 +200,7 @@ function couponValueLabel(coupon: MemberCoupon, text: typeof memberText[keyof ty
 
 function localizedMemberBenefitName(name: string, displayNames: Record<string, string> | undefined, language: string) {
   if (language === "ja") return name;
-  return displayNames?.[language] || name;
+  return displayNames?.[language] || displayNames?.en || name;
 }
 
 function localizedAnnouncementText(source: string, displayValues: Record<string, string> | undefined, language: string) {

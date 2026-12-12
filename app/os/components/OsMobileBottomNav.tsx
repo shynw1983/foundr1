@@ -15,10 +15,10 @@ import {
   X
 } from "lucide-react";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { canonicalNavItems, usePermittedNavModules } from "./OsNavList";
 import { OsLanguagePicker } from "./OsTranslationProvider";
-import { getCachedCurrentEmployee, loadCurrentEmployee, type CurrentEmployee } from "./currentEmployeeStore";
+import { getCachedCurrentEmployee, loadCurrentEmployee, storeWorkbenchHref, type CurrentEmployee } from "./currentEmployeeStore";
 
 const roleLabels: Record<string, string> = {
   owner: "本部オーナー",
@@ -33,6 +33,8 @@ const roleLabels: Record<string, string> = {
 export function OsMobileBottomNav() {
   const pathname = usePathname();
   const permittedModules = usePermittedNavModules(canonicalNavItems);
+  const moreButton = useRef<HTMLButtonElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [employee, setEmployee] = useState<CurrentEmployee | null>(() => getCachedCurrentEmployee());
 
@@ -52,6 +54,11 @@ export function OsMobileBottomNav() {
 
   useEffect(() => {
     if (!moreOpen) return;
+    const desktop = window.matchMedia("(min-width: 1121px)");
+    const closeOnDesktop = () => { if (desktop.matches) setMoreOpen(false); };
+    closeOnDesktop();
+    closeButton.current?.focus({ preventScroll: true });
+    desktop.addEventListener("change", closeOnDesktop);
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKey = (event: KeyboardEvent) => {
@@ -59,7 +66,10 @@ export function OsMobileBottomNav() {
     };
     window.addEventListener("keydown", onKey);
     return () => {
+      desktop.removeEventListener("change", closeOnDesktop);
       document.body.style.overflow = prevOverflow;
+      const target = desktop.matches ? document.querySelector<HTMLElement>(".os-ed-sidebar .os-ed-brand") : moreButton.current;
+      target?.focus({ preventScroll: true });
       window.removeEventListener("keydown", onKey);
     };
   }, [moreOpen]);
@@ -75,15 +85,16 @@ export function OsMobileBottomNav() {
     return null;
   }
 
+  const allowed = new Set(permittedModules.flatMap(module => module.children.map(item => item.href)));
+  const storeHref = storeWorkbenchHref(employee);
   const ordersModule = permittedModules.find((m) => m.id === "orders");
   const posModule = permittedModules.find((m) => m.id === "pos") ?? permittedModules.find((m) => m.id === "analytics");
   const timecardModule = permittedModules.find((m) => m.id === "timecard");
 
-  const ordersHref = ordersModule?.children[0]?.href ?? "/os/orders";
+  const ordersHref = ordersModule?.children[0]?.href;
   const salesHref = permittedModules.find((m) => m.id === "analytics")?.children.find((c) => c.href === "/os/analytics/sales")?.href
-    ?? posModule?.children[0]?.href
-    ?? "/os/pos";
-  const timecardHref = timecardModule?.children[0]?.href ?? "/os/timecard";
+    ?? posModule?.children[0]?.href;
+  const timecardHref = timecardModule?.children[0]?.href;
 
   const isHomeActive = !moreOpen && pathname === "/os";
   const isOrdersActive = !moreOpen && (
@@ -128,6 +139,7 @@ export function OsMobileBottomNav() {
             </div>
             <button
               type="button"
+              ref={closeButton}
               className="os-f1-more-close"
               onClick={() => setMoreOpen(false)}
               aria-label="閉じる"
@@ -146,18 +158,18 @@ export function OsMobileBottomNav() {
             <div className="os-f1-more-section">
               <h2 className="os-f1-more-section-title">クイックアクション</h2>
               <div className="os-f1-more-quick-grid">
-                <Link href="/os/orders" className="os-f1-more-quick-card" onClick={() => setMoreOpen(false)}>
+                {allowed.has("/os/orders") ? <Link href="/os/orders" className="os-f1-more-quick-card" onClick={() => setMoreOpen(false)}>
                   <PackageCheck size={20} />
                   <span>新規発注</span>
-                </Link>
-                <Link href="/os/history" className="os-f1-more-quick-card" onClick={() => setMoreOpen(false)}>
+                </Link> : null}
+                {allowed.has("/os/history") ? <Link href="/os/history" className="os-f1-more-quick-card" onClick={() => setMoreOpen(false)}>
                   <ReceiptText size={20} />
                   <span>レシート確認</span>
-                </Link>
-                <Link href="/store" className="os-f1-more-quick-card" onClick={() => setMoreOpen(false)}>
+                </Link> : null}
+                {storeHref ? <Link href={storeHref} className="os-f1-more-quick-card" onClick={() => setMoreOpen(false)}>
                   <Store size={20} />
-                  <span>店舗画面 (/store)</span>
-                </Link>
+                  <span>店舗ワークベンチ</span>
+                </Link> : null}
                 <a href="/os/logout" className="os-f1-more-quick-card is-subtle" onClick={() => setMoreOpen(false)}>
                   <LogOut size={20} />
                   <span>ログアウト</span>
@@ -201,28 +213,29 @@ export function OsMobileBottomNav() {
         </div>
       ) : null}
 
-      {/* Bottom 5-Tab Navigation Bar (Mobile & Compact Tablet Only) */}
+      {/* Bottom Navigation Bar (Mobile & Compact Tablet Only) */}
       <nav className="os-f1-bottom-nav" aria-label="メインナビゲーション">
         <Link href="/os" className={`os-f1-tab${isHomeActive ? " is-active" : ""}`}>
           <span className="os-f1-tab-icon"><Home size={19} /></span>
           <span>ホーム</span>
         </Link>
-        <Link href={ordersHref} className={`os-f1-tab${isOrdersActive ? " is-active" : ""}`}>
+        {ordersHref ? <Link href={ordersHref} className={`os-f1-tab${isOrdersActive ? " is-active" : ""}`}>
           <span className="os-f1-tab-icon"><PackageCheck size={19} /></span>
           <span>発注・購入</span>
-        </Link>
-        <Link href={salesHref} className={`os-f1-tab${isSalesActive ? " is-active" : ""}`}>
+        </Link> : null}
+        {salesHref ? <Link href={salesHref} className={`os-f1-tab${isSalesActive ? " is-active" : ""}`}>
           <span className="os-f1-tab-icon"><ShoppingCart size={19} /></span>
           <span>売上・POS</span>
-        </Link>
-        <Link href={timecardHref} className={`os-f1-tab${isTimecardActive ? " is-active" : ""}`}>
+        </Link> : null}
+        {timecardHref ? <Link href={timecardHref} className={`os-f1-tab${isTimecardActive ? " is-active" : ""}`}>
           <span className="os-f1-tab-icon"><Clock3 size={19} /></span>
           <span>勤怠</span>
-        </Link>
+        </Link> : null}
         <button
           type="button"
           className={`os-f1-tab${moreOpen ? " is-active" : ""}`}
           onClick={() => setMoreOpen((open) => !open)}
+          ref={moreButton}
           aria-expanded={moreOpen}
         >
           <span className="os-f1-tab-icon"><LayoutGrid size={19} /></span>
