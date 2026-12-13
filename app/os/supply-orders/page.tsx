@@ -328,6 +328,9 @@ function OrderCard({ order, storeId, t, saving, pending, focused, onSave }: {
       {order.items.map(item => {
         const remaining = closed ? 0 : supplyRemainingQuantity(item);
         const plans = closed ? [] : supplyRemainingPlans(item, order);
+        const handoverAt = order.revision || order.replacesOrderId
+          ? plans[0]?.scheduledAt
+          : order.preferredAt ?? order.scheduledAt;
         return <div className={styles.line} key={item.id}>
           <div>
             <h4>{item.name}</h4>
@@ -346,7 +349,7 @@ function OrderCard({ order, storeId, t, saving, pending, focused, onSave }: {
             </li>)}</ul>}
           </div>
           {order.status === "accepted" && !closed && remaining > 0 && <HandoverForm key={`${item.id}:${remaining}`}
-            itemId={item.id} remaining={remaining} pickup={pickup} disabled={saving || pending} t={t} onSave={onSave} />}
+            itemId={item.id} remaining={remaining} defaultAt={handoverAt} pickup={pickup} disabled={saving || pending} t={t} onSave={onSave} />}
         </div>;
       })}
     </div>}
@@ -398,36 +401,39 @@ function HandoverTimeCorrection({ delivery, pickup, disabled, t, onSave }: {
   </form>;
 }
 
-function HandoverForm({ itemId, remaining, pickup, disabled, t, onSave }: {
-  itemId: string; remaining: number; pickup: boolean; disabled: boolean; t: Translate; onSave: Save;
+function HandoverForm({ itemId, remaining, defaultAt, pickup, disabled, t, onSave }: {
+  itemId: string; remaining: number; defaultAt?: string | null; pickup: boolean; disabled: boolean; t: Translate; onSave: Save;
 }) {
-  const [actualAt, setActualAt] = useState(tokyoMinute);
-  const [timeChanged, setTimeChanged] = useState(false);
+  const [editedAt, setEditedAt] = useState<string | null>(null);
+  const [now, setNow] = useState(tokyoMinute);
+  const shippedAt = editedAt ?? defaultAt;
+  const actualAt = shippedAt ?? now;
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const quantity = Number(new FormData(form).get("quantity"));
     const saved = await onSave({ action: "ship", itemId, quantity, requestId: crypto.randomUUID(),
-      ...(timeChanged ? { shippedAt: actualAt } : {}) });
+      ...(shippedAt != null ? { shippedAt } : {}) });
     if (saved) {
       form.reset();
-      setActualAt(tokyoMinute());
-      setTimeChanged(false);
+      setEditedAt(null);
+      setNow(tokyoMinute());
     }
   }
 
   return <form className={`${styles.formActions} ${styles.handoverForm}`} onSubmit={event => void submit(event)}
-    onFocusCapture={() => { if (!timeChanged) setActualAt(tokyoMinute()); }}>
+    onFocusCapture={() => setNow(tokyoMinute())}>
     <label className={styles.numberField}>{t(pickup ? "引渡数量" : "発送数量")}
       <input type="number" name="quantity" min={1} max={remaining} step={1} defaultValue={remaining} required disabled={disabled} />
     </label>
     <label>{t(pickup ? "引渡日時 (JST)" : "発送日時 (JST)")}
       <input type="datetime-local" value={actualAt} required max={tokyoMinute()} disabled={disabled}
-        onChange={event => { setActualAt(event.target.value); setTimeChanged(true); }} />
+        onChange={event => setEditedAt(event.target.value)} />
     </label>
     <button type="submit" className="secondary-button" disabled={disabled}>{t(pickup ? "引渡を記録" : "発送を記録")}</button>
-    <p className={styles.help}>{t("遅れて記録する場合は、実際の日時を選んでください。")}</p>
+    <p className={styles.help}>{t(actualAt > tokyoMinute() ? "未来の日時は指定できません。"
+      : defaultAt ? "発注の日時を初期表示しています。実際の日時に変更できます。" : "遅れて記録する場合は、実際の日時を選んでください。")}</p>
   </form>;
 }
 
