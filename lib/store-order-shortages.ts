@@ -148,7 +148,8 @@ export async function handleStoreOrderShortage(input: {
       store_customer_order_items.item_name as "itemName",
       store_customer_order_items.amount::int,
       coalesce(nullif(store_customer_order_items.gross_amount, 0), store_customer_order_items.amount)::int as "grossAmount",
-      coalesce(nullif(store_customer_order_items.paid_amount, 0), store_customer_order_items.amount)::int as "paidAmount",
+      (case when store_customer_orders.order_source='maamaa_web' then store_customer_order_items.paid_amount
+        else coalesce(nullif(store_customer_order_items.paid_amount, 0), store_customer_order_items.amount) end)::int as "paidAmount",
       store_customer_order_items.refunded_amount::int as "refundedAmount",
       coalesce(store_customer_order_items.refund_status, '') as "refundStatus",
       store_customer_order_items.topping_labels as "toppingLabels",
@@ -225,6 +226,24 @@ export async function handleStoreOrderShortage(input: {
         refundedAmount: Number(target.refundedAmount)
       })
     : 0;
+  const maamaa = target.orderSource === "maamaa_web";
+  if (maamaa) {
+    // Full cancellation and shortage operations must claim the same balance.
+    const claimed = await sql`update store_customer_orders o
+      set customer_summary=customer_summary||jsonb_build_object('shortageLock',${input.orderItemId}::text)
+      where o.id=${input.orderId} and o.order_source='maamaa_web'
+        and o.status in ('new','preparing') and o.payment_status in ('paid','partial_refunded')
+        and o.amount=${target.orderAmount} and o.amount>=${refundAmount}
+        and coalesce(o.customer_summary->>'shortageLock','')=''
+        and exists(select 1 from store_customer_order_items i where i.id=${input.orderItemId}
+          and i.order_id=o.id and i.refunded_amount=${target.refundedAmount}
+          and coalesce(i.refund_status,'')<>'refunded'
+          and coalesce(i.customizations,'[]'::jsonb)=${JSON.stringify(target.customizations)}::jsonb)
+        and not exists(select 1 from store_order_shortage_actions a where a.order_item_id=${input.orderItemId}
+          and a.target_type=${targetType} and a.target_key=${input.targetKey} and a.payment_refund_status<>'failed')
+      returning id`;
+    if (!claimed.length) return {ok:false as const, status:409, error:"注文内容が変更されたか、返金処理中です。"};
+  }
   const actionRows = await sql`
     insert into store_order_shortage_actions (
       order_id, order_item_id, target_type, target_key, target_name, target_snapshot,
@@ -250,13 +269,23 @@ export async function handleStoreOrderShortage(input: {
   if (input.actionType === "refund" && refundAmount > 0) {
     const order = await findCustomerOrderById(input.orderId);
     if (!order) return { ok: false as const, status: 404, error: "注文が見つかりません。" };
-    const refund = await refundCustomerOrderPayment(order, refundAmount, `Shortage ${order.pickupCode}: ${targetName}`);
+    const refund = await refundCustomerOrderPayment(order, refundAmount, `Shortage ${order.pickupCode}: ${targetName}`, maamaa ? "maamaa-shortage-" + actionId : undefined)
+      .catch(error => { if (!maamaa) throw error; return null; });
+    if (refund === null) {
+      // A timeout is not a declined refund. Keep the balance locked until reconciled.
+      const message = "欠品返金の結果が不明です。再返金せず、KOMOJUで確認してください。";
+      await sql`update store_order_shortage_actions set payment_refund_error=${message}
+        where id=${actionId} and payment_refund_status='pending'`;
+      return {ok:false as const, status:502, error:message};
+    }
     if (!refund.ok) {
       await sql`
         update store_order_shortage_actions
         set payment_refund_status = 'failed', payment_refund_error = ${refund.error}
         where id::text = ${actionId}
       `;
+      if (maamaa) await sql`update store_customer_orders set customer_summary=customer_summary-'shortageLock'
+        where id=${input.orderId} and customer_summary->>'shortageLock'=${input.orderItemId}`;
       return { ok: false as const, status: 502, error: `自動返金に失敗しました: ${refund.error}` };
     }
     paymentRefundId = refund.refundId;
@@ -315,7 +344,7 @@ export async function handleStoreOrderShortage(input: {
       payment_refund_error = '',
       payment_refunded_at = case when ${refundAmount > 0} then now() else payment_refunded_at end,
       cancelled_at = case when ${allItemsRefunded} then coalesce(cancelled_at, now()) else cancelled_at end,
-      customer_summary = customer_summary || ${JSON.stringify({
+      customer_summary = (customer_summary - 'shortageLock') || ${JSON.stringify({
         lastShortageTarget: targetName,
         lastShortageAction: input.actionType,
         lastShortageReplacement: replacementName,
@@ -323,7 +352,7 @@ export async function handleStoreOrderShortage(input: {
         lastShortageHandledByName: input.employeeName
       })}::jsonb,
       updated_at = now()
-    where id::text = ${input.orderId}
+    where id::text = ${input.orderId} and (order_source<>'maamaa_web' or payment_status<>'refunded')
   `;
   await sql`
     update store_order_shortage_actions

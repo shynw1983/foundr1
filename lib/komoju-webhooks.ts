@@ -1,3 +1,4 @@
+import { handleMaamaaPayment } from "./maamaa-payments";
 import { createHmac, timingSafeEqual } from "crypto";
 import { findCustomerOrderByPaymentReference, updateCustomerOrder } from "./customer-orders";
 import { publishCustomerOrderEvent } from "./order-realtime";
@@ -54,11 +55,18 @@ export async function handleKomojuWebhook(request: Request, account?: StorePayme
     paymentId,
     orderId
   });
-  if (!order) return Response.json({ ok: true });
+  if (!order) return orderId && eventType === "payment.captured" ? Response.json({error:"Order not matched"}, {status:409}) : Response.json({ok:true});
   if (account?.storeId && order.storeId !== account.storeId) {
     return Response.json({ error: "Webhook store does not match order store." }, { status: 403 });
   }
 
+  if (order.orderSource === "maamaa_web") {
+    if ((orderId && order.id !== orderId) || (sessionId && order.paymentSessionId && sessionId !== order.paymentSessionId) ||
+        (account?.id && order.paymentAccountId && account.id !== order.paymentAccountId)) {
+      return Response.json({error:"Payment reference mismatch"}, {status:409});
+    }
+    return handleMaamaaPayment(order,eventType,payment);
+  }
   const paidAt = payment.captured_at || payment.authorized_at || payment.updated_at || payment.created_at || new Date().toISOString();
   const receiptUrl = String(payment.receipt_url || payment.url || "");
   if (["payment.captured", "payment.authorized"].includes(eventType) || ["captured", "authorized"].includes(String(payment.status))) {

@@ -37,6 +37,10 @@ export async function PATCH(request: Request) {
     return Response.json({ error: result.error }, { status: result.status, headers: { "Cache-Control": "no-store" } });
   }
   if (result.error) {
+    if (result.order.status === "refund_pending") {
+      await cancelPendingStoreOrderAlerts(result.order.id);
+      await publishCustomerOrderEvent("order.updated", result.order);
+    }
     return Response.json({ error: result.error, order: toPublicCustomerOrder(result.order, url.origin) }, { status: result.status, headers: { "Cache-Control": "no-store" } });
   }
 

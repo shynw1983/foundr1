@@ -8,6 +8,12 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 
 ## 当前工作
 
+### 2026-12-13 · まぁ麻清水店 Web予約
+
+- **范围**　老板自营，排班策略不改；手动打开且七天 24 小时的门店支持跨日预约。临时休业仍有效，默认每刻钟 3 碗（MAAMAA_BOWLS_PER_15_MINUTES），每碗折前 ¥1,000 起，未付占位 10 分钟。订单开关与生产发布分开，发布不等于开始接单。
+- **入口**　公开菜单和结算共用 lib/public-menu.ts；lib/maamaa-slots.ts 管理占位及优惠券，lib/maamaa-payments.ts 处理 KOMOJU 回调，lib/customer-orders.ts、lib/store-order-shortages.ts 和 app/store/orders/page.tsx 处理取消、余款及异常。/api/cron/maamaa-orders 每分钟清理和补偿。官网 maamaa 独立发布，见其 docs/payment-integration.md。
+- **验证及交接**　基线 a25327dd，Node 24、隔离 PGlite 测试和预约相关用例 45 通过，webpack 生产构建 191 页通过。无数据库迁移、APK 或 Bridge 变更。官网基线 dpl_12HpZcEaJqYG56ujk7WeLtR7Njtc。发布记录见本机 outputs/maamaa-reservations-20261213/DEPLOYMENT.md；核验生产双域名、定时任务和官网后，保持关单，待受控支付、退款及门店实机确认后再开单。
+
 ### 2026-12-09 · STORE 手机通知恢复和清水店 Uber 页面告警
 
 - **现象与原因**　12 月 8 日发起的 13 条清水店 Uber 库存任务在东京 VPS 加载商品列表时失败。普通 Chrome 可读同店 335 条商品。12 月 9 日 11:49–11:50 JST，VPS 重试后白玉木耳与空心菜通过回读确认停售。告警曾投递到有效的 Mac 网页订阅。STORE 手机在 12 月 4 日退出登录后，旧会话失效，原手机登记仍存在但无法投递到新会话。

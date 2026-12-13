@@ -24,6 +24,7 @@ type StoreOrder = {
   pickupCode: string;
   status: string;
   paymentStatus: string;
+  shortageLocked?: boolean;
   shortagePreference: "substitute_or_refund" | "refund";
   pickupDate: string;
   pickupTime: string;
@@ -231,7 +232,7 @@ function joinOrderDetailParts(...values: string[]) {
 }
 
 function getPaymentPillClass(paymentStatus: string) {
-  if (paymentStatus === "paid") return "status-pill is-payment-paid";
+  if (["paid","partial_refunded"].includes(paymentStatus)) return "status-pill is-payment-paid";
   if (paymentStatus === "refunded") return "status-pill is-muted";
   return "status-pill is-payment-unpaid";
 }
@@ -241,7 +242,7 @@ function isPaidOrder(order?: StoreOrder | null) {
 }
 
 function isPendingPaymentOrder(order: StoreOrder) {
-  return order.status === "pending_payment" || order.paymentStatus !== "paid";
+  return order.status === "pending_payment" || (!isPaidOrder(order) && order.paymentStatus !== "refunded");
 }
 
 function isRecentPendingPaymentOrder(order: StoreOrder) {
@@ -458,7 +459,7 @@ export default function StoreOrdersPage() {
     if (acceptanceMode !== "auto") {
       const modeLabel = receptionModeLabels[acceptanceMode];
       const warning = acceptanceMode === "force_open"
-        ? "スタッフが打刻していない場合、シフト時間外、臨時休業中でもWeb予約を優先して受け付けます。この状態は自動では解除されません。"
+        ? "スタッフが打刻していない場合、シフト時間外でもWeb予約を受け付けます。臨時休業・満枠を除きます。この状態は自動では解除されません。"
         : "Web予約を直ちに停止します。この状態は自動では解除されません。";
       if (!window.confirm(t("{mode}に切り替えますか？\n\n{warning}", { mode: t(modeLabel), warning: t(warning) }))) return;
     }
@@ -750,7 +751,7 @@ export default function StoreOrdersPage() {
       if (status === "pending_payment") return isPendingPaymentOrder(order);
       if (status === "active") {
         if (order.status === "pending_payment") return isRecentPendingPaymentOrder(order);
-        return ["new", "preparing", "ready"].includes(order.status);
+        return ["new", "preparing", "ready", "refund_pending"].includes(order.status);
       }
       return order.status === status;
     })
@@ -927,6 +928,7 @@ export default function StoreOrdersPage() {
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
         setShortageMessage(String(body.error || "欠品対応を保存できませんでした。"));
+        await refresh();
         return;
       }
       await loadShortageDetail(shortageOrderId);
@@ -941,6 +943,14 @@ export default function StoreOrdersPage() {
   };
 
   const cancelOrder = async (order: StoreOrder) => {
+    if (order.orderSource === "maamaa_web" && isPaidOrder(order)) {
+      if (!window.confirm(`${order.pickupCode} をキャンセルし、残額 ¥${Number(order.amount).toLocaleString("ja-JP")} を返金しますか？`)) return;
+      setCancelNotice("");
+      const ok = await updateStatus(order.id, "cancelled").catch(() => false);
+      if (!ok) await refresh();
+      setCancelNotice(ok ? `${order.pickupCode} 返金済み` : "キャンセル・返金結果を決済管理画面で確認してください。");
+      return;
+    }
     if (order.paymentStatus === "paid") {
       const confirmed = window.confirm([
         "この注文は決済済みです。",
@@ -1332,7 +1342,7 @@ export default function StoreOrdersPage() {
                 <strong>¥{Number(selectedOrder.amount).toLocaleString("ja-JP")}</strong>
               </div>
 
-              {selectedOrder.orderSource.endsWith("_web") && ["paid", "partial_refunded"].includes(selectedOrder.paymentStatus) && ["new", "preparing"].includes(selectedOrder.status) ? (
+              {!selectedOrder.shortageLocked && selectedOrder.orderSource.endsWith("_web") && ["paid", "partial_refunded"].includes(selectedOrder.paymentStatus) && ["new", "preparing"].includes(selectedOrder.status) ? (
                 <section className="store-order-shortage-panel" aria-label="欠品対応">
                   <div className="store-order-shortage-head">
                     <div>
@@ -1443,7 +1453,11 @@ export default function StoreOrdersPage() {
                 </div>
               ) : null}
 
-              {isPaidOrder(selectedOrder) ? (
+              {selectedOrder.shortageLocked ? (
+                <p role="alert">欠品対応中です。処理が終わらない場合は再返金せず、KOMOJUで返金結果を確認してください。</p>
+              ) : selectedOrder.status === "refund_pending" ? (
+                <p role="alert">返金確認待ちです。調理せず、KOMOJUで返金結果を確認してください。</p>
+              ) : isPaidOrder(selectedOrder) ? (
                 <div className="store-order-actions">
                   {selectedOrder.status === "new" &&
                   selectedOrder.orderSource !== "store_pos" &&

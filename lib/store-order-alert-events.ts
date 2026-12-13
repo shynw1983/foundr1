@@ -23,7 +23,7 @@ export function getPreparationDueAt(order: Pick<CustomerOrderRow, "pickupDate" |
 export function shouldSchedulePreparationDueAlert(order: CustomerOrderRow) {
   return order.orderSource === "maamaa_web"
     && order.pickupTiming === "scheduled"
-    && order.paymentStatus === "paid"
+    && ["paid","partial_refunded"].includes(order.paymentStatus)
     && order.status === "new"
     && Boolean(order.storeId)
     && Boolean(getPreparationDueAt(order));
@@ -93,7 +93,7 @@ export async function dispatchPreparationDueAlert(eventId: string) {
   if (!event) return { status: "ignored" as const };
 
   const order = await findCustomerOrderById(event.orderId);
-  if (!order || order.paymentStatus !== "paid" || order.status !== "new" || order.orderSource !== "maamaa_web") {
+  if (!order || !["paid","partial_refunded"].includes(order.paymentStatus) || order.status !== "new" || order.orderSource !== "maamaa_web") {
     await sql`
       update store_order_alert_events
       set status = 'cancelled', updated_at = now()

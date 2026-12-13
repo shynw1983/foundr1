@@ -208,8 +208,12 @@ export async function createCustomerOrder(input: {
     remainingPaidAmount = Math.max(0, remainingPaidAmount - amount);
     return amount;
   });
-  const rows = await sql`
+  const maamaa = input.orderSource === "maamaa_web";
+  const id = randomUUID();
+  if (maamaa) input.customerSummary.bowlCount = input.items.length;
+  const insertOrder = sql`
     insert into store_customer_orders (
+      id,
       brand_id,
       store_id,
       order_source,
@@ -232,6 +236,7 @@ export async function createCustomerOrder(input: {
       toppings
     )
     values (
+      ${id},
       ${input.brandId},
       ${input.storeId},
       ${input.orderSource ?? "nanacha_web"},
@@ -255,11 +260,12 @@ export async function createCustomerOrder(input: {
     )
     returning id::text
   `;
-  const orderId = rows[0]?.id as string;
+  const orderId = maamaa ? id : (await insertOrder)[0].id as string;
+  const writes = [insertOrder];
 
   for (let index = 0; index < input.items.length; index += 1) {
     const item = input.items[index];
-    await sql`
+    const insertItem = sql`
       insert into store_customer_order_items (
         order_id,
         menu_catalog_item_id,
@@ -299,8 +305,16 @@ export async function createCustomerOrder(input: {
         ${index}
       )
     `;
+    if (maamaa) writes.push(insertItem);
+    else await insertItem;
   }
 
+  if (maamaa) {
+    const { checkoutGuards, reserveCoupon } = await import("./maamaa-slots");
+    const couponId = String(input.customerSummary.couponId || "");
+    if (couponId && input.memberId) writes.push(reserveCoupon(id, input.memberId, couponId));
+    await sql.transaction([...checkoutGuards(input), ...writes], { isolationLevel: "ReadCommitted" });
+  }
   await markInventoryOrderReady(orderId);
   await syncWebReservationToSalesOrder(orderId);
   return findCustomerOrderById(orderId);
@@ -348,9 +362,11 @@ export async function updateCustomerOrder(orderId: string, patch: Partial<{
       cancelled_at = case when ${patch.status ?? null} = 'cancelled' and cancelled_at is null then now() else cancelled_at end,
       updated_at = now()
     where id = ${orderId}
+      and (${patch.status ?? ""} <> 'checkout_failed' or status = 'pending_payment')
     returning id::text
   `;
   if (rows[0]?.id) {
+    if (patch.status === "checkout_failed") await releaseMaamaaCoupon(orderId);
     if (patch.paymentStatus === "paid" || patch.status === "new") {
       await redeemPendingCouponForPaidOrder(rows[0].id as string);
       await ensureProductionTasksForOrder(rows[0].id as string);
@@ -474,15 +490,18 @@ function refundErrorMessage(status: number, body: unknown) {
 
 async function getRefundPaymentAccount(order: CustomerOrderRow) {
   const account = await getStorePaymentAccountById(order.paymentAccountId);
+  if (order.orderSource === "maamaa_web" && order.paymentAccountId) {
+    return account?.storeId === order.storeId ? account : null;
+  }
   if (account?.secretKey) return account;
   return getActiveStorePaymentAccount({
     storeId: order.storeId,
     provider: "komoju",
-    allowFallback: true
+    allowFallback: order.orderSource !== "maamaa_web"
   });
 }
 
-async function refundKomojuPayment(order: CustomerOrderRow, amount?: number, description?: string) {
+async function refundKomojuPayment(order: CustomerOrderRow, amount?: number, description?: string, key?: string) {
   if (order.paymentProvider !== "komoju") {
     return { ok: false, error: "This payment provider does not support automatic refund here.", refundId: "" };
   }
@@ -499,9 +518,11 @@ async function refundKomojuPayment(order: CustomerOrderRow, amount?: number, des
     method: "POST",
     headers: {
       Authorization: komojuAuthHeader(account.secretKey),
+      ...(key ? { "X-KOMOJU-IDEMPOTENCY": key } : {}),
       "Content-Type": "application/json",
       Accept: "application/json"
     },
+    signal: AbortSignal.timeout(15000),
     body: JSON.stringify({
       ...(amount && amount > 0 ? { amount: Math.round(amount) } : {}),
       description: description || `Customer cancellation ${order.pickupCode}`
@@ -512,7 +533,8 @@ async function refundKomojuPayment(order: CustomerOrderRow, amount?: number, des
     return { ok: false, error: refundErrorMessage(response.status, body), refundId: "" };
   }
 
-  const refundId = String((body as Record<string, any>).id || (body as Record<string, any>).refund?.id || "");
+  const refundId = String(body.refund?.id || body.refunds?.at(-1)?.id || body.id || "");
+  if (!refundId) throw new Error("Missing refund confirmation");
   return { ok: true, error: "", refundId };
 }
 
@@ -545,17 +567,17 @@ async function refundSquarePayment(order: CustomerOrderRow, amount: number, desc
   return { ok: true, error: "", refundId: String(body.refund?.id || "") };
 }
 
-export async function refundCustomerOrderPayment(order: CustomerOrderRow, amount: number, description: string) {
+export async function refundCustomerOrderPayment(order: CustomerOrderRow, amount: number, description: string, key?: string) {
   const normalizedAmount = Math.max(0, Math.round(Number(amount) || 0));
   if (!normalizedAmount) return { ok: true, error: "", refundId: "" };
-  if (order.paymentProvider === "komoju") return refundKomojuPayment(order, normalizedAmount, description);
+  if (order.paymentProvider === "komoju") return refundKomojuPayment(order, normalizedAmount, description, key);
   if (order.paymentProvider === "square") return refundSquarePayment(order, normalizedAmount, description);
   return { ok: false, error: "This payment provider does not support automatic refund here.", refundId: "" };
 }
 
 export async function cancelPublicMaamaaCustomerOrder(input: { orderId?: string | null; pickupCode?: string | null; pickupDate?: string | null }) {
-  const order = await findPublicCustomerOrder(input);
-  if (!order) return { order: null, error: "Not found", status: 404 };
+  const order = input.orderId && input.pickupCode ? await findPublicCustomerOrder(input) : null;
+  if (!order || order.pickupCode !== input.pickupCode || (input.pickupDate && input.pickupDate !== order.pickupDate)) return { order: null, error: "Not found", status: 404 };
   if (order.orderSource !== "maamaa_web") {
     return { order, error: "This order cannot be cancelled from this page.", status: 403 };
   }
@@ -563,76 +585,32 @@ export async function cancelPublicMaamaaCustomerOrder(input: { orderId?: string 
     return { order, error: "Orders can be cancelled until 30 minutes before pickup.", status: 409 };
   }
 
-  const lockRows = await sql`
-    update store_customer_orders
-    set
-      status = 'refund_pending',
-      payment_refund_status = case when payment_status = 'paid' then 'pending' else payment_refund_status end,
-      payment_refund_error = '',
-      updated_at = now()
-    where id = ${order.id}
-      and order_source = 'maamaa_web'
-      and status in ('pending_payment', 'new')
-      and preparing_at is null
-      and inventory_first_prepared_at is null
-      and ready_at is null
-      and completed_at is null
-      and cancelled_at is null
-      and ((pickup_date::text || ' ' || pickup_time)::timestamp at time zone 'Asia/Tokyo') > now() + interval '30 minutes'
-    returning id::text, payment_status as "paymentStatus"
-  `;
-  if (!lockRows[0]?.id) {
-    const latestOrder = await findCustomerOrderById(order.id);
-    return { order: latestOrder ?? order, error: "Orders can be cancelled until 30 minutes before pickup.", status: 409 };
-  }
+  return cancelMaamaaOrder(order.id);
+}
 
-  if (order.paymentStatus === "paid") {
-    const refund = await refundKomojuPayment(order);
-    if (!refund.ok) {
-      await sql`
-        update store_customer_orders
-        set
-          status = ${order.status},
-          payment_refund_status = 'failed',
-          payment_refund_error = ${refund.error},
-          updated_at = now()
-        where id = ${order.id}
-      `;
-      await syncWebReservationToSalesOrder(order.id);
-      return { order: await findCustomerOrderById(order.id), error: refund.error, status: 502 };
-    }
-
-    await sql`
-      update store_customer_orders
-      set
-        status = 'cancelled',
-        payment_status = 'refunded',
-        payment_refund_id = ${refund.refundId},
-        payment_refund_status = 'refunded',
-        payment_refund_error = '',
-        payment_refunded_at = now(),
-        payment_updated_at = now(),
-        cancelled_at = coalesce(cancelled_at, now()),
-        updated_at = now()
-      where id = ${order.id}
-    `;
-    await reverseLoyaltyForRefundedOrder(order.id);
-  } else {
-    await sql`
-      update store_customer_orders
-      set
-        status = 'cancelled',
-        payment_refund_status = '',
-        payment_refund_error = '',
-        cancelled_at = coalesce(cancelled_at, now()),
-        updated_at = now()
-      where id = ${order.id}
-    `;
-    await reverseLoyaltyForRefundedOrder(order.id);
-  }
-
-  await syncWebReservationToSalesOrder(order.id);
-  return { order: await findCustomerOrderById(order.id), error: "", status: 200 };
+export async function cancelMaamaaOrder(orderId: string, staffId?: string) {
+  // Claim the current row, not the payment state seen by the page before checkout.
+  const rows = await sql`
+    update store_customer_orders set
+      status=case when payment_status in ('paid','partial_refunded') then 'refund_pending' else 'cancelled' end,
+      payment_refund_status=case when payment_status in ('paid','partial_refunded') then 'pending' else '' end,
+      cancelled_at=case when payment_status in ('paid','partial_refunded') then null else now() end,
+      customer_summary=customer_summary || jsonb_build_object('cancelRequestedBy',${staffId || "customer"}::text,'refundStartedAt',now()),
+      updated_at=now()
+    where id=${orderId} and order_source='maamaa_web' and payment_provider='komoju'
+      and cancelled_at is null and completed_at is null
+      and payment_status in ('pending','paid','partial_refunded','failed')
+      and coalesce(customer_summary->>'shortageLock','')=''
+      and ((${Boolean(staffId)} and status in ('pending_payment','new','preparing','ready','payment_failed'))
+        or (status in ('pending_payment','new') and preparing_at is null and inventory_first_prepared_at is null
+          and ready_at is null and ((pickup_date::text || ' ' || pickup_time)::timestamp at time zone 'Asia/Tokyo') > now()+interval '30 minutes'))
+    returning status`;
+  const order = await findCustomerOrderById(orderId);
+  if (!rows.length || !order) return { order, status: 409, error: "Orders can be cancelled until 30 minutes before pickup." };
+  if (rows[0].status === "refund_pending") return refundMaamaaBalance(order);
+  await releaseMaamaaCoupon(orderId);
+  await syncWebReservationToSalesOrder(orderId);
+  return { order, status: 200, error: "" };
 }
 
 export async function findCustomerOrderByPaymentReference(input: {
@@ -688,4 +666,47 @@ export async function findPublicCustomerOrder(input: { orderId?: string | null; 
       `;
 
   return rows[0]?.id ? findCustomerOrderById(rows[0].id as string) : null;
+}
+
+export async function releaseMaamaaCoupon(orderId: string) {
+  await sql`update member_coupons set status='available', used_order_id=null
+    where used_order_id=${orderId} and status='reserved'`;
+}
+
+// Full cancellation after partial refunds sends only the outstanding balance.
+// An ambiguous response is not a reason to put a paid order back into production.
+export async function refundMaamaaBalance(order: CustomerOrderRow) {
+  const refund = await refundCustomerOrderPayment(order, order.amount, "Reservation cancellation " + order.pickupCode,
+    "maamaa-cancel-" + order.id).catch(() => ({ ok:false, error:"Refund confirmation required", refundId:"" }));
+  if (refund.ok) {
+    await completeMaamaaRefund(order.id, refund.refundId);
+  } else {
+    await sql`update store_customer_orders set payment_refund_status='failed',
+      payment_refund_error=${refund.error}, updated_at=now()
+      where id=${order.id} and status='refund_pending' and payment_status<>'refunded'`;
+    await syncWebReservationToSalesOrder(order.id);
+  }
+  const latest = await findCustomerOrderById(order.id);
+  const done = latest?.paymentStatus === "refunded";
+  return { order:latest, status:done ? 200 : 502, error:done ? "" : "返金結果を決済管理画面で確認してください。" };
+}
+
+export async function completeMaamaaRefund(orderId: string, refundId: string, paymentId = "") {
+  const rows = await sql`update store_customer_orders set
+    status='cancelled', payment_status='refunded', payment_refund_status='refunded',
+    payment_id=coalesce(nullif(payment_id,''),${paymentId}),
+    customer_summary=customer_summary-'shortageLock'-'dispatchDue'-'dispatchLease',
+    payment_refund_id=coalesce(nullif(${refundId},''),payment_refund_id), payment_refund_error='',
+    payment_refunded_at=now(), payment_updated_at=now(), cancelled_at=coalesce(cancelled_at,now()), updated_at=now()
+    where id=${orderId} and order_source='maamaa_web' and payment_status<>'refunded'
+      and (${paymentId}='' or coalesce(payment_id,'') in ('',${paymentId}))
+    returning id`;
+  if (!rows.length) {
+    const current = await findCustomerOrderById(orderId);
+    if (current?.paymentStatus !== "refunded" || (paymentId && current.paymentId !== paymentId)) return false;
+  }
+  await releaseMaamaaCoupon(orderId);
+  await reverseLoyaltyForRefundedOrder(orderId);
+  await syncWebReservationToSalesOrder(orderId);
+  return Boolean(rows.length);
 }

@@ -1,7 +1,7 @@
 import { canAccessStore, requireOsSession } from "../../../../lib/api-auth";
 import { sql } from "../../../../lib/db";
 import { posOrderHasPreparationOrLegacySql, posPreparationTaskSql } from "../../../../lib/pos-production-task-filter";
-import { findCustomerOrderById } from "../../../../lib/customer-orders";
+import { cancelMaamaaOrder, findCustomerOrderById } from "../../../../lib/customer-orders";
 import {
   ensureOrderProductionEstimate,
   ensureProductionTasksForOrder
@@ -43,6 +43,8 @@ export async function GET(request: Request) {
       store_customer_orders.pickup_code as "pickupCode",
       store_customer_orders.status,
       store_customer_orders.payment_status as "paymentStatus",
+      (store_customer_orders.order_source='maamaa_web' and
+        coalesce(store_customer_orders.customer_summary->>'shortageLock','')<>'') as "shortageLocked",
       store_customer_orders.shortage_preference as "shortagePreference",
       store_customer_orders.pickup_date::text as "pickupDate",
       store_customer_orders.pickup_time as "pickupTime",
@@ -116,7 +118,7 @@ export async function GET(request: Request) {
       and (${storeFilter}::text is null or store_customer_orders.store_id::text = ${storeFilter})
       and store_customer_orders.created_at > now() - interval '14 days'
       and (
-        (${view} = 'active' and (store_customer_orders.status in ('new', 'preparing', 'ready')
+        (${view} = 'active' and (store_customer_orders.status in ('new', 'preparing', 'ready') or (store_customer_orders.order_source='maamaa_web' and store_customer_orders.status='refund_pending')
           or (store_customer_orders.status = 'pending_payment' and store_customer_orders.created_at > now() - interval '30 minutes')
           or (store_customer_orders.order_source = 'table_qr' and store_customer_orders.customer_summary->>'checkoutStatus' = 'requested'
             and store_customer_orders.payment_status <> 'paid' and store_customer_orders.status <> 'cancelled')))
@@ -157,6 +159,7 @@ export async function PATCH(request: Request) {
 
   const targetRows = await sql`
     select
+      order_source as "orderSource",
       store_id::text as "storeId",
       coalesce(store_table_id::text, '') as "storeTableId",
       coalesce(customer_summary ->> 'tableSessionKey', table_session_key, '') as "tableSessionKey",
@@ -167,9 +170,17 @@ export async function PATCH(request: Request) {
     where id = ${orderId}
     limit 1
   `;
-  const target = targetRows[0] as { storeId: string; storeTableId: string; tableSessionKey: string; isPosBowlOrder: boolean } | undefined;
+  const target = targetRows[0] as { orderSource: string; storeId: string; storeTableId: string; tableSessionKey: string; isPosBowlOrder: boolean } | undefined;
   if (!target || !(await canAccessStore(session, target.storeId))) {
     return Response.json({ error: "権限がありません。" }, { status: 403 });
+  }
+  if (!checkoutAction && target.orderSource === "maamaa_web" && status === "cancelled") {
+    const result = await cancelMaamaaOrder(orderId, session.id);
+    if (result.order && ["cancelled","refund_pending"].includes(result.order.status)) {
+      await cancelPendingStoreOrderAlerts(orderId);
+      await publishCustomerOrderEvent("order.updated", result.order);
+    }
+    return Response.json({ ok: !result.error, error: result.error }, { status: result.status });
   }
   if (!checkoutAction && target.isPosBowlOrder && status !== "cancelled") {
     return Response.json({ error: posBowlOrderStatusMessage, code: "per_bowl_fulfillment_required" }, { status: 409 });
@@ -246,7 +257,9 @@ export async function PATCH(request: Request) {
       completed_at = case when ${status} = 'completed' and completed_at is null then now() else completed_at end,
       cancelled_at = case when ${status} = 'cancelled' and cancelled_at is null then now() else cancelled_at end,
       updated_at = now()
-    where id = ${orderId} and (${status}='cancelled' or status not in ('cancelled','refund_pending','payment_failed','checkout_failed'))
+    where id = ${orderId} and (order_source<>'maamaa_web' or payment_status in ('paid','partial_refunded'))
+      and (order_source<>'maamaa_web' or coalesce(customer_summary->>'shortageLock','')='')
+      and (${status}='cancelled' or status not in ('cancelled','refund_pending','payment_failed','checkout_failed'))
       and (${status}='cancelled' or ${sql.unsafe(posOrderHasPreparationOrLegacySql('store_customer_orders'))})
       and (${status}='cancelled' or order_source<>'store_pos' or not exists (
         select 1 from store_customer_order_items items where items.order_id=store_customer_orders.id and items.pickup_code<>''

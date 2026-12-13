@@ -7,6 +7,10 @@
   "buildCommand": "npm run build -- --webpack",
   "crons": [
     {
+      "path": "/api/cron/maamaa-orders",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/cron/replenishment-demands",
       "schedule": "*/5 * * * *"
     },

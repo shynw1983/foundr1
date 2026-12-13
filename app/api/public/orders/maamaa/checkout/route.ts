@@ -5,7 +5,7 @@ import { getActiveStorePaymentAccount } from "../../../../../../lib/store-paymen
 import { getStoreCashBusinessDayState, isPickupWithinBusinessHours } from "../../../../../../lib/store-business-hours";
 import { getStoreReservationWindowsForDate } from "../../../../../../lib/store-reservation-windows";
 import { getTemporaryClosureForPickup } from "../../../../../../lib/store-temporary-closures";
-
+import { findUnderMinimumMaamaaBowls, maamaaMinimumBowlTotal } from "../../../../../../lib/maamaa-order-policy";
 import { maamaaSameDayReceptionStartTime } from "../../../../../../lib/maamaa-reception-policy";
 
 export const dynamic = "force-dynamic";
@@ -84,8 +84,15 @@ function validateBuildableItem(rawItem: Record<string, unknown>, menu: Awaited<R
   if (!selectedProduct || selectedProduct.websiteEnabled === false || selectedProduct.isAvailable === false) {
     return { error: "Invalid menu item" };
   }
-  const isPreset = requestedProductId !== menu.baseSoup.id;
-  const noodleChangeIds = isPreset && Array.isArray(rawItem.noodleChanges)
+  const allowed = (key: string) => selectedProduct.customizationGroupKeys?.includes(key) ?? true;
+  const allowReplacement = allowed("noodle-replacement");
+  if (rawItem.selections && typeof rawItem.selections === "object" &&
+      Object.keys(rawItem.selections).some(key => !allowed(key) || !menu.menuSections.some(s => s.id === key))) {
+    return { error: "Invalid selection group" };
+  }
+  if ((!allowReplacement && Array.isArray(rawItem.noodleChanges) && rawItem.noodleChanges.length) ||
+      (!allowed("special-flavor") && selectedFlavorIds(rawItem).length)) return { error: "Invalid selection" };
+  const noodleChangeIds = allowReplacement && Array.isArray(rawItem.noodleChanges)
     ? rawItem.noodleChanges.map(String).filter(Boolean)
     : [];
   if (noodleChangeIds.length > menu.noodleReplacementRule.limit) {
@@ -99,12 +106,12 @@ function validateBuildableItem(rawItem: Record<string, unknown>, menu: Awaited<R
   const noodleChanges = noodleChangeIds.map((id) => findChoice(menu.noodleReplacementOptions, id, true));
   if (noodleChanges.some((item) => !item)) return { error: "Invalid noodle replacement" };
 
-  const medicinalSpice = findChoice(menu.medicinalSpiceOptions, String(rawItem.medicinalSpice || rawItem.medicinalSpiceOption || rawItem.spice || ""), menu.medicinalSpiceOptions.length > 0);
-  const heat = findChoice(menu.heatLevels, String(rawItem.heat || rawItem.heatLevel || ""), menu.heatLevels.length > 0);
-  const numb = findChoice(menu.numbLevels, String(rawItem.numb || rawItem.numbLevel || ""), menu.numbLevels.length > 0);
+  const medicinalSpice = allowed("medicinal-spice") ? findChoice(menu.medicinalSpiceOptions, String(rawItem.medicinalSpice || rawItem.medicinalSpiceOption || rawItem.spice || ""), menu.medicinalSpiceOptions.length > 0) : null;
+  const heat = allowed("heat") ? findChoice(menu.heatLevels, String(rawItem.heat || rawItem.heatLevel || ""), menu.heatLevels.length > 0) : null;
+  const numb = allowed("numb") ? findChoice(menu.numbLevels, String(rawItem.numb || rawItem.numbLevel || ""), menu.numbLevels.length > 0) : null;
   const specialFlavorItems = selectedFlavorIds(rawItem).map((id) => findChoice(menu.specialFlavors, id, true));
 
-  if ((menu.medicinalSpiceOptions.length && !medicinalSpice) || (menu.heatLevels.length && !heat) || (menu.numbLevels.length && !numb)) {
+  if ((allowed("medicinal-spice") && menu.medicinalSpiceOptions.length && !medicinalSpice) || (allowed("heat") && menu.heatLevels.length && !heat) || (allowed("numb") && menu.numbLevels.length && !numb)) {
     return { error: "Invalid soup customization" };
   }
   if (specialFlavorItems.some((item) => !item)) {
@@ -116,7 +123,7 @@ function validateBuildableItem(rawItem: Record<string, unknown>, menu: Awaited<R
 
   let selectionError = "";
   const selectedSections = menu.menuSections
-    .filter((section) => !isPreset || section.id !== "noodles")
+    .filter((section) => allowed(section.id))
     .map((section) => {
     const ids = selectedIdsForSection(rawItem, section);
     if (ids.length > section.limit) {
@@ -280,12 +287,12 @@ export async function POST(request: Request) {
   }
 
   const { brandId, baseMenu: menu } = await getMaamaaCompatibleMenu(storeId);
-  const publicStore = menu.stores.find((store) => store.id === storeId || store.label === storeId || store.osStoreId === storeId) ?? (menu.stores.length === 1 ? menu.stores[0] : null);
+  const publicStore = menu.stores.find(store => store.id === storeId || store.osStoreId === storeId);
   if (!publicStore) return Response.json({ error: "Unknown store" }, { status: 400 });
   const paymentAccount = await getActiveStorePaymentAccount({
     storeId: publicStore.osStoreId,
     provider: "komoju",
-    allowFallback: true
+    allowFallback: false
   });
   if (!paymentAccount?.secretKey) {
     return Response.json({ code: "STORE_PAYMENT_NOT_CONFIGURED", error: "KOMOJU is not configured for this store." }, { status: 500 });
@@ -310,44 +317,59 @@ export async function POST(request: Request) {
     return Response.json({ error: `Pickup time must be at least ${minimumPickupMinutes} minutes from now` }, { status: 400 });
   }
   const pickupDateTime = `${pickupDate}T${pickup}`;
-  if (!businessDay.openAt || !businessDay.closeAt || pickupDateTime < businessDay.openAt
-    || (businessDay.closeExclusive ? pickupDateTime >= businessDay.closeAt : pickupDateTime > businessDay.closeAt)) {
+  const rollingWindow = operation.manual24Hours && operation.acceptanceMode === "force_open" && operation.reservationWindows;
+  if (!rollingWindow && (!businessDay.openAt || !businessDay.closeAt || pickupDateTime < businessDay.openAt
+    || (businessDay.closeExclusive ? pickupDateTime >= businessDay.closeAt : pickupDateTime > businessDay.closeAt))) {
     return Response.json({ error: "Pickup time is outside the current business day" }, { status: 409 });
   }
   if (!isPickupWithinBusinessHours(operation.businessHours, pickupDate, pickup)) {
     return Response.json({ error: "Pickup time is outside store business hours" }, { status: 409 });
   }
-  const reservationWindows = await getStoreReservationWindowsForDate({
+  const reservationWindows = rollingWindow ? rollingWindow.filter(w => w.date === pickupDate) : await getStoreReservationWindowsForDate({
     storeId: publicStore.osStoreId,
     pickupDate,
     businessHours: operation.businessHours,
     ignoreStaffSchedule: operation.acceptanceMode === "force_open"
   });
+  if (rollingWindow && !reservationWindows.some(w => pickup >= w.start && pickup <= w.end)) {
+    return Response.json({ code: "RESERVATION_CONFLICT", error: "Slot not available" }, { status: 409 });
+  }
   if (!reservationWindows.some((window) => pickup >= window.start && pickup <= window.end)) {
     return Response.json({ error: "Pickup time is outside confirmed staff schedule" }, { status: 409 });
   }
-  const temporaryClosure = operation.acceptanceMode === "force_open"
-    ? null
-    : await getTemporaryClosureForPickup(publicStore.osStoreId, pickupDate, pickup);
+  const temporaryClosure = await getTemporaryClosureForPickup(publicStore.osStoreId, pickupDate, pickup);
   if (temporaryClosure) {
     return Response.json({ error: temporaryClosure.publicMessage || temporaryClosure.reason || "Selected pickup time is temporarily unavailable" }, { status: 409 });
   }
 
+  if (operation.reservationWindows && !operation.reservationWindows.some(w => w.date===pickupDate && pickup>=w.start && pickup<=w.end)) {
+    return Response.json({ code: "RESERVATION_CONFLICT", error: "Slot not available" }, { status: 409 });
+  }
   const requestedItems = Array.isArray(body.items) && body.items.length
     ? body.items.map((item) => item as Record<string, unknown>)
     : [body];
   if (!requestedItems.length || requestedItems.length > 12) {
     return Response.json({ error: "Invalid order items" }, { status: 400 });
   }
+  if (requestedItems.some(item => !item || typeof item !== "object")) return Response.json({error:"Invalid menu item"}, {status:400});
   const validatedItems = requestedItems.map((item) => validateBuildableItem(item, menu));
   const invalidItem = validatedItems.find((item) => "error" in item);
   if (invalidItem && "error" in invalidItem) {
     return Response.json({ error: invalidItem.error }, { status: 400 });
   }
   const buildableItems = validatedItems as Array<Exclude<ReturnType<typeof validateBuildableItem>, { error: string }>>;
+  const underMinimumItems = findUnderMinimumMaamaaBowls(buildableItems.map((item) => item.amount));
+  if (underMinimumItems.length) {
+    return Response.json({
+      code: "BOWL_TOTAL_TOO_LOW",
+      error: "一杯あたり¥1,000以上になるように具材を追加してください。",
+      minimumBowlTotal: maamaaMinimumBowlTotal,
+      underMinimumItems
+    }, { status: 400 });
+  }
   const subtotalAmount = buildableItems.reduce((sum, item) => sum + item.amount, 0);
 
-  const pickupCode = createPickupCode("M");
+  let pickupCode = createPickupCode("M");
   const hasMemberReference = Boolean(body.memberId || body.memberToken || body.memberEmail || body.identitySubject);
   const member = hasMemberReference ? await resolveMemberForOrder({
     memberId: body.memberId as string | undefined,
@@ -362,10 +384,16 @@ export async function POST(request: Request) {
   }) : null;
   const couponId = String(body.couponId || "");
   const coupon = couponId && member?.id ? await getUsableMemberCoupon(member.id, couponId, { brandId }) : null;
-  if (couponId && !coupon) return Response.json({ error: "Selected coupon is not available" }, { status: 400 });
+  if (couponId && !coupon) return Response.json({ code: "RESERVATION_CONFLICT", error: "Selected coupon is not available" }, { status: 409 });
   const couponDiscountAmount = coupon ? Math.min(calculateCouponDiscount(coupon, subtotalAmount), Math.max(0, subtotalAmount - 1)) : 0;
   if (coupon && couponDiscountAmount <= 0) return Response.json({ error: "Selected coupon cannot be applied to this order" }, { status: 400 });
   const amount = Math.max(0, subtotalAmount - couponDiscountAmount);
+  if (buildableItems.some((item, index) => {
+    const summary = requestedItems[index].completionSummary as {total?: number} | undefined;
+    return summary && summary.total !== item.amount;
+  }) || (completionSummary.total != null && completionSummary.total !== amount)) {
+    return Response.json({ code: "PRICE_CHANGED", error: "Menu price has changed" }, { status: 409 });
+  }
   const minimumAllowedTime = pickupDate === minimumPickup.date ? minimumPickup.time : "00:00";
   const earliestAvailablePickupTime = reservationWindows
     .filter((window) => window.end >= minimumAllowedTime)
@@ -373,13 +401,13 @@ export async function POST(request: Request) {
     .at(0) ?? minimumAllowedTime;
   const pickupTiming = pickup === earliestAvailablePickupTime ? "earliest" : "scheduled";
   const itemSummaries = buildableItems.map((item, index) => ({
-    name: `${menu.baseSoup.name}${buildableItems.length > 1 ? ` #${index + 1}` : ""}`,
+    name: `${item.selectedProduct.name}${buildableItems.length > 1 ? ` #${index + 1}` : ""}`,
     detailLabel: item.detailLabel || "カスタマイズなし",
     sectionLabel: item.sectionLabels.join("\n") || "トッピングなし"
   }));
   const detailLabel = itemSummaries.map((item, index) => `${index + 1}. ${item.name}\n${item.detailLabel}`).join("\n\n");
 
-  const localOrder = await createCustomerOrder({
+  const create = () => createCustomerOrder({
     brandId,
     storeId: publicStore.osStoreId,
     orderSource: "maamaa_web",
@@ -392,7 +420,7 @@ export async function POST(request: Request) {
     amount,
     shortagePreference: shortagePreference as "substitute_or_refund" | "refund",
     customerSummary: {
-      ...completionSummary,
+      total: amount,
       brand: "maamaa",
       store: publicStore.label,
       paymentAccountName: paymentAccount.accountName,
@@ -413,15 +441,15 @@ export async function POST(request: Request) {
       maamaa: {
         schema: "maamaa_buildable_v1",
         baseSoup: {
-          id: menu.baseSoup.id,
-          menuCatalogItemId: menu.baseSoup.menuCatalogItemId,
-          name: menu.baseSoup.name,
-          price: menu.baseSoup.price
+          id: buildableItems[0].selectedProduct.id,
+          menuCatalogItemId: buildableItems[0].selectedProduct.menuCatalogItemId,
+          name: buildableItems[0].selectedProduct.name,
+          price: buildableItems[0].selectedProduct.price
         },
         items: buildableItems.map((item, index) => buildMaamaaItemPayload(item, index, menu.baseSoup))
       }
     },
-    drink: buildableItems.length === 1 ? menu.baseSoup.name : itemSummaries.map((item) => item.name).join("\n"),
+    drink: buildableItems.length === 1 ? buildableItems[0].selectedProduct.name : itemSummaries.map((item) => item.name).join("\n"),
     size: detailLabel || "カスタマイズなし",
     temperature: "",
     sweetness: "",
@@ -429,8 +457,8 @@ export async function POST(request: Request) {
     option: "",
     toppings: itemSummaries.map((item, index) => `${index + 1}. ${item.sectionLabel}`).join("\n\n") || "トッピングなし",
     items: buildableItems.map((item) => ({
-      menuCatalogItemId: menu.baseSoup.menuCatalogItemId,
-      itemName: menu.baseSoup.name,
+      menuCatalogItemId: item.selectedProduct.menuCatalogItemId,
+      itemName: item.selectedProduct.name,
       sizeKey: "maamaa_buildable",
       sizeLabel: item.detailLabel || "カスタマイズなし",
       temperature: "",
@@ -450,6 +478,17 @@ export async function POST(request: Request) {
       amount: item.amount
     }))
   });
+  let localOrder;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      localOrder = await create();
+      break;
+    } catch (error) {
+      if ((error as {code?: string}).code !== "22012") throw error;
+      if (attempt === 2) return Response.json({ code: "RESERVATION_CONFLICT", error: "Slot or coupon not available" }, { status: 409 });
+      pickupCode = createPickupCode("M");
+    }
+  }
   if (!localOrder) return Response.json({ error: "Order could not be created" }, { status: 500 });
 
   const redirectBase = completionUrl || new URL(completionPath, request.url).toString();
@@ -460,7 +499,7 @@ export async function POST(request: Request) {
   redirectUrl.searchParams.set("pickupTime", pickup);
   redirectUrl.searchParams.set("drink", String(completionSummary.drink || menu.baseSoup.name));
   redirectUrl.searchParams.set("size", String(completionSummary.size || detailLabel || "カスタマイズなし"));
-  redirectUrl.searchParams.set("total", String(completionSummary.total || amount));
+  redirectUrl.searchParams.set("total", String(amount));
   if (couponDiscountAmount) redirectUrl.searchParams.set("couponDiscount", String(couponDiscountAmount));
 
   const sessionPayload: Record<string, unknown> = {
@@ -477,7 +516,7 @@ export async function POST(request: Request) {
       paymentAccountId: paymentAccount.id || ""
     },
     payment_data: {
-      external_order_num: pickupCode,
+      external_order_num: localOrder.id,
       capture: "auto"
     }
   };
@@ -487,15 +526,17 @@ export async function POST(request: Request) {
     method: "POST",
     headers: {
       Authorization: komojuAuthHeader(paymentAccount.secretKey),
+      "X-KOMOJU-IDEMPOTENCY": `checkout-${localOrder.id}`,
       "Content-Type": "application/json",
       Accept: "application/json"
     },
-    body: JSON.stringify(sessionPayload)
-  });
-  const komojuBody = await komojuResponse.json();
-  if (!komojuResponse.ok) {
+    body: JSON.stringify(sessionPayload),
+    signal: AbortSignal.timeout(15000)
+  }).catch(() => null);
+  const komojuBody = await komojuResponse?.json().catch(() => null);
+  if (!komojuResponse?.ok || !komojuBody?.session_url || !komojuBody.id) {
     await updateCustomerOrder(localOrder.id, { status: "checkout_failed", paymentStatus: "failed" });
-    return Response.json({ code: "KOMOJU_SESSION_FAILED", error: "KOMOJU checkout could not be created", details: komojuBody }, { status: komojuResponse.status });
+    return Response.json({ code: "KOMOJU_SESSION_FAILED", error: "KOMOJU checkout could not be created", }, { status: 502 });
   }
 
   await updateCustomerOrder(localOrder.id, {
@@ -505,6 +546,7 @@ export async function POST(request: Request) {
   });
 
   return Response.json({
+    amount,
     checkoutUrl: komojuBody.session_url,
     sessionId: komojuBody.id,
     localOrderId: localOrder.id,
