@@ -5,7 +5,7 @@ import { getActiveStorePaymentAccount } from "../../../../../../lib/store-paymen
 import { getStoreCashBusinessDayState, isPickupWithinBusinessHours } from "../../../../../../lib/store-business-hours";
 import { getStoreReservationWindowsForDate } from "../../../../../../lib/store-reservation-windows";
 import { getTemporaryClosureForPickup } from "../../../../../../lib/store-temporary-closures";
-import { findUnderMinimumMaamaaBowls, maamaaMinimumBowlTotal } from "../../../../../../lib/maamaa-order-policy";
+import { findUnderMinimumMaamaaBowls, maamaaMinimumBowlTotal, quoteMaamaa } from "../../../../../../lib/maamaa-order-policy";
 import { maamaaSameDayReceptionStartTime } from "../../../../../../lib/maamaa-reception-policy";
 
 export const dynamic = "force-dynamic";
@@ -369,6 +369,11 @@ export async function POST(request: Request) {
   }
   const subtotalAmount = buildableItems.reduce((sum, item) => sum + item.amount, 0);
 
+  const pricing = operation.webPricing;
+  if ((body.pricingRevision ?? 0) !== (pricing?.revision ?? 0) ||
+      (pricing && !Number.isSafeInteger(completionSummary.total))) {
+    return Response.json({ code: "PRICE_CHANGED", error: "Menu price has changed" }, { status: 409 });
+  }
   let pickupCode = createPickupCode("M");
   const hasMemberReference = Boolean(body.memberId || body.memberToken || body.memberEmail || body.identitySubject);
   const member = hasMemberReference ? await resolveMemberForOrder({
@@ -383,11 +388,13 @@ export async function POST(request: Request) {
     metadata: { source: "maamaa_web" }
   }) : null;
   const couponId = String(body.couponId || "");
-  const coupon = couponId && member?.id ? await getUsableMemberCoupon(member.id, couponId, { brandId }) : null;
-  if (couponId && !coupon) return Response.json({ code: "RESERVATION_CONFLICT", error: "Selected coupon is not available" }, { status: 409 });
-  const couponDiscountAmount = coupon ? Math.min(calculateCouponDiscount(coupon, subtotalAmount), Math.max(0, subtotalAmount - 1)) : 0;
-  if (coupon && couponDiscountAmount <= 0) return Response.json({ error: "Selected coupon cannot be applied to this order" }, { status: 400 });
-  const amount = Math.max(0, subtotalAmount - couponDiscountAmount);
+  const requestedCoupon = couponId && member?.id ? await getUsableMemberCoupon(member.id, couponId, { brandId }) : null;
+  if (couponId && !requestedCoupon) return Response.json({ code: "RESERVATION_CONFLICT", error: "Selected coupon is not available" }, { status: 409 });
+  const candidate = requestedCoupon ? calculateCouponDiscount(requestedCoupon, subtotalAmount) : 0;
+  if (requestedCoupon && candidate <= 0) return Response.json({ error: "Selected coupon cannot be applied to this order" }, { status: 400 });
+  const { amount, webDiscountAmount, couponDiscountAmount } =
+    quoteMaamaa(subtotalAmount, pricing?.discountPercent ?? 0, candidate);
+  const coupon = couponDiscountAmount ? requestedCoupon : null;
   if (buildableItems.some((item, index) => {
     const summary = requestedItems[index].completionSummary as {total?: number} | undefined;
     return summary && summary.total !== item.amount;
@@ -429,6 +436,8 @@ export async function POST(request: Request) {
       memberId: member?.id ?? "",
       memberNumber: member?.memberNumber ?? "",
       subtotalAmount,
+      webPricing: pricing ?? null,
+      webDiscountAmount,
       couponId: coupon?.id ?? "",
       couponCode: coupon?.couponCode ?? "",
       couponName: coupon?.name ?? "",

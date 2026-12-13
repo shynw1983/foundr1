@@ -42,6 +42,8 @@ export async function syncWebReservationToSalesOrder(orderId: string) {
   const order = orderRows[0] as any;
   if (!order) return null;
 
+  const web = order.order_source === "maamaa_web" && order.customer_summary?.webPricing;
+  const discount = web ? Number(order.customer_summary.webDiscountAmount || order.customer_summary.couponDiscountAmount || 0) : 0;
   const orderedAt = order.created_at ?? new Date();
   const isPosOrder = order.order_source === "store_pos";
   const isDeliveryOrder = ["uber_eats", "rocket_now", "demae_can", "wolt"].includes(order.order_source);
@@ -64,6 +66,7 @@ export async function syncWebReservationToSalesOrder(orderId: string) {
       completed_at,
       cancelled_at,
       subtotal,
+      discount,
       total,
       currency,
       payment_provider,
@@ -89,8 +92,9 @@ export async function syncWebReservationToSalesOrder(orderId: string) {
       ${order.ready_at},
       ${order.completed_at},
       ${order.cancelled_at},
-      ${order.amount},
-      ${order.amount},
+      ${web ? order.customer_summary.subtotalAmount : order.amount},
+      ${discount},
+      ${web && order.payment_status === "refunded" ? 0 : order.amount},
       ${order.currency || "JPY"},
       ${order.payment_provider || "square"},
       ${order.payment_id || order.payment_session_id || order.square_payment_id || order.square_order_id || null},
@@ -125,6 +129,7 @@ export async function syncWebReservationToSalesOrder(orderId: string) {
       completed_at = excluded.completed_at,
       cancelled_at = excluded.cancelled_at,
       subtotal = excluded.subtotal,
+      discount = case when ${Boolean(web)} then excluded.discount else sales_orders.discount end,
       total = excluded.total,
       currency = excluded.currency,
       payment_reference = excluded.payment_reference,
@@ -156,7 +161,8 @@ export async function syncWebReservationToSalesOrder(orderId: string) {
       store_customer_order_items.measured_quantity::float as measured_quantity,
       coalesce(store_customer_order_items.measured_unit, '') as measured_unit,
       store_customer_order_items.measured_unit_price::float as measured_unit_price,
-      case when store_customer_order_items.refund_snapshot is not null
+      case when ${Boolean(web)} then greatest(0,store_customer_order_items.paid_amount-store_customer_order_items.refunded_amount)
+        when store_customer_order_items.refund_snapshot is not null
         then greatest(0,(store_customer_order_items.refund_snapshot->>'paidAmount')::int-store_customer_order_items.refunded_amount)
         else store_customer_order_items.amount end as amount,
       store_customer_order_items.refunded_amount,

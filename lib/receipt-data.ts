@@ -44,6 +44,7 @@ export type OnlineReceiptViewModel = {
   items: OnlineReceiptItem[];
   subtotalAmount: number;
   posDiscountAmount?: number;
+  webDiscountAmount?: number;
   couponDiscountAmount: number;
   totalAmount: number;
   refundAmount: number;
@@ -450,7 +451,8 @@ export async function getOnlineReceiptViewModel(input: {
   const order = orderRows[0] as OrderRow | undefined;
   if (!order || !["paid", "refunded", "partial_refunded"].includes(order.paymentStatus)) return null;
   const customerSummary = asRecord(order.customerSummary);
-  const totalAmount = Number(order.amount ?? 0);
+  const totalAmount = order.orderSource === "maamaa_web" && order.paymentStatus === "refunded"
+    ? 0 : Number(order.amount ?? 0);
   const taxBreakdown = getSavedPosReceiptTaxBreakdown({
     orderSource: order.orderSource, customerSummary, originalAmount: totalAmount + Number(order.counterRefundAmount ?? 0)
   });
@@ -484,7 +486,8 @@ export async function getOnlineReceiptViewModel(input: {
   ` : [];
 
   const brand = getBrand(order);
-  const rawRefundAmount = Number(order.counterRefundAmount ?? refundRows[0]?.refundAmount ?? 0);
+  const rawRefundAmount = order.orderSource === "maamaa_web" && order.paymentStatus === "refunded"
+    ? Number(customerSummary.total ?? order.amount) : Number(order.counterRefundAmount ?? refundRows[0]?.refundAmount ?? 0);
   const receiptStatus = getReceiptStatus(order, rawRefundAmount > 0 ? rawRefundAmount : order.paymentStatus === "refunded" ? totalAmount : 0);
   const items = buildItems({ ...order, customerSummary }, itemRows, brand, taxBreakdown);
   const couponDiscountAmount = getCouponDiscount(customerSummary);
@@ -519,6 +522,7 @@ export async function getOnlineReceiptViewModel(input: {
     ...(taxBreakdown ? { taxBreakdown, ...(Number.isSafeInteger(posDiscountAmount) && posDiscountAmount > 0 ? { posDiscountAmount } : {}) } : {}),
     items,
     subtotalAmount,
+    webDiscountAmount: Number(customerSummary.webDiscountAmount ?? 0),
     couponDiscountAmount,
     totalAmount,
     refundAmount: receiptStatus.refundAmount,

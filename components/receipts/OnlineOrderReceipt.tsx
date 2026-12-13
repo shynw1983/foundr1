@@ -171,6 +171,7 @@ export function OnlineOrderReceipt({ receipt }: OnlineOrderReceiptProps) {
             <dd>{formatCurrency(receipt.subtotalAmount)}</dd>
           </div>
           {receipt.posDiscountAmount ? <div><dt>割引</dt><dd>-{formatCurrency(receipt.posDiscountAmount)}</dd></div> : null}
+          {receipt.webDiscountAmount ? <div><dt>Web予約割引</dt><dd>-{formatCurrency(receipt.webDiscountAmount)}</dd></div> : null}
           {receipt.couponDiscountAmount > 0 ? (
             <div>
               <dt>クーポン値引き</dt>

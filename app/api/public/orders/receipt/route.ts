@@ -107,7 +107,8 @@ export async function GET(request: Request) {
     return Response.json({ error: "Receipt is available after payment is completed." }, { status: 409 });
   }
 
-  const totalAmount = Number(order.amount ?? 0);
+  const maamaaRefunded = order.orderSource === "maamaa_web" && order.paymentStatus === "refunded";
+  const totalAmount = maamaaRefunded ? 0 : Number(order.amount ?? 0);
   const customerSummary = (order.customerSummary && typeof order.customerSummary === "object" ? order.customerSummary : {}) as Record<string, unknown>;
   const taxBreakdown = getSavedPosReceiptTaxBreakdown({
     orderSource: order.orderSource, customerSummary, originalAmount: totalAmount + Number(order.counterRefundAmount ?? 0)
@@ -131,12 +132,15 @@ export async function GET(request: Request) {
     paymentRefundStatus: order.paymentRefundStatus,
     paymentRefundedAt: order.paymentRefundedAt,
     cancelledAt: order.cancelledAt,
-    refundAmount: Number(refundRows[0]?.refundAmount ?? 0),
+    refundAmount: maamaaRefunded ? Number(customerSummary.total ?? order.amount) : Number(refundRows[0]?.refundAmount ?? 0),
     totalAmount
   });
   const customer = (customerSummary.customer && typeof customerSummary.customer === "object" ? customerSummary.customer : {}) as Record<string, unknown>;
   const customerName = clean(customer.name) || clean(customerSummary.name) || "お客様";
-  const itemSummary = [clean(order.drink), clean(order.size), clean(order.toppings)].filter(Boolean).join("\n");
+  const discount = Number(customerSummary.webDiscountAmount || customerSummary.couponDiscountAmount || 0);
+  const benefit = order.orderSource === "maamaa_web" && discount > 0
+    ? `小計 ¥${Number(customerSummary.subtotalAmount)} / ${customerSummary.webDiscountAmount ? "Web予約割引" : "クーポン値引き"} -¥${discount}` : "";
+  const itemSummary = [benefit, clean(order.drink), clean(order.size), clean(order.toppings)].filter(Boolean).join("\n");
   const issuedAt = formatDate(new Date());
   const downloadRecord = await recordOnlineReceiptDownload({ orderId, pickupCode });
   const pdf = createReceiptPdf({

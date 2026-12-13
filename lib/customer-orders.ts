@@ -1,4 +1,5 @@
 import { sql } from "./db";
+import { allocateMaamaaPayment, type WebPricing } from "./maamaa-order-policy";
 import { randomUUID } from "crypto";
 import { awardLoyaltyForPaidOrder, redeemPendingCouponForPaidOrder, reverseLoyaltyForRefundedOrder } from "./loyalty";
 import { ensureProductionTasksForOrder } from "./order-production";
@@ -35,6 +36,7 @@ export type CustomerOrderRow = {
   initialAlertAcknowledgedAt: string;
   reminderAlertAcknowledgedAt: string;
   amount: number;
+  pricing?: { subtotalAmount: number; webDiscountAmount: number; couponDiscountAmount: number; total: number };
   currency: string;
   drink: string;
   size: string;
@@ -168,6 +170,7 @@ export function toPublicCustomerOrder(order: CustomerOrderRow, baseUrl = "") {
     customerPhone: order.customerPhone,
     customerNote: order.customerNote,
     amount: order.amount,
+    ...(order.pricing ? { pricing: order.pricing } : {}),
     pickupDate: order.pickupDate,
     pickupTime: order.pickupTime,
     canCancel: cancelInfo.canCancel,
@@ -201,14 +204,14 @@ export async function createCustomerOrder(input: {
 }) {
   const grossAmount = input.items.reduce((sum, orderItem) => sum + orderItem.amount, 0);
   let remainingPaidAmount = input.amount;
-  const paidAmounts = input.items.map((item, index) => {
+  const maamaa = input.orderSource === "maamaa_web";
+  const paidAmounts = maamaa ? allocateMaamaaPayment(input.items.map(item => item.amount), input.amount) : input.items.map((item, index) => {
     const amount = index === input.items.length - 1
       ? remainingPaidAmount
       : Math.min(remainingPaidAmount, Math.max(0, Math.round(item.amount * input.amount / Math.max(1, grossAmount))));
     remainingPaidAmount = Math.max(0, remainingPaidAmount - amount);
     return amount;
   });
-  const maamaa = input.orderSource === "maamaa_web";
   const id = randomUUID();
   if (maamaa) input.customerSummary.bowlCount = input.items.length;
   const insertOrder = sql`
@@ -282,6 +285,8 @@ export async function createCustomerOrder(input: {
         customizations,
         amount,
         gross_amount,
+        discount_amount,
+        coupon_discount_amount,
         paid_amount,
         sort_order
       )
@@ -301,6 +306,8 @@ export async function createCustomerOrder(input: {
         ${JSON.stringify(item.customizations ?? [])},
         ${item.amount},
         ${item.amount},
+        ${maamaa && input.customerSummary.webDiscountAmount ? item.amount - paidAmounts[index] : 0},
+        ${maamaa && input.customerSummary.couponDiscountAmount ? item.amount - paidAmounts[index] : 0},
         ${paidAmounts[index]},
         ${index}
       )
@@ -313,7 +320,14 @@ export async function createCustomerOrder(input: {
     const { checkoutGuards, reserveCoupon } = await import("./maamaa-slots");
     const couponId = String(input.customerSummary.couponId || "");
     if (couponId && input.memberId) writes.push(reserveCoupon(id, input.memberId, couponId));
-    await sql.transaction([...checkoutGuards(input), ...writes], { isolationLevel: "ReadCommitted" });
+    const revision = (input.customerSummary.webPricing as WebPricing | null)?.revision ?? 0;
+    await sql.transaction([
+      ...checkoutGuards(input),
+      sql`select pg_advisory_xact_lock_shared(hashtextextended(${"maamaa-price:" + input.storeId},0))`,
+      sql`select 1 / case when coalesce((select revision from maamaa_web_pricing
+        where store_id=${input.storeId} and brand_id=${input.brandId}),0)=${revision} then 1 else 0 end as current_price`,
+      ...writes
+    ], { isolationLevel: "ReadCommitted" });
   }
   await markInventoryOrderReady(orderId);
   await syncWebReservationToSalesOrder(orderId);
@@ -418,6 +432,11 @@ export async function findCustomerOrderById(orderId: string) {
       coalesce(store_customer_orders.customer_summary ->> 'initialAlertAcknowledgedAt', '') as "initialAlertAcknowledgedAt",
       coalesce(store_customer_orders.customer_summary ->> 'reminderAlertAcknowledgedAt', '') as "reminderAlertAcknowledgedAt",
       store_customer_orders.amount,
+      case when store_customer_orders.order_source='maamaa_web' and customer_summary ? 'subtotalAmount'
+        then jsonb_build_object('subtotalAmount',customer_summary->'subtotalAmount',
+          'webDiscountAmount',coalesce(customer_summary->'webDiscountAmount','0'::jsonb),
+          'couponDiscountAmount',coalesce(customer_summary->'couponDiscountAmount','0'::jsonb),
+          'total',customer_summary->'total') end as pricing,
       store_customer_orders.currency,
       store_customer_orders.drink,
       store_customer_orders.size,

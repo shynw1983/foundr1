@@ -40,6 +40,7 @@ import { ModalHistoryScope } from "../components/useModalHistory";
 import { OsNavList } from "../components/OsNavList";
 import { UserBadge } from "../components/UserBadge";
 import { UberSourcePanel } from './UberSourcePanel';
+import { MaamaaPricing } from './MaamaaPricing';
 import styles from './menu-management.module.css';
 
 type OptionItem = {
@@ -2265,6 +2266,8 @@ export default function MenuAdminPage() {
           </button>
         </div>
 
+        {menuScope === "brand" && /maamaa|まぁ麻/i.test(getBrandName(data.brands,activeBrandId)) &&
+          <MaamaaPricing key={activeBrandId} brand={activeBrandId} stores={publishStores} initialStore={data.selectedStoreId || ""} />}
         {menuScope === "dine-in" ? <DineInMenuEditor brandId={activeBrandId} brandName={data.brands.find(brand => brand.id === activeBrandId)?.name} stores={data.stores} initialStoreId={data.selectedStoreId} onBusyChange={setDineInBusy} /> : <>
         <section className="info-panel">
           <strong>編集の考え方</strong>

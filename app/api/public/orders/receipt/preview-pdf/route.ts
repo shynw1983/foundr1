@@ -247,6 +247,7 @@ function getReceiptHtml(receipt: OnlineReceiptViewModel) {
           <div><dt>小計</dt><dd>${escapeHtml(formatCurrency(receiptWithAssets.subtotalAmount))}</dd></div>
           ${receiptWithAssets.posDiscountAmount ? `<div><dt>割引</dt><dd>-${escapeHtml(formatCurrency(receiptWithAssets.posDiscountAmount))}</dd></div>` : ""}
           ${receiptWithAssets.couponDiscountAmount > 0 ? `<div><dt>クーポン値引き</dt><dd>-${escapeHtml(formatCurrency(receiptWithAssets.couponDiscountAmount))}</dd></div>` : ""}
+          ${receiptWithAssets.webDiscountAmount ? `<div><dt>Web予約割引</dt><dd>-${escapeHtml(formatCurrency(receiptWithAssets.webDiscountAmount))}</dd></div>` : ""}
           ${refundRow}
           <div class="is-total"><dt>合計</dt><dd>${escapeHtml(formatCurrency(receiptWithAssets.totalAmount))}</dd></div>
           ${taxRows}

@@ -315,11 +315,21 @@ export async function loadPublicMenu(url: URL) {
       `
     : [];
 
+  const isMaamaa = /maamaa|まぁ麻/i.test(String(brand.name ?? ""));
+  // Never expose the private price sheet, including unpublished products, in the API.
+  const sheet = store && isMaamaa ? (await sql`
+    select revision, discount_percent as "discountPercent", prices
+    from maamaa_web_pricing where store_id=${store.id} and brand_id=${brand.id}
+  `)[0] : undefined;
+  const webPricing = sheet ? { revision: Number(sheet.revision), discountPercent: Number(sheet.discountPercent) } : null;
   const optionsByGroup = new Map<string, MenuOption[]>();
   for (const option of (options as MenuOption[]).filter((entry) => !unavailableOptionIds.has(entry.id))) {
+    const webPrice = sheet?.prices[`option:${option.id}`];
+    if (sheet && !Number.isSafeInteger(webPrice)) continue;
     const groupOptions = optionsByGroup.get(option.optionGroupId) ?? [];
     groupOptions.push({
       ...option,
+      priceDelta: sheet ? webPrice as number : option.priceDelta,
       imageUrl: publicUrl(option.imageUrl, url.href)
     });
     optionsByGroup.set(option.optionGroupId, groupOptions);
@@ -350,7 +360,6 @@ export async function loadPublicMenu(url: URL) {
     month: "2-digit",
     day: "2-digit"
   }).format(new Date());
-  const isMaamaa = /maamaa|まぁ麻/i.test(String(brand.name ?? ""));
   const windows = store?.id
     ? isMaamaa
       ? applyMaamaaReceptionWindowPolicy(await getStoreReservationWindowsForCurrentBusinessDay({
@@ -396,13 +405,15 @@ export async function loadPublicMenu(url: URL) {
     selectedStoreId: publicStores[0]?.id ?? "",
     storeOperation: {
       ...storeOperation,
-      ...(isMaamaa ? {manual24Hours, maxBowlsPerSlot:capacity()} : {}),
+      ...(isMaamaa ? {manual24Hours, maxBowlsPerSlot:capacity(), webPricing} : {}),
       reservationWindows
     },
     categories,
     optionGroups: allGroups,
     items: items.map((item) => {
       const setting = settingsByItemId.get(item.id);
+      const webPrice = sheet?.prices[`item:${item.id}`];
+      const priced = !sheet || (Number.isSafeInteger(webPrice) && webPrice > 0);
       const schema = (item.variableSchema ?? {}) as Record<string, unknown>;
       const category = categories.find((entry) => entry.name === item.category);
       const productType = String(schema.productType || category?.productType || "other");
@@ -436,17 +447,17 @@ export async function loadPublicMenu(url: URL) {
         ...item,
         itemKind: String(item.itemKind),
         productType,
-        basePrice: setting?.priceOverride ?? item.basePrice,
+        basePrice: sheet ? (priced ? webPrice as number : null) : setting?.priceOverride ?? item.basePrice,
         imageUrl: publicUrl(item.imageUrl, url.href),
         storeSetting: setting ? {
-          websiteEnabled: setting.websiteEnabled,
+          websiteEnabled: priced && setting.websiteEnabled,
           posEnabled: setting.posEnabled,
           tableOrderEnabled: setting.tableOrderEnabled,
           deliveryEnabled: setting.deliveryEnabled,
           isAvailable: setting.isAvailable,
           statusNote: setting.statusNote
         } : {
-          websiteEnabled: true,
+          websiteEnabled: priced,
           posEnabled: true,
           tableOrderEnabled: true,
           deliveryEnabled: false,

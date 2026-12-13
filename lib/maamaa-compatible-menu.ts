@@ -63,6 +63,7 @@ export type MaamaaCompatibleMenu = {
   stores: Array<{ id: string; label: string; osStoreId: string }>;
   selectedStoreId: string;
   storeOperation: {
+    webPricing?: import("./maamaa-order-policy").WebPricing | null;
     reservationsEnabled: boolean;
     manual24Hours?: boolean;
     acceptanceMode?: "auto" | "force_open" | "force_closed";
