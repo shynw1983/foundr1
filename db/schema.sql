@@ -2531,6 +2531,8 @@ create table if not exists maamaa_web_pricing (
   primary key (store_id, brand_id)
 );
 
+alter table maamaa_web_pricing add column if not exists catalog jsonb check (jsonb_typeof(catalog) = 'object');
+
 create table if not exists maamaa_web_settlements (
   store_id uuid not null references stores(id) on delete cascade,
   brand_id uuid not null references brands(id) on delete cascade,

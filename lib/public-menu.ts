@@ -1,4 +1,5 @@
 import { sql } from "./db";
+import { checkedWebCatalog, webRows } from "./maamaa-web-catalog";
 import { resolveCustomerStoreDisplayName } from "./customer-display-names";
 import { mergeDuplicateToppingGroups } from "./menu-customization-groups";
 import { availableMaamaaWindows, capacity } from "./maamaa-slots";
@@ -318,12 +319,18 @@ export async function loadPublicMenu(url: URL) {
   const isMaamaa = /maamaa|まぁ麻/i.test(String(brand.name ?? ""));
   // Never expose the private price sheet, including unpublished products, in the API.
   const sheet = store && isMaamaa ? (await sql`
-    select revision, discount_percent as "discountPercent", prices
+    select revision, discount_percent as "discountPercent", prices, catalog
     from maamaa_web_pricing where store_id=${store.id} and brand_id=${brand.id}
   `)[0] : undefined;
   const webPricing = sheet ? { revision: Number(sheet.revision), discountPercent: Number(sheet.discountPercent) } : null;
+  const catalog = checkedWebCatalog(sheet?.catalog, String(store?.id), String(brand.id));
+  const visibleItems = webRows(items, catalog?.items);
+  if (catalog && !visibleItems.some(row => row.itemKind === "buildable_product")) {
+    return { error: "Menu temporarily unavailable", status: 503 } as const;
+  }
   const optionsByGroup = new Map<string, MenuOption[]>();
-  for (const option of (options as MenuOption[]).filter((entry) => !unavailableOptionIds.has(entry.id))) {
+  for (const option of webRows(options as MenuOption[], catalog?.options)) {
+    if (unavailableOptionIds.has(option.id)) continue;
     const webPrice = sheet?.prices[`option:${option.id}`];
     if (sheet && !Number.isSafeInteger(webPrice)) continue;
     const groupOptions = optionsByGroup.get(option.optionGroupId) ?? [];
@@ -336,7 +343,7 @@ export async function loadPublicMenu(url: URL) {
   }
 
   const allGroups: MenuOptionGroup[] = [];
-  for (const group of groups as MenuOptionGroup[]) {
+  for (const group of webRows(groups as MenuOptionGroup[], catalog?.groups)) {
     const hydratedGroup = {
       ...group,
       options: optionsByGroup.get(group.id) ?? []
@@ -408,18 +415,20 @@ export async function loadPublicMenu(url: URL) {
       ...(isMaamaa ? {manual24Hours, maxBowlsPerSlot:capacity(), webPricing} : {}),
       reservationWindows
     },
-    categories,
+    categories: webRows(categories, catalog?.categories),
     optionGroups: allGroups,
-    items: items.map((item) => {
+    items: visibleItems.map((item) => {
       const setting = settingsByItemId.get(item.id);
       const webPrice = sheet?.prices[`item:${item.id}`];
       const priced = !sheet || (Number.isSafeInteger(webPrice) && webPrice > 0);
       const schema = (item.variableSchema ?? {}) as Record<string, unknown>;
       const category = categories.find((entry) => entry.name === item.category);
       const productType = String(schema.productType || category?.productType || "other");
-      const explicitLinks = itemOptionGroupsByItemId.get(String(item.id)) ?? [];
+      const explicitLinks = catalog
+        ? catalog.items[item.id].groupIds.map((optionGroupId, sortOrder) => ({ optionGroupId, sortOrder }))
+        : itemOptionGroupsByItemId.get(String(item.id)) ?? [];
       const explicitOrder = new Map(explicitLinks.map((link) => [link.optionGroupId, link.sortOrder]));
-      const customizationGroups = (explicitLinks.length
+      const customizationGroups = (catalog || explicitLinks.length
         ? allGroups.filter((group) => explicitOrder.has(group.id))
         : allGroups.filter((group) => (
             (!group.menuCatalogItemId || group.menuCatalogItemId === item.id)
@@ -445,6 +454,7 @@ export async function loadPublicMenu(url: URL) {
       ));
       return {
         ...item,
+        ...(catalog ? { variableSchema: { ...schema, customizationGroupKeys: customerCustomizationGroups.map(g => g.groupKey) } } : {}),
         itemKind: String(item.itemKind),
         productType,
         basePrice: sheet ? (priced ? webPrice as number : null) : setting?.priceOverride ?? item.basePrice,
@@ -468,7 +478,7 @@ export async function loadPublicMenu(url: URL) {
         customizationGroups: customerCustomizationGroups,
         // Temporary compatibility for the current nanacha reservation UI.
         // New customer UIs must render customizationGroups.
-        optionGroups: (explicitLinks.length ? legacyOptionGroups : customizationGroups)
+        optionGroups: (!catalog && explicitLinks.length ? legacyOptionGroups : customizationGroups)
           .map((group) => ({
             ...group,
             options: group.options.filter((option) => (

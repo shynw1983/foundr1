@@ -14,7 +14,8 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 - **入口**　公开菜单和结算共用 lib/public-menu.ts；lib/maamaa-slots.ts 管理占位及优惠券，lib/maamaa-payments.ts 处理 KOMOJU 回调，lib/customer-orders.ts、lib/store-order-shortages.ts 和 app/store/orders/page.tsx 处理取消、余款及异常。/api/cron/maamaa-orders 每分钟清理和补偿。官网 maamaa 独立发布，见其 docs/payment-integration.md。
 - **官网价格（2026-12-14）**　基线 b676c511；app/os/menus/MaamaaPricing.tsx、app/api/menus/maamaa-pricing、lib/maamaa-web-pricing.ts：门店独立含税标价；火箭上次回读仅供核对，未匹配不回退 Uber。首次核价保存才生效，折扣栏填 20 代表八折，0 只关折扣。lib/maamaa-order-policy.ts 整单取整，优惠券择优不叠加，平价留券；销售、收据、缺料退款依实付。订单月的手续费和实际到账按账单手填。
 - **发布检查**　生产 br-divine-star-ap7iwkgk 已执行 db/migrations/20261214-maamaa-web-pricing.sql（先在临时分支验证），两表为空、结构检查通过。Node 24 + PGlite 模拟支付回调和退款等 18 项、官网 8 项通过；隔离生产构建 OS 192 页、官网 50 页，三尺寸模拟 UI 检查通过。12/13 的 OS 51176408、官网 dpl_35mG5iKg4EKNukEDPkfUU3N4tUXJ 的记录见本机 outputs/maamaa-reservations-20261213/DEPLOYMENT.md。
-- **运营状态**　12/14 发布前实查清水店已手动开单（force_open），不要根据旧交接关单。发布不修改接单或写价。官网基于上次生产源；本次部署结果与核价单见本机 outputs/maamaa-pricing-20261214/DEPLOYMENT.md 和 README.md。下一步核对现价、8 个缺失加料和 5 项差异，确认后再启用；真实扣款、退款及实机需另行验证。
+- **清水店官网同步**　12/14 12:01 JST 启用清水店价表 v1（火箭历史回读 298 条，另 8 条按授权用 Uber）。本轮以 5184ff2a 为基线，生产 br-divine-star-ap7iwkgk 已执行 db/migrations/20261214-maamaa-web-catalog.sql，原 306 条和折扣未变。lib/maamaa-web-catalog.ts、lib/public-menu.ts 在公开菜单及结算使用同一门店、同一版本的快照；无快照仍走原路径。手动 force_open，八折按含税整单向下取整，官网加料/选项显示单项折后价。不是自动同步，不运行外卖发布或批准待删队列。
+- **验证与下一步**　Node + PGlite、门店中继等 19 项及官网 8 项通过，OS 192 页（本地临时关闭 Webpack 缓存）、官网 50 页。先核实候选及线上双域，再仅对清水店发布 Uber 12:00:55 目录与火箭原生回读 11 条修价。以本机 outputs/maamaa-pricing-20261214/SYNC.md 为上线记录。新 2 款套餐、1 组、17 条选项关联无 OS 映射，保持不可售；后续按真实 ID 核库存，不按同名自动开售。未变更 Mac、APK 或 POS；真实扣款、退款及实机另验。
 
 ### 2026-12-09 · STORE 手机通知恢复和清水店 Uber 页面告警
 

@@ -96,7 +96,7 @@ const requiredColumns = {
   google_business_connections: ["store_id", "token_ciphertext", "location_name", "preparation_minutes", "cleanup_minutes", "enabled", "revision", "applied_dates", "lease_id", "lease_until"],
   google_business_hours_jobs: ["work_date", "day_revision", "sequence", "publication_id", "connection_revision", "rules", "closed_dates", "status", "attempts", "next_attempt_at", "intended_periods"],
   google_business_oauth_states: ["state_hash", "employee_id", "session_id", "store_id", "verifier_ciphertext", "expires_at"],
-  maamaa_web_pricing: ["brand_id", "store_id", "prices", "revision", "discount_percent"],
+  maamaa_web_pricing: ["brand_id", "store_id", "prices", "revision", "discount_percent", "catalog"],
   maamaa_web_settlements: ["brand_id", "store_id", "order_month", "fingerprint", "fees", "net"],
   timecard_shift_publications: ["business_periods", "shift_snapshot", "period_key", "work_date"],
   store_hq_alerts: ["id", "store_id", "sender_employee_id", "sender_name", "request_id", "message", "created_at"],

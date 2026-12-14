@@ -231,8 +231,10 @@ test("Maamaa website pricing: migrate, review, checkout, receipt, settle and ref
   const { db, modules, ids, state, load } = await createMaamaaFixture(process.cwd());
   t.after(()=>db.close());
   const migration = readFileSync("db/migrations/20261214-maamaa-web-pricing.sql","utf8");
+  const catalogMigration = readFileSync("db/migrations/20261214-maamaa-web-catalog.sql","utf8");
   await db.exec("drop table maamaa_web_pricing, maamaa_web_settlements");
   await db.exec(migration);
+  await db.exec(catalogMigration);
   const one = async (text, values=[]) => (await db.query(text,values)).rows[0];
   const hours = Object.fromEntries(["mon","tue","wed","thu","fri","sat","sun"].map(k=>[k,{open24Hours:true}]));
   const coupon = fixtureUuid(40);
@@ -287,10 +289,32 @@ test("Maamaa website pricing: migrate, review, checkout, receipt, settle and ref
   assert.equal(saved.revision,1);
   assert.equal((await post({...sheet,prices})).status,409);
   await db.exec(migration);
+  await db.exec(catalogMigration);
+  const catalog = {
+    version:1, storeId:ids.store, brandId:ids.brand, categories:{},
+    items:{[ids.menu]:{ name:"新メニュー｜新品", sortOrder:0, groupIds:[] }},
+    groups:{[ids.optionGroup]:{ name:"スープ", sortOrder:0 }},
+    options:{[ids.option]:{ name:"新麻辣味｜新麻辣味｜매운맛｜Spicy", sortOrder:0, groupId:ids.optionGroup }}
+  };
+  const publish = row => db.query("update maamaa_web_pricing set catalog=$1 where store_id=$2",[JSON.stringify(row),ids.store]);
+  const read = () => load("lib/maamaa-compatible-menu.ts").getMaamaaCompatibleMenu(ids.store);
+  await publish({...catalog,storeId:ids.other});
+  await assert.rejects(read,/catalog scope/);
+  await publish(catalog);
+  assert.equal((await read()).baseMenu.baseSoup.customizationGroupKeys.length,0);
+  catalog.items[ids.menu].groupIds.push(ids.optionGroup);
+  await publish(catalog);
+  assert.equal((await one("select name from menu_options where id=$1",[ids.option])).name,"原麻辣味");
+  await db.exec(`insert into menu_option_store_settings(brand_id,store_id,menu_option_id,is_available)
+    values('${ids.brand}','${ids.store}','${ids.option}',false)`);
+  assert.equal((await read()).baseMenu.menuSections[0].items.length,0);
+  await db.exec("update menu_option_store_settings set is_available=true");
   await db.exec(`update menu_catalog_items set base_price=3600;update menu_options set price_delta=500;
     insert into menu_options(option_group_id,option_key,name,price_delta) values('${ids.optionGroup}','unknown','other',90);`);
   const menu=(await load("lib/maamaa-compatible-menu.ts").getMaamaaCompatibleMenu(ids.store)).baseMenu;
   assert.equal(menu.baseSoup.price,700);
+  assert.equal(menu.baseSoup.name,"新メニュー");
+  assert.equal(menu.menuSections[0].items[0].displayNames.en,"Spicy");
   assert.deepEqual(Array.from(menu.menuSections[0].items,o=>o.price),[302]);
   const checkout=load("app/api/public/orders/maamaa/checkout/route.ts").POST;
   const [pickupDate,pickup]=new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",
