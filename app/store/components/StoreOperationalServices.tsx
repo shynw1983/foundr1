@@ -9,8 +9,9 @@ import { StoreHqAlert } from "./StoreHqAlert";
 import { canReceiveHqAlert } from "../../../lib/store-hq-alert-policy";
 import { StoreVersionNotice } from "./StoreVersionNotice";
 
-export function StoreOperationalServices({ fullWorkbench, pushSessionId, initialVersion, initialShortVersion }: {
+export function StoreOperationalServices({ fullWorkbench, employeeId, pushSessionId, initialVersion, initialShortVersion }: {
   fullWorkbench: boolean;
+  employeeId?: string;
   pushSessionId?: string;
   initialVersion: string;
   initialShortVersion: string;
@@ -26,6 +27,6 @@ export function StoreOperationalServices({ fullWorkbench, pushSessionId, initial
     {fullWorkbench && canReceiveHqAlert(route) ? <StoreHqAlert /> : null}
     <StoreVersionNotice initialVersion={initialVersion} initialShortVersion={initialShortVersion} />
     {shouldRestorePush ? <StoreOrderPushRecovery sessionId={pushSessionId} /> : null}
-    {fullWorkbench ? <><StoreNativeOrderNotifier /><StorePrintStation /><StoreInventorySyncStatus /></> : null}
+    {fullWorkbench ? <><StoreNativeOrderNotifier /><StorePrintStation employeeId={employeeId} /><StoreInventorySyncStatus employeeId={employeeId} /></> : null}
   </>;
 }

@@ -17,6 +17,7 @@ initialRuns.push(run('waiting', [command('waiting', 'queued', { needsAttention: 
 initialRuns.push(run('pending', [command('pending', 'processing')], true));
 const entry = `import React from 'react';import {createRoot} from 'react-dom/client';
 import {StoreInventorySyncStatus} from './app/store/components/StoreInventorySyncStatus';
+import {StorePrintStation} from './app/store/components/StorePrintStation';
 import StoreMenuPage from './app/store/menu/page';
 import {StoreNavTabs} from './app/store/components/StoreNavTabs';
 import {NotificationMenu} from './app/os/components/NotificationMenu';
@@ -26,9 +27,10 @@ window.__fixture={runs:{a:${JSON.stringify(initialRuns)},b:[${JSON.stringify({ .
 window.__fixture.notifications={notifications:[{id:'old-notice',title:'以前の営業日の通知',message:'cached old operation',href:'/store/menu',readAt:null}],unreadCount:1};window.__fixture.notificationReads=0;
 if(mode==='bell')window.__fixture.runs={a:[],b:[]};
 if(native)window.Foundr1Printer={};
+if(mode==='notices')window.Foundr1Printer={print(){throw Error('No physical print expected')}};
 window.AudioContext=class{state='running';currentTime=0;destination={};constructor(){window.__fixture.contexts++;}resume(){return Promise.resolve();}close(){return Promise.resolve();}createGain(){return{gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){}};}createOscillator(){return{frequency:{value:0},connect(){},start(){window.__fixture.chimes++;},stop(){}};}};
 const intervals=new Map();let timerId=100000;const nativeClearInterval=window.clearInterval.bind(window);window.setInterval=(fn)=>{const id=++timerId;intervals.set(id,fn);return id;};window.clearInterval=id=>{intervals.delete(id);nativeClearInterval(id);};const pollTimeouts=new Map();const nativeTimeout=window.setTimeout.bind(window),nativeClearTimeout=window.clearTimeout.bind(window);
-window.__pollDelays=[];window.setTimeout=(fn,delay,...args)=>{if(delay!==10000&&delay!==60000)return nativeTimeout(fn,delay,...args);const id=++timerId;window.__pollDelays.push(delay);pollTimeouts.set(id,()=>fn(...args));return id;};
+window.__pollDelays=[];window.setTimeout=(fn,delay,...args)=>{if(!(delay>=10000&&delay<=11000||delay>=60000&&delay<=66000))return nativeTimeout(fn,delay,...args);const id=++timerId;window.__pollDelays.push(delay);pollTimeouts.set(id,()=>fn(...args));return id;};
 window.clearTimeout=id=>{pollTimeouts.delete(id);nativeClearTimeout(id);};
 window.__poll=()=>{for(const fn of intervals.values())fn();for(const[id,fn]of[...pollTimeouts]){pollTimeouts.delete(id);fn();}};
 window.__setStore=id=>{localStorage.setItem('foundr1:store:selectedStoreId',id);window.dispatchEvent(new CustomEvent('foundr1-store-selection-change',{detail:{storeId:id}}));};
@@ -42,6 +44,7 @@ if(url.pathname==='/api/sns')return Response.json({stores:[]});
 if(url.pathname==='/api/notifications'){if(init.method&&init.method!=='GET')throw Error('Bell fixture forbids writes');state.notificationReads++;return Response.json(structuredClone(state.notifications));}
 if(url.pathname==='/api/notifications/realtime-config')return Response.json({});
 if(url.pathname==='/api/store/realtime-config')return Response.json({});
+if(url.pathname==='/api/store/print-station' && !init.method)return Response.json({},{status:503});
 if(url.pathname==='/api/store/menu-sync-runs/retry'){
  const body=JSON.parse(init.body);state.posts.push(body);state.inFlight[body.storeId]=(state.inFlight[body.storeId]||0)+1;state.maxConcurrent=Math.max(state.maxConcurrent,state.inFlight[body.storeId]);
  if(state.inFlight[body.storeId]>1){state.overlaps++;state.inFlight[body.storeId]--;return Response.json({error:'inventory operation in progress'},{status:409});}
@@ -56,8 +59,11 @@ if(url.pathname==='/api/store/menu-sync-runs'){
  return state.failRead?Response.json({error:'offline'},{status:503}):Response.json({runs:snapshot});}
 throw Error('Fixture forbids outbound request: '+String(input));};
 const work=mode==='bell'?<main style={{padding:24}}><NotificationMenu/></main>:mode==='menu'?<StoreMenuPage/>:mode==='orders'?<main className='store-workbench-shell store-orders-page'><header className='store-workbench-topbar'><h1>注文</h1><StoreNavTabs active='orders'/></header><div className='store-orders-layout'><section className='panel'>注文一覧</section><section className='panel'>注文詳細</section></div></main>:location.pathname==='/store/display/kitchen'?<main className='store-kitchen-display store-kitchen-page'><h1>キッチン</h1><div style={{height:700}}>調理中の注文</div></main>:<main style={{padding:24}}><h1>店舗作業</h1><input id='work-input' placeholder='作業中の入力'/><p>商品や調理の操作を続けられます。</p></main>;
-createRoot(document.getElementById('root')).render(<React.StrictMode><StoreInventorySyncStatus/>{work}</React.StrictMode>);`;
+const employeeId=params.get('employee')||'staff';
+createRoot(document.getElementById('root')).render(<React.StrictMode>{mode==='notices'&&<StorePrintStation employeeId={employeeId}/>}<StoreInventorySyncStatus employeeId={employeeId}/>{work}</React.StrictMode>);`;
 const bundle = await build({ stdin: { contents: entry, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, write: false, outfile: '/tmp/inventory-sync-attention-fixture.js', jsx: 'automatic', define: { 'process.env.NODE_ENV': '"development"' }, plugins: [{ name: 'fixture-context', setup(build) {
+  build.onResolve({ filter: /StoreThemeProvider$/ }, () => ({ path: 'theme', namespace: 'theme' }));
+  build.onLoad({ filter: /.*/, namespace: 'theme' }, () => ({ contents: 'export const useStoreTheme=()=>({context:null});' }));
   build.onResolve({ filter: /OsTranslationProvider|PlatformConnectionRecovery|shared-pusher-client|next\/navigation|WholeStoreAvailabilitySync|ReplenishmentPanel|UserBadge/ }, args => ({ path: args.path, namespace: 'fixture' }));
   build.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ contents: args.path.includes('OsTranslationProvider') ? `export const useOsTranslation=()=>({language:new URLSearchParams(location.search).get('language')||'ja',t:(key)=>key});` : args.path.includes('PlatformConnectionRecovery') ? `export const PlatformConnectionRecovery=()=>null;` : args.path.includes('next/navigation') ? `export const usePathname=()=>location.pathname;` : args.path.includes('WholeStoreAvailabilitySync') ? `export const WholeStoreAvailabilitySync=()=>null;` : args.path.includes('ReplenishmentPanel') ? `export const ReplenishmentPanel=()=>null;` : args.path.includes('UserBadge') ? `import React from 'react';export const UserBadge=()=>React.createElement('div',{className:'user-panel'},React.createElement('label',{className:'os-language-picker'},React.createElement('select',{'aria-label':'Language'},React.createElement('option',null,'日本語'))));` : `export const acquireSharedPusher=()=>{throw Error('No live connection in fixture')};`, loader: 'js', resolveDir: process.cwd() }));
 } }] });
@@ -75,7 +81,9 @@ const checks = [];
 try {
   const page = await browser.newPage();
   const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
+  page.setDefaultTimeout(6000);
+  page.on('pageerror', error => { errors.push(error.message); console.error(error); });
+  page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text()); });
   await page.setRequestInterception(true);
   page.on('request', request => request.url().startsWith(origin) ? request.continue() : request.abort());
   const open = async (language = 'ja', extra = '') => {
@@ -84,7 +92,85 @@ try {
     if(await page.$eval('.store-menu-sync-dock-head',node=>node.getAttribute('aria-expanded')==='false'))await page.click('.store-menu-sync-dock-head');
     await page.waitForSelector('[data-sync-run-id]');
   };
-  const waitRead = async () => { await new Promise(resolve => setTimeout(resolve, 40)); };
+  // The refresh coordinator coalesces focus events over 75ms.
+  const waitRead = async () => { await new Promise(resolve => setTimeout(resolve, 150)); };
+  for (const [width, language] of [[360, 'ja'], [768, 'zh-Hans'], [1440, 'zh-Hant']]) {
+    await page.setViewport({ width, height: 844 });
+    await page.goto(`${origin}/?language=${language}&mode=notices&employee=${width}`);
+    await page.waitForSelector('[data-inventory-sync-attention]');
+    // React StrictMode remounts while the first single-flight print check is still in progress.
+    await page.evaluate(() => window.__refresh());
+    await page.waitForSelector('.store-print-station-status button');
+    assert.ok(await page.evaluate(() => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect();
+      return rect('.store-menu-sync-feedback').bottom <= rect('.store-print-station-status').top &&
+        rect('[data-inventory-sync-attention] button[aria-expanded]').right <= rect('[data-inventory-sync-attention] [data-sync-dismiss]').left + 1 &&
+        document.documentElement.scrollWidth <= innerWidth;
+    }), 'all close targets are independently accessible');
+    await page.screenshot({path:resolve(output,`notices-${width}.png`)});
+    await page.click('.store-print-station-status button');
+    await page.click('[data-inventory-sync-attention] [data-sync-dismiss]');
+    await page.waitForSelector('[data-sync-reopen]');
+    await page.evaluate(() => { window.__fixture.runs.a.reverse().pop(); window.__refresh(); });
+    await waitRead();
+    assert.equal(await page.$('.store-menu-sync-feedback, [data-inventory-sync-attention], .store-print-station-status'), null);
+    await page.screenshot({path:resolve(output,`closed-${width}.png`)});
+    await page.reload();
+    await page.waitForSelector('[data-sync-reopen]');
+    await page.evaluate(() => window.__refresh()); await waitRead();
+    assert.equal(await page.$('.store-print-station-status'), null);
+    await page.click('[data-sync-reopen]');
+    await page.waitForSelector('[data-sync-command-id="failed-1"] .store-menu-sync-retry');
+    await page.click('.store-menu-sync-feedback [data-sync-dismiss]');
+    await page.waitForSelector('[data-sync-reopen]');
+    await page.evaluate(() => window.__setStore('b'));
+    await page.waitForSelector('[data-inventory-sync-attention][data-store-id="b"]');
+    await page.evaluate(() => window.__setStore('a'));
+    await page.waitForSelector('[data-sync-reopen]');
+    await page.evaluate(() => {
+      const pending = window.__fixture.runs.a.find(r => r.id === 'pending').platforms[0];
+      Object.assign(pending, {status:'failed', needsAttention:true, attentionKey:'late:failure'});
+      window.__refresh();
+    });
+    await page.waitForSelector('[data-inventory-sync-attention]');
+    assert.equal(await page.$('#store-inventory-sync-details'), null);
+    await page.click('.store-menu-sync-feedback [data-sync-dismiss]');
+    await page.evaluate(() => { window.__fixture.runs.a[0].platforms[0].updatedAt='later-failed-retry'; window.__refresh(); });
+    await page.waitForSelector('[data-inventory-sync-attention]');
+    assert.equal(await page.evaluate(() => window.__fixture.posts.length), 0);
+    await page.click('.store-menu-sync-feedback [data-sync-dismiss]');
+    await page.evaluate(() => {
+      window.__fixture.runs.a.forEach(run => run.platforms.forEach(p => Object.assign(p, {status:'succeeded', needsAttention:false})));
+      window.__refresh();
+    });
+    await page.waitForFunction(() => !document.querySelector('[data-sync-reopen]'));
+    assert.equal(await page.$('.store-menu-sync-feedback'), null, 'completed work stays closed');
+    await page.evaluate(() => { window.__fixture.runs.a.push({...window.__fixture.runs.a[0],id:'new-run'}); window.__refresh(); });
+    await page.waitForSelector('.store-menu-sync-feedback');
+  }
+  checks.push('close from either location, printing overlap, reload, scoped restore, subsets, new failures and retry results, completion and new work at three widths');
+  await page.goto(`${origin}/?employee=360&syncAttention=1&storeId=a`);
+  await page.waitForSelector('#store-inventory-sync-details');
+  await page.click('.store-menu-sync-feedback [data-sync-dismiss]');
+  await page.waitForSelector('[data-sync-reopen]');
+  assert.equal(new URL(page.url()).searchParams.get('storeId'), 'a');
+  await page.reload();
+  await page.waitForSelector('[data-sync-reopen]');
+  await page.goto(`${origin}/?employee=second`);
+  await page.waitForSelector('[data-inventory-sync-attention]');
+  await page.evaluate(() => { Object.defineProperty(window, 'sessionStorage', { get() { throw Error('disabled'); } }); });
+  await page.click('[data-inventory-sync-attention] [data-sync-dismiss]');
+  await page.waitForSelector('[data-sync-reopen]');
+  await page.evaluate(() => { window.__fixture.failRead = true; window.__refresh(); });
+  await page.waitForSelector('.read-status-notice');
+  await page.click('.store-menu-sync-feedback [data-sync-dismiss]');
+  await page.waitForSelector('[data-sync-reopen]');
+  await page.evaluate(() => { window.__fixture.failRead = false; window.__refresh(); });
+  await waitRead();
+  assert.equal(await page.$('.store-menu-sync-feedback'), null);
+  checks.push('notification reopens dismissed details once, account separation, missing session storage, new read outage and recovery');
+  await page.goto(origin);
+  await page.evaluate(() => { localStorage.clear(); sessionStorage.clear(); });
   for (const width of [1440, 768, 360]) {
     await page.setViewport({ width, height: 960 });
     await open();
@@ -138,8 +224,9 @@ try {
   checks.push('polling outage keeps unresolved warning and explicitly reports stale status');
   await page.evaluate(() => { window.__fixture.holdNext = true; window.__refresh(); }); await waitRead();
   await page.evaluate(() => { window.__fixture.runs.a = [{ id: 'new-operation', itemLabel: '新しい操作', storeId: 'a', isAvailable: true, createdAt: new Date().toISOString(), platforms: [{ commandId: 'new-operation', platform: 'rocket_now', status: 'queued', canRetry: false, needsAttention: false }] }]; window.dispatchEvent(new CustomEvent('foundr1-store-inventory-sync', { detail: { run: { id: 'new-operation', storeId: 'a' } } })); });
+  // A local event received during a read schedules a trailing snapshot.
+  await page.evaluate(() => window.__fixture.held.splice(0).forEach(resolve => resolve()));
   await page.waitForFunction(() => document.querySelector('[data-sync-run-id="new-operation"]'));
-  await page.evaluate(() => window.__fixture.held.splice(0).forEach(resolve => resolve())); await waitRead();
   assert.equal(await page.$('[data-inventory-sync-attention]'), null, 'new superseding operation removes obsolete attention');
   assert.equal(await page.$('[data-sync-run-id="pending"]'), null, 'in-flight response before new operation cannot resurrect obsolete failure');
   checks.push('new operation invalidates in-flight read and superseded failure cannot reappear');
@@ -293,7 +380,7 @@ try {
   assert.equal(errors.length,0,errors.join('\n'));
   await open();
   await page.evaluate(()=>{window.__fixture.runs.a=[];window.__refresh();});await waitRead();
-  assert.ok(await page.evaluate(()=>window.__pollDelays.includes(60000)),'idle state schedules minute polling');
+  assert.ok(await page.evaluate(()=>window.__pollDelays.some(ms=>ms>=60000&&ms<=66000)),'idle state schedules minute polling with jitter');
   await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'hidden'});document.dispatchEvent(new Event('visibilitychange'));});
   const hiddenReads=await page.evaluate(()=>window.__fixture.reads.length);
   await page.evaluate(()=>window.__poll());await waitRead();

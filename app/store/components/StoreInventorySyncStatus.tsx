@@ -5,7 +5,7 @@ import { bindStoreRealtimeChannels } from "../../../lib/store-realtime-refresh";
 import { useReadRequest, readJson } from "../../../components/useReadRequest";
 import { ReadStatusNotice } from "../../../components/ReadStatusNotice";
 
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Clock3, LoaderCircle, RefreshCw, TimerOff, Volume2, VolumeX, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, ChevronUp, Clock3, LoaderCircle, RefreshCw, TimerOff, Volume2, VolumeX, X, XCircle } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useOsTranslation } from "../../os/components/OsTranslationProvider";
@@ -16,6 +16,7 @@ import {
   playInventorySyncChime, setInventorySyncSoundMuted, unacknowledgedInventorySyncKeys, withInventorySyncAlertLock
 } from "../../../lib/inventory-sync-alert-client";
 import { getStoredStoreSelection, setStoredStoreSelection, storeSelectionEventName } from "./store-selection";
+import { noticeScope, readDismissals, saveDismissals } from "./store-notice-dismissal";
 
 type SharedPusher = ReturnType<(typeof import("../../../lib/shared-pusher-client"))["acquireSharedPusher"]>;
 type StoreMenuLanguage = "ja" | "zh-Hans" | "zh-Hant";
@@ -77,6 +78,8 @@ function syncCopy(language: StoreMenuLanguage) {
       failed: "失败",
       superseded: "已被新操作替代",
       title: "平台同步状态",
+      dismiss: "关闭本次同步提示",
+      reopen: "查看同步详情",
       login: "需要重新登录该平台。",
       target: "找不到对应的商品或选项。",
       multipleTargets: "找到多个同名商品或选项，Bridge 为避免改错已停止。",
@@ -99,7 +102,7 @@ function syncCopy(language: StoreMenuLanguage) {
       targetUnavailable: "目标：下架",
       unconfirmed: "尚未确认",
       stopRisk: "下架尚未确认，可能继续接单",
-      attentionDetail: "仅提醒当前营业日操作的同步异常；24 小时营业日显示最近 24 小时的操作。以前的操作可在同步履历中查看。已读不会解除异常。",
+      attentionDetail: "仅提醒当前营业日操作的同步异常。24 小时营业日显示最近 24 小时的操作。以前的操作可在同步履历中查看。标记已读或关闭提示不会解除异常。",
       acknowledge: "已读 / 停止声音",
       soundOn: "提示音已启用",
       soundOff: "启用提示音",
@@ -126,6 +129,8 @@ function syncCopy(language: StoreMenuLanguage) {
       failed: "失敗",
       superseded: "已被新操作取代",
       title: "平台同步狀態",
+      dismiss: "關閉本次同步提示",
+      reopen: "查看同步詳情",
       login: "需要重新登入該平台。",
       target: "找不到對應的商品或選項。",
       multipleTargets: "找到多個同名商品或選項，Bridge 為避免改錯已停止。",
@@ -148,7 +153,7 @@ function syncCopy(language: StoreMenuLanguage) {
       targetUnavailable: "目標：下架",
       unconfirmed: "尚未確認",
       stopRisk: "下架尚未確認，可能繼續接單",
-      attentionDetail: "僅提醒目前營業日操作的同步異常；24 小時營業日顯示最近 24 小時的操作。先前的操作可在同步履歷中查看。已讀不會解除異常。",
+      attentionDetail: "僅提醒目前營業日操作的同步異常。24 小時營業日顯示最近 24 小時的操作。先前的操作可在同步履歷中查看。標記已讀或關閉提示不會解除異常。",
       acknowledge: "已讀 / 停止聲音",
       soundOn: "提示音已啟用",
       soundOff: "啟用提示音",
@@ -174,6 +179,8 @@ function syncCopy(language: StoreMenuLanguage) {
     failed: "失敗",
     superseded: "新しい操作に置換済み",
     title: "プラットフォーム同期状況",
+    dismiss: "今回の同期通知を閉じる",
+    reopen: "同期の詳細を表示",
     login: "このプラットフォームへの再ログインが必要です。",
     target: "対応する商品・オプションが見つかりません。",
     multipleTargets: "同名の商品・オプションが複数あるため、誤操作防止のため停止しました。",
@@ -196,7 +203,7 @@ function syncCopy(language: StoreMenuLanguage) {
     targetUnavailable: "目標：販売停止",
     unconfirmed: "未確認",
     stopRisk: "販売停止が未確認です。受注が続く可能性があります",
-    attentionDetail: "現在の営業日の操作に対する同期異常を表示します。24時間営業の日は直近24時間の操作が対象です。以前の操作は同期履歴で確認できます。既読にしても異常は解消されません。",
+    attentionDetail: "現在の営業日の操作に対する同期異常を表示します。24時間営業の日は直近24時間の操作が対象です。以前の操作は同期履歴で確認できます。既読にしたり通知を閉じたりしても異常は解消されません。",
     acknowledge: "既読・音を止める",
     soundOn: "通知音 ON",
     soundOff: "通知音を有効にする",
@@ -280,7 +287,7 @@ function normalizeRun(value: unknown): StoreInventorySyncRun | null {
       phase: String(row.phase ?? progress.phase ?? ""),
       attempt: Math.max(1, Number(row.attempt ?? progress.attempt ?? 1)),
       maxAttempts: Math.max(1, Number(row.maxAttempts ?? progress.maxAttempts ?? 3)),
-      updatedAt: String(row.updatedAt ?? source.createdAt ?? new Date().toISOString()),
+      updatedAt: String(row.updatedAt ?? source.createdAt ?? ""),
       needsAttention: row.needsAttention === true || (row.needsAttention === undefined && failed),
       overdue: row.overdue === true,
       attentionKey: String(row.attentionKey ?? (failed ? commandId : "")),
@@ -337,7 +344,15 @@ function attentionSummary(language: StoreMenuLanguage, items: number, platforms:
   return `${items}商品・${platforms}件の同期を確認してください`;
 }
 
-export function StoreInventorySyncStatus() {
+function issueKey(platform: InventorySyncPlatform) {
+  // A retry can fail again on the same command. Only terminal failures need
+  // their result timestamp; progress updates must not keep reopening the UI.
+  const terminal = platform.status === "failed" || platform.status === "timed_out";
+  const phase = terminal ? `${platform.status}:${platform.updatedAt}` : platform.overdue ? "overdue" : "pending";
+  return `issue:${platform.commandId}:${platform.attentionKey}:${platform.desiredAvailable}:${phase}`;
+}
+
+export function StoreInventorySyncStatus({ employeeId = "" }: { employeeId?: string } = {}) {
   const { language } = useOsTranslation();
   const pathname = usePathname();
   const publicDisplay = pathname === "/store/display/pickup" || pathname === "/store/display/courier" || pathname === "/store/pos/customer-display";
@@ -350,6 +365,9 @@ export function StoreInventorySyncStatus() {
   const readState = useReadRequest(15000, 0, true);
   const refreshRunsRef = useRef<(force?: boolean) => void>(() => {});
   const [isOpen, setIsOpen] = useState(false);
+  const scope = noticeScope("sync", employeeId, selectedStoreId);
+  const [dismissed, setDismissed] = useState(() => new Set<string>());
+  const [dismissedReadError, setDismissedReadError] = useState<number | null>(null);
   const [retryingCommandIds, setRetryingCommandIds] = useState<Set<string>>(() => new Set());
   const retryingRef = useRef(new Set<string>());
   const [batchRetrying, setBatchRetrying] = useState(false);
@@ -367,8 +385,17 @@ export function StoreInventorySyncStatus() {
   const attentionPlatforms = useMemo(() => attentionRuns.flatMap(run => run.platforms.filter(platform => platform.needsAttention)), [attentionRuns]);
   const attentionKeys = useMemo(() => [...new Set(attentionPlatforms.map(platform => platform.attentionKey).filter(Boolean))], [attentionPlatforms]);
   const attentionSignature = attentionKeys.join("\n");
+  const issueKeys = attentionPlatforms.map(issueKey);
+  const runKeys = runs.map(run => `run:${run.id}`);
+  const readError = readState.failed ? readState.failureStatus ?? 0 : null;
+  const hasAttention = attentionPlatforms.length > 0;
+  const showBanner = hasAttention && (isOpen || issueKeys.some(key => !dismissed.has(key)));
+  const showDock = isOpen || showBanner || runKeys.some(key => !dismissed.has(key))
+    || (readError !== null && readError !== dismissedReadError);
   const pendingCount = runs.reduce((count, run) => count + run.platforms.filter(platform => ["queued", "processing", "retrying"].includes(platform.status)).length, 0);
   const failedCount = runs.reduce((count, run) => count + run.platforms.filter(platform => ["failed", "timed_out"].includes(platform.status)).length, 0);
+  const hasWarning = hasAttention || failedCount > 0 || readState.failed;
+  const showShortcut = !showDock ? hasWarning || pendingCount > 0 : compactDisplay && !isOpen && !showBanner && hasWarning;
   const stopRisk = attentionRuns.some(run => run.platforms.some(platform => platform.needsAttention && platform.desiredAvailable === false));
   const retryablePlatforms = attentionPlatforms.filter(platform => platform.canRetry && !retryingCommandIds.has(platform.commandId));
   const orderedRuns = useMemo(() => [...runs].sort((a, b) => {
@@ -460,6 +487,8 @@ export function StoreInventorySyncStatus() {
 
   useEffect(() => {
     setRuns([]);
+    setDismissed(readDismissals(scope));
+    setDismissedReadError(null);
     setRetryErrors({});
     setRetryingCommandIds(new Set());
     retryingRef.current.clear();
@@ -545,12 +574,33 @@ export function StoreInventorySyncStatus() {
       unbindRealtime?.();
       pusher?.disconnect();
     };
-  }, [selectedStoreId, readState.run, readState.cancel, readState.reportFailure, publicDisplay]);
+  }, [selectedStoreId, scope, readState.run, readState.cancel, readState.reportFailure, publicDisplay]);
 
-  const hasAttention = attentionPlatforms.length > 0;
+  useEffect(() => {
+    if (!readState.failed) setDismissedReadError(null);
+  }, [readState.failed]);
+
+  const dismiss = () => {
+    const keys = new Set([...runKeys, ...issueKeys]);
+    saveDismissals(scope, keys);
+    setDismissed(keys);
+    setDismissedReadError(readError);
+    setIsOpen(false);
+    if (hasAttention) {
+      acknowledgeInventorySyncKeys(selectedStoreId, attentionKeys);
+      setAcknowledged(true);
+    }
+    // Consume the deep link so refreshing this page respects the close.
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("syncAttention") === "1" && (!url.searchParams.get("storeId") || url.searchParams.get("storeId") === selectedStoreId)) {
+      url.searchParams.delete("syncAttention");
+      window.history.replaceState(window.history.state, "", url);
+    }
+  };
+
   useLayoutEffect(() => {
     const banner = bannerRef.current;
-    if (!banner || !hasAttention || publicDisplay) return;
+    if (!banner || publicDisplay) return;
     const root = document.documentElement;
     const measure = () => {
       const style = window.getComputedStyle(banner);
@@ -561,7 +611,7 @@ export function StoreInventorySyncStatus() {
     const observer = new ResizeObserver(measure);
     observer.observe(banner);
     return () => { observer.disconnect(); root.style.removeProperty("--store-inventory-sync-attention-space"); };
-  }, [hasAttention, publicDisplay, compactDisplay]);
+  }, [showBanner, showShortcut, publicDisplay, compactDisplay]);
 
   const retryPlatform = async (platform: InventorySyncPlatform, batchGeneration?: number) => {
     const storeId = selectedStoreId;
@@ -633,8 +683,21 @@ export function StoreInventorySyncStatus() {
   };
 
   if (publicDisplay || (!runs.length && !readState.failed)) return null;
+  if (showShortcut) return (
+    <section ref={bannerRef} className={styles.shortcut} data-i18n-ignore>
+      <button type="button" data-sync-reopen onClick={() => setIsOpen(true)} title={copy.reopen}
+        className={hasWarning ? styles.warning : undefined}>
+        {hasWarning ? <AlertTriangle size={15} /> : <Clock3 size={15} />}
+        {hasAttention ? `${copy.attention} (${attentionPlatforms.length})` : readState.failed ? copy.title : syncSummaryText(language, pendingCount, failedCount, runs.length)}
+        <ChevronRight size={14} />
+      </button>
+    </section>
+  );
+  if (!showDock) return null;
+  const closeButton = <button type="button" className={styles.dismiss} data-sync-dismiss onClick={dismiss}
+    aria-label={copy.dismiss} title={copy.dismiss}><X size={19} aria-hidden="true" /></button>;
   return <>
-    {attentionPlatforms.length ? <section
+    {showBanner ? <section
       ref={bannerRef} className={`${styles.banner} ${stopRisk ? styles.stopRisk : ""} ${compactDisplay ? styles.compactBanner : ""}`}
       data-i18n-ignore data-inventory-sync-attention data-store-id={selectedStoreId}
     >
@@ -651,14 +714,18 @@ export function StoreInventorySyncStatus() {
           {soundEnabled && !soundBlocked ? <Volume2 size={15} /> : <VolumeX size={15} />}{soundEnabled && !soundBlocked ? copy.soundOn : copy.soundOff}
         </button>
       </div>
+      {closeButton}
       {readState.failed || soundBlocked ? <small className={styles.bannerNotice}>{readState.failed ? copy.refreshingFailed : copy.soundBlocked}</small> : null}
     </section> : null}
     <aside className={`store-menu-sync-feedback ${styles.dock}${compactDisplay && !isOpen ? ` ${styles.compactDock}` : ""}${isOpen ? " is-open" : " is-collapsed"}`} data-i18n-ignore>
-      <button className="store-menu-sync-dock-head" type="button" aria-expanded={isOpen} aria-controls="store-inventory-sync-details" onClick={() => setIsOpen(current => !current)}>
-        <span className={`store-menu-sync-dock-dot${attentionPlatforms.length || failedCount ? " is-failed" : pendingCount ? " is-pending" : " is-complete"}`} />
-        <span className="store-menu-sync-dock-title"><strong>{copy.title}</strong><small>{attentionPlatforms.length ? attentionSummary(language, attentionRuns.length, attentionPlatforms.length) : readState.failed ? copy.refreshingFailed : syncSummaryText(language, pendingCount, failedCount, runs.length)}</small></span>
-        <span className="store-menu-sync-dock-toggle">{isOpen ? copy.collapse : copy.expand}{isOpen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}</span>
-      </button>
+      <div className={styles.dockHeader}>
+        <button className="store-menu-sync-dock-head" type="button" aria-expanded={isOpen} aria-controls="store-inventory-sync-details" onClick={() => setIsOpen(current => !current)}>
+          <span className={`store-menu-sync-dock-dot${attentionPlatforms.length || failedCount ? " is-failed" : pendingCount ? " is-pending" : " is-complete"}`} />
+          <span className="store-menu-sync-dock-title"><strong>{copy.title}</strong><small>{attentionPlatforms.length ? attentionSummary(language, attentionRuns.length, attentionPlatforms.length) : readState.failed ? copy.refreshingFailed : syncSummaryText(language, pendingCount, failedCount, runs.length)}</small></span>
+          <span className="store-menu-sync-dock-toggle">{isOpen ? copy.collapse : copy.expand}{isOpen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}</span>
+        </button>
+        {closeButton}
+      </div>
       <ReadStatusNotice state={readState} onRetry={() => refreshRunsRef.current(true)} language={language} />
       {isOpen ? <div className="store-menu-sync-dock-body" id="store-inventory-sync-details">
         {attentionPlatforms.length ? <div className={styles.detailToolbar}><p>{copy.attentionDetail}</p>{retryablePlatforms.length ? <button type="button" className="store-menu-sync-retry" disabled={batchRetrying || retryingCommandIds.size > 0} onClick={() => void retryFailedPlatforms()}><RefreshCw size={13} />{copy.retryAll} ({retryablePlatforms.length})</button> : null}</div> : null}

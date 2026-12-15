@@ -29,6 +29,7 @@ function environment() {
     queueMicrotask, location: { search: '?storeId=store-a', pathname: '/store/display/pickup', href: 'https://example.test/store/display/pickup?storeId=store-a' },
     localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) }, history: { replaceState() {} } });
   document.visibilityState = 'visible';
+  window.sessionStorage = window.localStorage;
   const navigator = { onLine: true };
   const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   const react = {
@@ -62,7 +63,8 @@ function environment() {
       if (name.endsWith('shared-pusher-client')) return { acquireSharedPusher: () => pusher };
       if (name.endsWith('store-business-hours')) return { getStoreCashBusinessDayState: () => ({ status: 'business_open' }) };
       if (name.endsWith('useDisplayMode')) return { useDisplayMode: () => displayMode };
-      if (name.endsWith('store-selection')) return { getStoredStoreSelection: () => 'store-a', setStoredStoreSelection() {} };
+      if (name.endsWith('store-selection')) return { getStoredStoreSelection: () => 'store-a', setStoredStoreSelection() {}, storeSelectionEventName: 'store-change' };
+      if (name.endsWith('OsTranslationProvider')) return { useOsTranslation: () => ({ language: 'ja', t: value => value }) };
       if (name.endsWith('ReadStatusNotice')) return { ReadStatusNotice: 'ReadStatusNotice' };
       if (name.endsWith('PickupBoard')) return { PickupBoard: 'PickupBoard' };
       if (name.endsWith('pickup-voice-client')) return { PickupVoicePlayer: class { prepare() { return Promise.resolve(); } stop() {} dispose() {} activate() {} enabled() {} announce(code) { announcements.push(code); } } };
@@ -165,8 +167,50 @@ function station(env, onRead) {
 test('legacy native print station keeps healthy integrity claim/print/ACK without duplicate output', async () => {
   const env = environment(); env.printer(async () => ({ ok: true })); const ledger = station(env); await env.flush(); env.readyAll(); await env.flush();
   ledger.pending(); await env.advance(61_000); assert.equal(env.prints.length, 1); assert.deepEqual(ledger.transitions, ['printing', 'printed']);
+  assert.match(env.find('span').props.children, /印刷済み/);
+  await env.advance(4000); assert.equal(env.find('span'), null, 'success expires');
   for (const channel of env.channels.values()) channel.emit('order.updated', {}); await env.flush(); await env.advance(65_000);
   assert.equal(env.prints.length, 1); env.unmount();
+});
+
+test('dismissed printer outage stays quiet until the next successful check, including an empty queue', async () => {
+  const env = environment(); env.printer(async () => ({ ok: true }));
+  let status = 503;
+  env.request(url => url.includes('realtime-config') ? config() : Response.json({
+    selectedStoreId: 'store-a', printerSettings: { enabled: true, kitchenEnabled: true, kitchenPrinter: {}, brandKitchenPrinters: [] }, jobs: []
+  }, { status }));
+  env.mount(env.load(path.join(root, 'app/store/components/StorePrintStation.tsx')).StorePrintStation);
+  const check = async code => { status = code; env.window.dispatchEvent(new Event('focus')); await env.flush(); };
+  await env.flush();
+  assert.match(env.find('span').props.children, /確認に失敗/);
+  env.find('button').props.onClick(); await env.flush();
+  await check(503); assert.equal(env.find('span'), null);
+  await check(200); await check(503); assert.match(env.find('span').props.children, /確認に失敗/);
+  await check(200); assert.equal(env.find('span'), null);
+  await check(503); env.find('button').props.onClick(); await env.flush();
+  await check(403); assert.match(env.find('span').props.children, /権限/);
+  const calls = env.calls.length;
+  env.find('button').props.onClick(); await env.flush(); await check(200);
+  assert.equal(env.calls.length, calls, 'dismissal cannot restart denied checks');
+  assert.equal(env.prints.length, 0);
+  env.unmount();
+});
+
+for (const result of ['printed', 'failed', 'unknown']) test(`closing print progress preserves native ${result} result`, async () => {
+  const env = environment(); let finish;
+  env.printer(() => new Promise((resolve, reject) => {
+    finish = () => result === 'unknown' ? reject(new Error('no ACK')) : resolve({ ok: result === 'printed' });
+  }));
+  const ledger = station(env); await env.flush();
+  ledger.pending(); env.window.dispatchEvent(new Event('focus')); await env.flush();
+  env.find('button').props.onClick(); await env.flush();
+  assert.equal(env.find('span'), null);
+  finish(); await env.flush();
+  assert.deepEqual(ledger.transitions, result === 'unknown' ? ['printing'] : ['printing', result]);
+  assert.equal(env.prints.length, 1);
+  if (result === 'printed') assert.equal(env.find('span'), null);
+  else assert.match(env.find('span').props.children, /失敗|結果を確認/);
+  env.unmount();
 });
 
 test('native physical print longer than read timeout is not aborted or claimed twice', async () => {

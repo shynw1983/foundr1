@@ -8,7 +8,7 @@
   gap: 6px 14px;
   width: min(1120px, calc(100% - 24px));
   margin: 10px auto;
-  padding: 9px 12px;
+  padding: 9px 50px 9px 12px;
   border: 1px solid var(--store-warning-border, #ddc899);
   border-radius: 9px;
   background: var(--store-warning-soft, #fffaf0);
@@ -30,6 +30,38 @@
   cursor: pointer;
 }
 .bannerOpen > svg { flex: 0 0 auto; }
+.banner .dismiss { position: absolute; top: 5px; right: 4px; }
+@media (min-width: 761px) {
+  .banner .dismiss { top: 50%; transform: translateY(-50%); }
+}
+.dismiss {
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.dismiss:is(:hover, :focus-visible) { background: color-mix(in srgb, currentColor 10%, transparent); }
+.shortcut { display: flex; justify-content: center; margin: 4px 8px; }
+.shortcut button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: 18px;
+  border: 1px solid var(--line);
+  background: var(--store-panel, white);
+  color: var(--store-primary-text, var(--green));
+  font-size: 12px;
+  cursor: pointer;
+}
+.shortcut .warning { color: var(--store-danger, #9b352a); }
 .bannerOpen > svg:last-child { margin-left: auto; }
 .bannerOpen span { min-width: 0; }
 .bannerOpen strong { display: block; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
@@ -53,7 +85,23 @@
 .bannerActions button:disabled { border-color: transparent; opacity: .65; cursor: default; }
 .bannerNotice { flex-basis: 100%; font-size: 11px; }
 .banner button:focus-visible { outline: 2px solid var(--green, #173f35); outline-offset: 3px; }
-.dock { max-height: calc(100dvh - 24px); }
+.dock { max-height: calc(100dvh - 24px); grid-template-columns: minmax(0, 1fr); }
+.dockHeader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding-right: 3px;
+  background: var(--store-primary, #173f35);
+  color: var(--store-on-primary, white);
+}
+.dockHeader .dismiss { border-left: 1px solid color-mix(in srgb, currentColor 25%, transparent); border-radius: 0; }
+.dockHeader button:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+.dockHeader :global(.store-menu-sync-dock-head) { min-width: 0; padding-right: 7px; }
+:global(.store-print-station-status) ~ .dock {
+  bottom: calc(80px + env(safe-area-inset-bottom));
+  max-height: calc(100dvh - 92px - env(safe-area-inset-bottom));
+  overflow-y: auto;
+}
 .dock :global(.store-menu-sync-dock-body) { max-height: min(52dvh, 560px); }
 .detailToolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
 .detailToolbar p { flex: 1 1 220px; margin: 0; color: var(--muted, #66706c); font-size: 11px; line-height: 1.5; }
@@ -65,7 +113,9 @@
 .targetLabels { color: var(--muted, #66706c); font-size: 10px; overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .banner { top: 4px; width: calc(100% - 16px); margin: 8px auto; padding: 8px 10px; gap: 7px; }
-  .bannerOpen { flex-basis: 100%; }
+  .bannerOpen { flex-basis: calc(100% - 38px); margin-right: 38px; }
+  .banner:not(.compactBanner) .bannerOpen > svg { align-self: flex-start; }
+  .banner:not(.compactBanner) .dismiss { top: 1px; }
   .bannerActions { width: 100%; }
   .bannerActions button { min-height: 34px; }
   .dock :global(.store-menu-sync-dock-body) { max-height: 44dvh; }
@@ -77,10 +127,11 @@
 /* Reserve the measured banner height only on sibling Store surfaces. Native
    full-screen sheets and unrelated OS/customer displays keep their own sizes. */
 @media (min-width: 761px) {
-  .banner ~ :global(.store-orders-page) { height: calc(100dvh - var(--store-inventory-sync-attention-space, 0px)); }
+  :is(.banner, .shortcut) ~ :global(.store-orders-page) { height: calc(100dvh - var(--store-inventory-sync-attention-space, 0px)); }
 }
-.compactBanner { top: 0; margin: 4px auto; padding: 5px 10px; }
-.compactBanner .bannerOpen { flex-basis: auto; padding: 0; }
+.compactBanner { top: 0; margin: 4px auto; padding: 5px 46px 5px 10px; min-height: 42px; }
+.compactBanner .dismiss { top: 0; transform: none; }
+.compactBanner .bannerOpen { flex-basis: auto; padding: 0; margin: 0; }
 .compactBanner .bannerOpen small, .compactBanner .bannerActions { display: none; }
 .compactBanner .bannerOpen strong { font-size: 12px; }
 .compactDock { display: none; }

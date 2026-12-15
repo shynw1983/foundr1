@@ -1,0 +1,24 @@
+.notice:global(.store-print-station-status) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 3px 3px 12px;
+  max-width: min(340px, calc(100vw - 28px));
+  bottom: calc(14px + env(safe-area-inset-bottom));
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+.notice button {
+  flex: 0 0 40px;
+  display: grid;
+  place-items: center;
+  height: 40px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.notice button:is(:hover, :focus-visible) { background: var(--surface-muted, #f1f5f9); }

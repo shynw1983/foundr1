@@ -1,11 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { useOsTranslation } from "../../os/components/OsTranslationProvider";
+import { noticeScope, readDismissals, saveDismissals } from "./store-notice-dismissal";
+import styles from "./StorePrintStation.module.css";
 import { getKitchenPrinterForBrand, hasPosPrinterDestination, printWithAndroidBridge, resolvePosKitchenTicketTemplate, type PosPrintPayload, type PosPrinterSettings } from "../../../lib/pos-printer";
 import { createStoreFallbackPoller, rememberStoreBusinessHours } from "../../../lib/store-polling-client";
 import { bindStoreRealtimeChannels } from "../../../lib/store-realtime-refresh";
 import { createReadError } from "../../../components/useReadRequest";
-import { getStoredStoreSelection } from "./store-selection";
+import { getStoredStoreSelection, storeSelectionEventName } from "./store-selection";
 
 type PrintJob = {
   taskId: string;
@@ -82,9 +86,46 @@ function createKitchenPayload(job: PrintJob, settings: PosPrinterSettings): PosP
   };
 }
 
-export function StorePrintStation() {
-  const [status, setStatus] = useState("");
+type PrintNotice =
+  | { kind: "check"; scope: string }
+  | { kind: "denied"; scope: string }
+  | { kind: "unknown"; scope: string; code: string }
+  | { kind: "printing" | "printed" | "failed"; scope: string; taskId: string; code: string; copy: number; copies: number };
+
+function printMessage(notice: PrintNotice, language: string) {
+  const text = (ja: string, cn: string, tw: string) => language === "zh-Hans" ? cn : language === "zh-Hant" ? tw : ja;
+  if (notice.kind === "denied") return text("厨房印刷の権限・ログインを確認してください。", "请检查厨房打印权限和登录状态。", "請檢查廚房列印權限和登入狀態。");
+  if (notice.kind === "check") return text("厨房印刷の確認に失敗しました。", "厨房打印状态检查失败。", "廚房列印狀態檢查失敗。");
+  if (notice.kind === "unknown") return text(`厨房印刷の結果を確認してください ${notice.code}`, `请核实厨房打印结果 ${notice.code}`, `請核實廚房列印結果 ${notice.code}`);
+  const { code, copy, copies } = notice;
+  if (notice.kind === "printing") return text(`厨房印刷中 ${code}（${copy}/${copies}枚）`, `厨房打印中 ${code}（${copy}/${copies} 张）`, `廚房列印中 ${code}（${copy}/${copies} 張）`);
+  if (notice.kind === "printed") return text(`厨房印刷済み ${code}（${copies}枚）`, `厨房已打印 ${code}（${copies} 张）`, `廚房已列印 ${code}（${copies} 張）`);
+  return text(`厨房印刷失敗 ${code}`, `厨房打印失败 ${code}`, `廚房列印失敗 ${code}`);
+}
+
+export function StorePrintStation({ employeeId = "" }: { employeeId?: string } = {}) {
+  const { language } = useOsTranslation();
+  const [status, setStatus] = useState<PrintNotice | null>(null);
   const busyRef = useRef(false);
+  const hiddenCheck = useRef("");
+  const hiddenTask = useRef("");
+
+  useEffect(() => {
+    if (status?.kind !== "printed") return;
+    const timer = window.setTimeout(() => setStatus(current => current === status ? null : current), 4000);
+    return () => window.clearTimeout(timer);
+  }, [status]);
+
+  function dismiss() {
+    if (!status) return;
+    if (status.kind === "check") {
+      hiddenCheck.current = status.scope;
+      saveDismissals(status.scope, new Set([status.kind]));
+    } else if (status.kind === "printing") {
+      hiddenTask.current = status.taskId;
+    }
+    setStatus(null);
+  }
 
   useEffect(() => {
     let active = true;
@@ -93,9 +134,17 @@ export function StorePrintStation() {
     const configController = new AbortController();
     let printingConfigured: boolean | null = null;
 
+    const scopeFor = (storeId: string) => noticeScope("print", employeeId, storeId);
+    const clearOldStore = () => {
+      const scope = scopeFor(getStoredStoreSelection());
+      setStatus(current => current?.scope === scope ? current : null);
+    };
+    clearOldStore();
+    window.addEventListener(storeSelectionEventName, clearOldStore);
     const deny = () => {
       active = false; configController.abort(); unbindRealtime?.(); pusher?.disconnect();
-      poller.stop(); setStatus("厨房印刷の確認に失敗しました。");
+      poller.stop();
+      setStatus({ kind: "denied", scope: scopeFor(getStoredStoreSelection()) });
     };
 
     async function updatePrintStatus(storeId: string, taskId: string, printStatus: "printing" | "printed" | "failed") {
@@ -110,9 +159,11 @@ export function StorePrintStation() {
 
     async function poll() {
       if (!active || busyRef.current || document.visibilityState !== "visible" || !hasAndroidPrinterBridge()) return;
+      const storeId = getStoredStoreSelection();
+      const scope = scopeFor(storeId);
+      let currentJob: PrintJob | undefined;
       busyRef.current = true;
       try {
-        const storeId = getStoredStoreSelection();
         const params = new URLSearchParams();
         if (storeId) params.set("storeId", storeId);
         const response = await fetch(`/api/store/print-station${params.size ? `?${params.toString()}` : ""}`, { cache: "no-store" });
@@ -134,35 +185,47 @@ export function StorePrintStation() {
           )
         );
         printingConfigured = hasConfiguredKitchenPrinter;
-        if (!hasConfiguredKitchenPrinter) {
-          setStatus("");
-          return;
-        }
+        // A good queue read ends this outage, even if no ticket is waiting.
+        // It cannot confirm the outcome of an earlier physical print.
+        if (hiddenCheck.current === scope) hiddenCheck.current = "";
+        if (readDismissals(scope).has("check")) saveDismissals(scope, new Set());
+        setStatus(current => current?.scope === scope && current.kind === "check" ? null : current);
+        if (!hasConfiguredKitchenPrinter) return;
         for (const job of body.jobs ?? []) {
           if (!active) return;
           const payload = createKitchenPayload(job, body.printerSettings);
-          if (!payload) {
-            setStatus("");
-            return;
-          }
+          if (!payload) return;
+          currentJob = job;
           const claimed = await updatePrintStatus(body.selectedStoreId, job.taskId, "printing");
           if (!claimed) continue;
           const copies = body.printerSettings.kitchenCopies;
+          const report = (kind: "printing" | "printed" | "failed", copy: number) => {
+            if (!active || storeId !== getStoredStoreSelection()) return;
+            if (hiddenTask.current === job.taskId && kind !== "failed") return;
+            setStatus({ kind, scope, taskId: job.taskId, code: job.pickupCode, copy, copies });
+          };
           let result: Awaited<ReturnType<typeof printWithAndroidBridge>> = { ok: true };
           for (let copy = 1; copy <= copies; copy += 1) {
-            setStatus(`厨房印刷中 ${job.pickupCode}（${copy}/${copies}枚）`);
+            report("printing", copy);
             result = await printWithAndroidBridge(payload);
             if (!result.ok) break;
             if (copy < copies) await waitForPrinterBuffer(3000);
           }
           await updatePrintStatus(body.selectedStoreId, job.taskId, result.ok ? "printed" : "failed");
-          setStatus(result.ok ? `厨房印刷済み ${job.pickupCode}（${copies}枚）` : `厨房印刷失敗 ${job.pickupCode}`);
+          report(result.ok ? "printed" : "failed", copies);
+          hiddenTask.current = "";
           if (result.ok) await waitForPrinterBuffer(3000);
         }
       } catch (error) {
-        if (active) setStatus("厨房印刷の確認に失敗しました。");
+        if (active && storeId === getStoredStoreSelection()) {
+          if (currentJob) setStatus({ kind: "unknown", scope, code: currentJob.pickupCode });
+          else if (hiddenCheck.current !== scope && !readDismissals(scope).has("check")) {
+            setStatus({ kind: "check", scope });
+          }
+        }
         throw error;
       } finally {
+        hiddenTask.current = "";
         busyRef.current = false;
       }
     }
@@ -193,12 +256,18 @@ export function StorePrintStation() {
       .catch(() => undefined);
     return () => {
       active = false;
+      window.removeEventListener(storeSelectionEventName, clearOldStore);
       configController.abort();
       poller.stop();
       unbindRealtime?.();
       pusher?.disconnect();
     };
-  }, []);
+  }, [employeeId]);
 
-  return status ? <div className="store-print-station-status" aria-live="polite">{status}</div> : null;
+  if (!status) return null;
+  const close = language === "zh-Hans" ? "关闭厨房打印提示" : language === "zh-Hant" ? "關閉廚房列印提示" : "厨房印刷の通知を閉じる";
+  return <div className={`store-print-station-status ${styles.notice}`} data-i18n-ignore>
+    <span role="status" aria-live="polite">{printMessage(status, language)}</span>
+    <button type="button" onClick={dismiss} aria-label={close} title={close}><X size={18} aria-hidden="true" /></button>
+  </div>;
 }
