@@ -15561,6 +15561,45 @@ body :where(
   font-weight: 950;
 }
 
+.store-pos-cashless-close {
+  display: grid;
+  flex: 1 1 100%;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.store-pos-cashless-close-head,
+.store-pos-cashless-close-total {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.store-pos-cashless-close-head {
+  justify-content: space-between;
+}
+
+.store-pos-cashless-close h4,
+.store-pos-cashless-close p {
+  margin: 0;
+}
+
+.store-pos-cashless-close time,
+.store-pos-cashless-close small,
+.store-pos-cashless-close p {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.store-pos-cashless-close input {
+  width: 100%;
+}
+
 .store-pos-product-head {
   display: flex;
   align-items: center;

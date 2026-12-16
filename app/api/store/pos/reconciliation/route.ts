@@ -461,6 +461,23 @@ async function getPaymentTotals(storeId: string, businessDate: string) {
   `;
 }
 
+async function getClosingCashlessTotals(storeId: string, businessDate: string | undefined) {
+  if (!businessDate) return null;
+  // Compare counter payments, including table orders settled at the POS, on the open register's business date.
+  const [row] = await sql`
+    select count(*)::int as count, coalesce(sum(orders.amount), 0)::int as amount
+    from store_customer_orders orders
+    left join pos_cash_sessions on pos_cash_sessions.id = orders.pos_cash_session_id
+    where orders.store_id::text = ${storeId}
+      and orders.order_source in ('store_pos', 'table_qr')
+      and orders.payment_provider in ('cashless', 'card', 'qr')
+      and orders.payment_status in ('paid', 'partial_refunded')
+      and orders.status <> 'cancelled'
+      and coalesce(pos_cash_sessions.business_date, (coalesce(orders.paid_at, orders.created_at) at time zone 'Asia/Tokyo')::date) = ${businessDate}
+  `;
+  return { businessDate, count: Number(row.count), amount: Number(row.amount) };
+}
+
 export async function GET(request: Request) {
   const session = await requireOsSession();
   if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -477,12 +494,13 @@ export async function GET(request: Request) {
     getSessions(selectedStoreId, businessDate),
     getPreviousClosedSession(selectedStoreId, businessDate)
   ]);
-  const [movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, activeCashResponsibleEmployees] = await Promise.all([
+  const [movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, closingCashlessTotals, activeCashResponsibleEmployees] = await Promise.all([
     getMovements(selectedStoreId, businessDate),
     getOrders(selectedStoreId, businessDate),
     getOrderCorrections(selectedStoreId, businessDate),
     canCorrectCashSession ? getCashSessionCorrections(selectedStoreId, businessDate) : Promise.resolve([]),
     getPaymentTotals(selectedStoreId, businessDate),
+    getClosingCashlessTotals(selectedStoreId, activeSession?.businessDate),
     getActiveCashResponsibleEmployees(selectedStoreId, activeSession?.businessDate ?? businessDate)
   ]);
   const totals = sessions.reduce((sum, item) => ({
@@ -508,6 +526,7 @@ export async function GET(request: Request) {
     orderCorrections,
     cashSessionCorrections,
     paymentTotals,
+    closingCashlessTotals,
     activeCashResponsibleEmployees,
     totals
   });
@@ -904,12 +923,13 @@ export async function POST(request: Request) {
     getSessions(storeFilter, businessDate),
     getPreviousClosedSession(storeFilter, businessDate)
   ]);
-  const [movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, activeCashResponsibleEmployees] = await Promise.all([
+  const [movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, closingCashlessTotals, activeCashResponsibleEmployees] = await Promise.all([
     getMovements(storeFilter, businessDate),
     getOrders(storeFilter, businessDate),
     getOrderCorrections(storeFilter, businessDate),
     canCorrectCashSession ? getCashSessionCorrections(storeFilter, businessDate) : Promise.resolve([]),
     getPaymentTotals(storeFilter, businessDate),
+    getClosingCashlessTotals(storeFilter, activeSession?.businessDate),
     getActiveCashResponsibleEmployees(storeFilter, activeSession?.businessDate ?? businessDate)
   ]);
   const totals = sessions.reduce((sum, item) => ({
@@ -922,5 +942,5 @@ export async function POST(request: Request) {
     cashOut: sum.cashOut + item.cashOut
   }), { openingAmount: 0, expectedCashAmount: 0, countedCashAmount: 0, differenceAmount: 0, cashSales: 0, cashIn: 0, cashOut: 0 });
   await publishStoreOperationalEvent(storeFilter, "pos.reconciliation.updated").catch(() => undefined);
-  return Response.json({ ok: true, selectedStoreId: storeFilter, businessDate, businessState, activeSession, previousClosedSession, sessions, movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, activeCashResponsibleEmployees, totals });
+  return Response.json({ ok: true, selectedStoreId: storeFilter, businessDate, businessState, activeSession, previousClosedSession, sessions, movements, orders, orderCorrections, cashSessionCorrections, paymentTotals, closingCashlessTotals, activeCashResponsibleEmployees, totals });
 }

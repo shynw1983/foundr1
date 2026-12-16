@@ -51,6 +51,7 @@ try {
     { paymentMethod: 'cash', count: 1, amount: 815 },
     { paymentMethod: 'cashless', count: 3, amount: 2445 }
   ]);
+  assert.deepEqual(daily.closingCashlessTotals, { businessDate: date, count: 3, amount: 2445 });
   assert.equal(daily.totals.cashSales, 815);
   assert.equal(daily.totals.expectedCashAmount, 10815);
   const { orderId } = sales[0];
@@ -72,6 +73,28 @@ try {
   assert.equal(savedTable.payment_status, 'paid');
   assert.equal(savedTable.payment_provider, 'cashless');
   assert.equal(savedTable.customer_summary.paymentMethod, 'cashless');
+  // Legacy payment methods, partial/full refunds, unpaid and non-counter orders.
+  await db.query(`insert into store_customer_orders
+    (store_id,pos_cash_session_id,order_source,pickup_code,pickup_date,pickup_time,status,payment_status,payment_provider,amount)
+    values
+      ($1,$3,'store_pos','H1',current_date,'12:00','completed','partial_refunded','card',700),
+      ($1,$3,'store_pos','H2',current_date,'12:00','completed','paid','qr',500),
+      ($1,$3,'table_qr','H3',current_date,'12:00','ready','unpaid','card',500),
+      ($1,$3,'store_pos','H4',current_date,'12:00','cancelled','refunded','qr',500),
+      ($1,null,'web','H5',current_date,'12:00','completed','paid','card',500),
+      ($1,$3,'store_pos','H6',current_date,'12:00','completed','paid','other',500),
+      ($2,null,'store_pos','H7',current_date,'12:00','completed','paid','cashless',500)
+  `, [storeId, ids.other, ids.register]);
+  const path = '/api/store/pos/reconciliation?storeId=';
+  state.session = { ...session, role: 'store_terminal' };
+  const previousDay = (await db.query("select (current_date - 1)::text as day")).rows[0].day;
+  const terminalDay = await json(await recon.GET(f.request(path + storeId + '&date=' + previousDay)));
+  assert.equal(terminalDay.businessDate, previousDay);
+  assert.deepEqual(terminalDay.closingCashlessTotals, { businessDate: date, count: 5, amount: 3650 });
+  await json(await recon.GET(f.request(path + ids.other)), 403);
+  state.session = null;
+  await json(await recon.GET(f.request(path + storeId)), 401);
+  state.session = session;
   assert.equal(state.externalCalls, 0);
   console.log('PASS: store scope, offline, legacy input, receipts, replay, daily totals, cash drawer, history, external refund, table payment');
 } finally {

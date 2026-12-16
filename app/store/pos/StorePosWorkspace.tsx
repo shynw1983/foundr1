@@ -468,6 +468,7 @@ type PosReconciliation = {
   businessState: PosBusinessState | null;
   activeSession: PosCashSession | null;
   previousClosedSession: PosPreviousClosedSession | null;
+  closingCashlessTotals?: { businessDate: string; count: number; amount: number } | null;
   sessions: PosCashSession[];
   movements: PosCashMovement[];
   activeCashResponsibleEmployees: PosCashResponsibleEmployee[];
@@ -965,6 +966,12 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const [cashCountedBreakdown, setCashCountedBreakdown] = useState(() => createCashBreakdownInput());
   const [cashZeroConfirmed, setCashZeroConfirmed] = useState(false);
   const [cashClosingNote, setCashClosingNote] = useState("");
+  const [cashlessTerminalTotal, setCashlessTerminalTotal] = useState("");
+  const closingCashless = reconciliation.closingCashlessTotals;
+  const terminalTotalInput = cashlessTerminalTotal.normalize("NFKC").replace(/[￥¥円,\s]/g, "").replace(/^−/, "-");
+  const terminalTotal = Number(terminalTotalInput);
+  const terminalTotalValid = /^-?\d+$/.test(terminalTotalInput) && Number.isSafeInteger(terminalTotal);
+  const cashlessDifference = closingCashless && terminalTotalValid ? terminalTotal - closingCashless.amount : null;
   const [cashClosingResponsibleEmployeeId, setCashClosingResponsibleEmployeeId] = useState("");
   const [cashSaving, setCashSaving] = useState(false);
   const [cashActionError, setCashActionError] = useState("");
@@ -975,6 +982,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     setCashZeroConfirmed(false);
     setCashCountedBreakdown(createCashBreakdownInput());
     setCashClosingNote("");
+    setCashlessTerminalTotal("");
   }, [cashDialog, selectedStoreId, reconciliation.activeSession?.id]);
   const [transactionDialogOpen, setTransactionDialogOpen] = useState(false);
   const [transactions, setTransactions] = useState<PosTransaction[]>([]);
@@ -1025,6 +1033,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     const nextReconciliation = {
       businessDate: body.businessDate ?? "", businessState: body.businessState ?? null,
       activeSession: body.activeSession ?? null, previousClosedSession: body.previousClosedSession ?? null,
+      closingCashlessTotals: body.closingCashlessTotals ?? null,
       sessions: body.sessions ?? [], movements: body.movements ?? [],
       activeCashResponsibleEmployees: body.activeCashResponsibleEmployees ?? []
     };
@@ -3163,6 +3172,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         businessState: body.businessState ?? reconciliation.businessState,
         activeSession: body.activeSession ?? null,
         previousClosedSession: body.previousClosedSession ?? reconciliation.previousClosedSession,
+        closingCashlessTotals: body.closingCashlessTotals ?? null,
         sessions: body.sessions ?? [],
         movements: body.movements ?? [],
         activeCashResponsibleEmployees: body.activeCashResponsibleEmployees ?? reconciliation.activeCashResponsibleEmployees
@@ -4774,6 +4784,41 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                     </label>
                   ) : null}
                 </div>
+                <section className="store-pos-cashless-close" data-i18n-ignore aria-labelledby="store-pos-cashless-close-title">
+                  <div className="store-pos-cashless-close-head">
+                    <h4 id="store-pos-cashless-close-title">{t("キャッシュレス照合")}</h4>
+                    {closingCashless ? <time dateTime={closingCashless.businessDate}>{closingCashless.businessDate}</time> : null}
+                  </div>
+                  {closingCashless ? (
+                    <>
+                      <div className="store-pos-cashless-close-total">
+                        <span>{t("POS集計（返金反映後）")}</span>
+                        <strong>{formatYen(closingCashless.amount)}</strong>
+                        <small>{t("注文 {count} 件", { count: closingCashless.count })}</small>
+                      </div>
+                      <label>
+                        <span>{posSettings.externalPaymentTerminalBrand} {t("端末日計（円・任意）")}</span>
+                        <input
+                          inputMode="numeric"
+                          maxLength={24}
+                          value={cashlessTerminalTotal}
+                          onChange={(event) => setCashlessTerminalTotal(event.target.value)}
+                          aria-describedby="store-pos-cashless-close-result"
+                          aria-invalid={cashlessTerminalTotal.trim() !== "" && !terminalTotalValid}
+                        />
+                      </label>
+                      <p id="store-pos-cashless-close-result" role="status">
+                        {cashlessDifference === 0
+                          ? t("端末日計と一致")
+                          : cashlessDifference !== null
+                            ? `${t("差額（端末 − POS）")} ${cashlessDifference > 0 ? "+" : "−"}${formatYen(Math.abs(cashlessDifference))}`
+                            : cashlessTerminalTotal.trim()
+                              ? t("日計額を整数で入力してください。")
+                              : t("同じ営業日の端末日計を入力すると差額を確認できます。")}
+                      </p>
+                    </>
+                  ) : <p>{t("キャッシュレスの集計を取得できていません。")}</p>}
+                </section>
                 <label>
                   <span>締め責任者</span>
                   <select value={cashClosingResponsibleEmployeeId} onChange={(event) => setCashClosingResponsibleEmployeeId(event.target.value)}>

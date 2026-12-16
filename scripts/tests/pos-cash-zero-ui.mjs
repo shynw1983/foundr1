@@ -31,11 +31,12 @@ const digest = contents => createHash('sha256').update(contents).digest('hex');
 await writeFile(`${output}/${baseline ? 'baseline-' : ''}source-hashes.json`, JSON.stringify({ cwd: process.cwd(), bundleSha256: digest(bundle.outputFiles.find(file => file.path.endsWith('.js')).text), renderedCssSha256: digest(css), sources: Object.fromEntries(await Promise.all(['app/store/pos/page.tsx', 'app/globals.css', 'app/store/store-responsive.css', 'public/locales/os/zh-Hans.json', 'public/locales/os/zh-Hant.json', 'scripts/tests/pos-cash-zero-ui.mjs'].map(async path => [path, digest(await readFile(path))]))) }, null, 2) + '\n');
 if (process.env.POS_CASH_UI_SOURCE_ONLY) { stop(); process.exit(0); }
 const html = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>`;
-function createReconciliation({ expected = 0, responsible = true, sessionId = 'fixture-session-yesterday' } = {}) {
+function createReconciliation({ expected = 0, responsible = true, sessionId = 'fixture-session-yesterday', cashlessAmount = 2500 } = {}) {
   return {
     businessDate: '2026-10-19',
     businessState: { businessDate: '2026-10-19', status: 'before_open', statusLabel: '開店準備', detailLabel: '開店準備時間です。開始金額を確認してから POS 会計を開始してください。', openLabel: '11:00', closeLabel: '22:00', tone: 'off' },
     activeSession: { id: sessionId, businessDate: '2026-10-18', registerName: 'レジ A', status: 'open', openingAmount: 0, openingCashBreakdown: zeroBreakdown, expectedCashAmount: expected, countedCashAmount: null, countedCashBreakdown: {}, differenceAmount: null, cashSales: expected, cashIn: 0, cashOut: 0, openedByName: 'Fixture', openedAt: '2026-10-18T00:00:00.000Z', closedAt: '' },
+    closingCashlessTotals: { businessDate: '2026-10-18', count: cashlessAmount ? 2 : 0, amount: cashlessAmount },
     previousClosedSession: null, sessions: [], movements: [], activeCashResponsibleEmployees: responsible ? [manager] : []
   };
 }
@@ -56,12 +57,12 @@ const server = createServer(async (req, res) => {
     if (url.pathname === '/api/store/realtime-config') return send(res, { key: 'local-fixture', cluster: 'local-fixture', channels: ['private-cash-fixture'] });
     if (url.pathname === '/api/store/pos/customer-display') return send(res, { state: { status: 'advertising', weighingRevision: 0 }, customerDisplayMediaSettings: { weighing: { enabled: false } } });
     if (url.pathname === '/api/store/pos/reconciliation') {
-      if (req.method !== 'POST') { const storeId = url.searchParams.get('storeId') || stores[0].id; reads.push(storeId); return send(res, reconciliationByStore[storeId]); }
+      if (req.method !== 'POST') { const storeId = url.searchParams.get('storeId') || stores[0].id; reads.push(storeId); return send(res, { selectedStoreId: storeId, ...reconciliationByStore[storeId] }); }
       let raw = ''; for await (const part of req) raw += part;
       const body = JSON.parse(raw); posts.push(body);
       assert.equal(body.action, 'close', 'Only reconciliation closure is permitted');
       if (rejectClose) return send(res, { error: 'Fixture: 締め保存に失敗しました。' }, 503);
-      const next = { ...reconciliationByStore[body.storeId], activeSession: null };
+      const next = { selectedStoreId: body.storeId, ...reconciliationByStore[body.storeId], activeSession: null, closingCashlessTotals: null };
       reconciliationByStore[body.storeId] = next; return send(res, next);
     }
     if (url.pathname === '/api/store/pos') {
@@ -134,12 +135,26 @@ try {
       assert.equal(info.responsible, manager.id); assert.match(info.text, /現金が0円であることを確認しました/);
       assert.match(await page.$eval(`${closeForm} .store-pos-cash-blocked-reason`, element => element.textContent), /現金の枚数を入力するか、現金0円を確認してください/);
       const geometry = await layout(page), disabledBackground = await page.$eval(submit, element => getComputedStyle(element).backgroundColor); await page.screenshot({ path: `${output}/ja-${viewport.width}x${viewport.height}-unconfirmed.png`, fullPage: true });
+      const cashless = '.store-pos-cashless-close';
+      assert.match(await page.$eval(cashless, element => element.innerText), /2026-10-18[\s\S]*¥2,500[\s\S]*注文 2 件[\s\S]*PayCAS/);
+      const input = `${cashless} input`;
+      await page.type(input, '2500');
+      assert.match(await page.$eval(cashless, element => element.innerText), /端末日計と一致/);
       await confirmZero(page); await enabled(page, true); assert.notEqual(await page.$eval(submit, element => getComputedStyle(element).backgroundColor), disabledBackground, 'Disabled submission needs a visually distinct background'); await page.screenshot({ path: `${output}/ja-${viewport.width}x${viewport.height}-confirmed.png`, fullPage: true });
-      await page.click(submit); await page.waitForSelector(modal, { hidden: true }); assert.equal(posts.length, 1); assertZeroPayload(posts[0]); assert.equal(checkoutWrites, 0); assert.deepEqual(errors, []);
+      await page.locator(input).fill('2600');
+      assert.match(await page.$eval(cashless, element => element.innerText), /差額（端末 − POS） \+¥100/);
+      await enabled(page, true);
+      await page.click(submit); await page.waitForSelector(modal, { hidden: true }); assert.equal(posts.length, 1);
+      assert.deepEqual(Object.keys(posts[0]).sort(), ['action', 'closingResponsibleEmployeeId', 'countedBreakdown', 'note', 'storeId']); assertZeroPayload(posts[0]); assert.equal(checkoutWrites, 0); assert.deepEqual(errors, []);
       results.push({ name: `zero-close-${viewport.width}x${viewport.height}`, passed: true, viewport, geometry, request: posts[0] }); await context.close();
     }
     reset(); {
       const { page, context, errors } = await newPage(); await openClose(page); await confirmZero(page); await enabled(page, true);
+      const cashless = '.store-pos-cashless-close';
+      await updateReconciliation(page, { cashlessAmount: 0 });
+      assert.match(await page.$eval(cashless, element => element.innerText), /¥0[\s\S]*注文 0 件/);
+      await page.type(`${cashless} input`, '0');
+      assert.match(await page.$eval(cashless, element => element.innerText), /端末日計と一致/);
       rejectClose = true; await page.click(submit); await page.waitForSelector('.store-pos-notice'); await enabled(page, true);
       assert.match(await page.$eval('.store-pos-notice', element => element.textContent), /Fixture/); assert.equal(await page.$eval(confirm, input => input.checked), true); assertZeroPayload(posts[0]);
       await page.click(`${modal} .store-pos-cash-dialog-head button`); await page.waitForSelector(modal, { hidden: true }); await openClose(page); await enabled(page, false); assert.equal(await page.$eval(confirm, input => input.checked), false);
@@ -157,7 +172,7 @@ try {
       const { page, context, errors } = await newPage(); await openClose(page); await page.select(`${closeForm} .store-pos-denomination-grid label:nth-child(4) select`, '1'); await enabled(page, true);
       rejectClose = true; await page.click(submit); await page.waitForSelector('.store-pos-notice'); await enabled(page, true); assert.equal(await page.$eval(`${closeForm} .store-pos-denomination-grid label:nth-child(4) select`, select => select.value), '1'); assert.equal(Number(posts[0].countedBreakdown['1000']), 1);
       await page.select(`${closeForm} .store-pos-denomination-grid label:nth-child(4) select`, ''); await confirmZero(page); await enabled(page, false);
-      await page.type(`${closeForm} input:not([type=checkbox])`, 'Fixture 現金回収済み'); await enabled(page, true);
+      await page.type(`${closeForm} > label > input`, 'Fixture 現金回収済み'); await enabled(page, true);
       rejectClose = false; await page.click(submit); await page.waitForSelector(modal, { hidden: true }); assert.match(posts.at(-1).note, /現金回収/); assertZeroPayload(posts.at(-1)); assert.equal(checkoutWrites, 0); assert.deepEqual(errors, []);
       results.push({ name: 'positive-count-matches-and-discrepancy-requires-reason', passed: true, requests: posts }); await context.close();
     }
@@ -170,6 +185,7 @@ try {
       for (const source of ['現金が0円であることを確認しました', '現金の枚数を入力するか、現金0円を確認してください。']) {
         assert.ok(dictionaries[language][source]); assert.ok(text.includes(dictionaries[language][source])); assert.ok(!text.includes(source));
       }
+      assert.ok(text.includes(dictionaries[language]['キャッシュレス照合']));
       assert.ok(text.includes(dictionaries[language]['営業日 {date} のレジ締めです。実際の現金を確認してください。'].replace('{date}', '2026-10-18')), 'Closure header must use the active prior business date and translated UI copy');
       const geometry = await layout(page); await confirmZero(page); await enabled(page, true); assert.deepEqual(errors, []); await page.screenshot({ path: `${output}/${language}-zero-cash.png`, fullPage: true }); results.push({ name: `translated-${language}`, passed: true, geometry }); await context.close();
     }

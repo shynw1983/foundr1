@@ -34,6 +34,10 @@ const stubSources = {
         fixture.activeSession = null;
         return [];
       }
+      if (fixture.allowCloseWrite && /^update store_relay_stations set scale_session=null,/.test(text)) {
+        if (fixture.activeSession || values[0] !== "${storeId}") throw new Error("Relay cleanup requires the closed store session");
+        return [];
+      }
       if (!/^(select|with)\\b/i.test(text) || /\\b(insert|update|delete|alter|drop|truncate)\\b/i.test(text)) {
         throw new Error("A write was attempted by the read-only reconciliation fixture: " + text);
       }
@@ -43,6 +47,7 @@ const stubSources = {
         fixture.responsibleEmployeeQueries.push({ text, values });
         return [{ id: "00000000-0000-4000-8000-000000000001", name: "責任者", role: "manager", attendanceStatus: "manager" }];
       }
+      if (text.includes("from store_customer_orders orders")) return [{ count: 2, amount: 1350 }];
       if (text.includes('as "cashSales"')) return [{ cashSales: 0 }];
       if (text.includes('as "movementCount"')) return [{ cashIn: 0, cashOut: 0, movementCount: 0 }];
       if (text.includes("from pos_cash_sessions") && text.includes("pos_cash_sessions.status = 'open'")) {
@@ -54,6 +59,7 @@ const stubSources = {
     sql.transaction=async statements=>Promise.all(statements);
   `,
   loyalty: "export async function reverseLoyaltyForRefundedOrder() { throw new Error('Unexpected loyalty write'); }",
+  "store-relay-realtime": "export const publishStoreRelayWakeAfterResponse = () => {};",
   "order-realtime": `export async function publishStoreOperationalEvent(...args) { globalThis.${fixtureKey}.events.push(args); }`,
   "sales-orders": "export async function syncWebReservationToSalesOrder() { throw new Error('Unexpected sales write'); }",
   "store-business-hours": `export const getStoreCashBusinessDayState = () => ({ businessDate: "${currentDate}", status: "before_open", detailLabel: "開店準備時間です。" });`,
@@ -75,7 +81,7 @@ try {
     plugins: [{
       name: "isolated-reconciliation-fixtures",
       setup(builder) {
-        builder.onResolve({ filter: /(?:^|\/)(api-auth|db|loyalty|order-realtime|sales-orders|store-business-hours|store-order-access|pos-operator-access|pos-operator-credentials)$/ }, (args) => ({
+        builder.onResolve({ filter: /(?:^|\/)(api-auth|db|loyalty|order-realtime|sales-orders|store-business-hours|store-order-access|store-relay-realtime|pos-operator-access|pos-operator-credentials)$/ }, (args) => ({
           path: args.path.split("/").at(-1), namespace: "cash-fixture"
         }));
         builder.onLoad({ filter: /.*/, namespace: "cash-fixture" }, ({ path }) => ({ contents: stubSources[path], loader: "js" }));
@@ -113,6 +119,11 @@ try {
     const body = await response.json();
     assert.equal(body.businessDate, scenario.reportDate || currentDate, `${scenario.name}: report date is preserved`);
     assert.equal(body.activeSession?.businessDate ?? null, scenario.activeSession?.businessDate ?? null, scenario.name);
+    assert.deepEqual(body.closingCashlessTotals, scenario.activeSession
+      ? { businessDate: scenario.activeSession.businessDate, amount: 1350, count: 2 }
+      : null, scenario.name);
+    assert.deepEqual(fixture.queries.filter(query => query.text.includes("from store_customer_orders orders")).map(query => query.values),
+      scenario.activeSession ? [[storeId, scenario.activeSession.businessDate]] : [], scenario.name);
     assert.equal(fixture.responsibleEmployeeQueries.length, 1, `${scenario.name}: one candidate query`);
     const queriedDates = fixture.responsibleEmployeeQueries[0].values.filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value)));
     assert.equal(queriedDates.length, 3, `${scenario.name}: punch range and shift date are checked`);
@@ -156,6 +167,7 @@ try {
     if (scenario.expectedStatus === 200) {
       assert.equal(body.ok, true, scenario.name);
       assert.equal(body.activeSession, null, `${scenario.name}: no open session after close`);
+      assert.equal(body.closingCashlessTotals, null, scenario.name);
       assert.equal(fixture.closeWrites.length, 1, `${scenario.name}: exactly one in-memory close update`);
       const { text, values } = fixture.closeWrites[0];
       assert.match(text, /expected_cash_amount = \?, counted_cash_amount = \?, counted_cash_breakdown = \?, difference_amount = \?, closing_note = \?, closed_by = \?/);
