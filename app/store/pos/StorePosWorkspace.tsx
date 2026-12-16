@@ -2,6 +2,7 @@
 
 import { posCampaignRulesForOrderType } from "../../../lib/pos-discount-campaigns";
 
+import { getPosPaymentLabel, posPaymentMethodsForStore, type PosPaymentMethod } from "../../../lib/pos-payment-methods";
 import { getPosPaymentRoundingAmount, normalizePosPaymentRounding, type PosPaymentRounding } from "../../../lib/pos-payment-rounding";
 import { usePosDailySummary } from "./usePosDailySummary";
 import { createReadError } from "../../../components/useReadRequest";
@@ -472,12 +473,7 @@ type PosReconciliation = {
   activeCashResponsibleEmployees: PosCashResponsibleEmployee[];
 };
 
-const paymentOptions = [
-  { value: "cash", label: "現金", icon: Banknote },
-  { value: "card", label: "カード", icon: CreditCard },
-  { value: "qr", label: "QRコード決済", icon: ScanLine },
-  { value: "other", label: "その他", icon: ShoppingCart }
-];
+const paymentIcons = { cash: Banknote, cashless: CreditCard, card: CreditCard, qr: ScanLine, other: ShoppingCart };
 
 function getCouponDiscountAmount(coupon: PosCoupon | undefined, amount: number, exchangeEligibleAmounts: number[] = []) {
   if (!coupon) return 0;
@@ -641,10 +637,6 @@ function createCashBreakdownInput() {
 
 function formatDenominationLabel(value: number) {
   return value >= 1000 ? `¥${value.toLocaleString("ja-JP")}` : `¥${value}`;
-}
-
-function getPaymentLabel(value: string) {
-  return paymentOptions.find((option) => option.value === value)?.label ?? value;
 }
 
 function getOrderTypeLabel(value = "") {
@@ -910,7 +902,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const sharedCounterMenu = posSettings.counterMenuPolicy.sharedMenuForTakeout;
   const sharedTakeout = sharedCounterMenu && orderType === "takeout";
   const {items,categories,optionGroups} = useLocalMenu ? dineInMenu ?? (sharedCounterMenu ? emptyPosMenu : brandMenu) : brandMenu;
-  const [paymentMethod, setPaymentMethod] = useState("cash");
+  const paymentMethods = posPaymentMethodsForStore(selectedStoreId);
+  const [paymentMethod, setPaymentMethod] = useState<PosPaymentMethod>("cash");
   const [cashTenderedAmount, setCashTenderedAmount] = useState("");
   const [memberLookupInput, setMemberLookupInput] = useState("");
   const [selectedMember, setSelectedMember] = useState<PosMember | null>(null);
@@ -1141,6 +1134,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         return current;
       });
     }
+    if (responseStoreId !== selectedStoreIdRef.current) setPaymentMethod("cash");
     setSelectedStoreId(responseStoreId);
     if (responseStoreId && !debugMode) setStoredStoreSelection(responseStoreId);
     if (loadedOnline && !debugMode) {
@@ -1870,11 +1864,9 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   }
 
   function getPaymentDisplayLabel(value: string) {
-    if (value === "cash") return "現金";
     if (value === "card") return posSettings.externalPaymentTerminalBrand || "外部決済端末";
     if (value === "qr") return t("QRコード決済");
-    if (value === "other") return "その他";
-    return value || "-";
+    return getPosPaymentLabel(value);
   }
 
   function getMemberDisplayName(member: PosMember | null, language = getCustomerDisplayLanguage(member)) {
@@ -4174,21 +4166,26 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           <div className="store-pos-simple-payment-view" hidden={simpleMode && (!simplePaymentOpen || simpleCheckoutComplete)}>
           {simpleMode && sharedCounterMenu && !selectedTableCheckout && visibleOrderTypeOptions.length > 1 ? renderOrderTypeSelector("payment") : null}
 
-          <div className={simpleMode ? `store-pos-payment-grid ${checkoutStyles.simplePayment}` : "store-pos-payment-grid"} id="store-pos-payment-section" ref={checkoutSectionRef}>
-            {paymentOptions.map((option) => {
-              const Icon = option.icon;
+          <div
+            className={`store-pos-payment-grid ${simpleMode ? checkoutStyles.simplePayment : ""} ${paymentMethods.length === 2 ? checkoutStyles.twoPayments : ""}`}
+            id="store-pos-payment-section"
+            ref={checkoutSectionRef}
+          >
+            {paymentMethods.map((method) => {
+              const Icon = paymentIcons[method];
+              const label = t(getPosPaymentLabel(method));
               return (
                 <button
-                  key={option.value}
-                  className={paymentMethod === option.value ? "is-active" : ""}
+                  key={method}
+                  className={paymentMethod === method ? "is-active" : ""}
                   type="button"
-                  aria-pressed={paymentMethod === option.value}
-                  disabled={saving || (offlineCheckoutOnly && option.value !== "cash")}
-                  onClick={() => setPaymentMethod(option.value)}
-                  title={offlineCheckoutOnly && option.value !== "cash" ? "オフライン中は現金のみ利用できます" : undefined}
+                  aria-pressed={paymentMethod === method}
+                  disabled={saving || (offlineCheckoutOnly && method !== "cash")}
+                  onClick={() => setPaymentMethod(method)}
+                  title={offlineCheckoutOnly && method !== "cash" ? "オフライン中は現金のみ利用できます" : undefined}
                 >
                   <Icon size={18} aria-hidden="true" />
-                  <span>{option.value === "card" ? `${t(option.label)} · ${getPaymentDisplayLabel(option.value)}` : t(option.label)}</span>
+                  <span>{method === "card" ? `${label} · ${getPaymentDisplayLabel(method)}` : label}</span>
                 </button>
               );
             })}
@@ -4196,7 +4193,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
 
           {paymentMethod !== "cash" ? (
             <div className={simpleMode ? `store-pos-external-payment ${checkoutStyles.simpleExternalPayment}` : "store-pos-external-payment"}>
-              <span>{getPaymentDisplayLabel(paymentMethod)}</span>
+              <span>{paymentMethod === "cashless" && posSettings.externalPaymentTerminalBrand || getPaymentDisplayLabel(paymentMethod)}</span>
               <strong>{debugMode ? t("支払方法のテストです。決済端末では操作しないでください。") : "端末の決済完了画面を確認してから会計を確定してください。"}</strong>
             </div>
           ) : null}
@@ -4404,7 +4401,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                           <span>{t("会計番号")} {transaction.pickupCode}</span>
                         </>
                       ) : <strong>{t("会計番号")} {transaction.pickupCode}</strong>}
-                      <span>{transaction.createdLabel} / {getPaymentLabel(transaction.paymentMethod)}</span>
+                      <span>{transaction.createdLabel} / {t(getPosPaymentLabel(transaction.paymentMethod))}</span>
                     </div>
                     <div>
                       <b>{formatYen(transaction.amount)}</b>
@@ -4452,7 +4449,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
 
                       <div className="store-pos-transaction-meta">
                         <span>{selectedTransaction.createdLabel}</span>
-                        <span>{getPaymentLabel(selectedTransaction.paymentMethod)}</span>
+                        <span>{t(getPosPaymentLabel(selectedTransaction.paymentMethod))}</span>
                         {selectedTransaction.orderType ? <span>{getOrderTypeLabel(selectedTransaction.orderType)}</span> : null}
                         <span>担当 {selectedTransaction.cashierName || "-"}</span>
                       </div>

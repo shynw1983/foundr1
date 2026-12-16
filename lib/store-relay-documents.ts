@@ -1,3 +1,4 @@
+import { getPosPaymentLabel } from "./pos-payment-methods";
 import { applyPosReceiptTaxBreakdown, getReceiptPrinter, getKitchenPrinterForBrand, hasPosPrinterDestination, isPosBowlTicketEnabled, prefixPosReducedTaxMarker, resolvePosKitchenTicketTemplate, resolvePosReceiptTemplate, type PosPrinterSettings, type PosPrintPayload } from './pos-printer';
 import { posPackagingFeeLine } from "./pos-packaging-fee";
 import type { PosServingTicket } from './pos-serving-policy';
@@ -20,7 +21,7 @@ export function buildRelayDocuments(settings:PosPrinterSettings,storeName:string
     options:[item.measuredQuantity?`${item.measuredQuantity}${item.measuredUnit}`:'',...item.selectedOptions.map(option=>
       prefixPosReducedTaxMarker(localized(option.name,option.displayNames,lang),
         markReducedRate&&!(option.counterStandardTax??item.counterStandardTax)&&!option.complimentary&&Number(option.priceDelta)>0))].filter(Boolean)});
-  const base={pickupCode:sale.pickupCode,orderType:sale.orderType,paymentMethod:sale.paymentMethod,paymentLabel:({cash:'現金',card:'カード',qr:'QRコード決済',other:'その他'} as Record<string,string>)[sale.paymentMethod] || sale.paymentMethod,
+  const base={pickupCode:sale.pickupCode,orderType:sale.orderType,paymentMethod:sale.paymentMethod,paymentLabel:getPosPaymentLabel(sale.paymentMethod),
     note:sale.note,subtotalAmount:sale.subtotalAmount,discountAmount:sale.discountAmount,couponDiscountAmount:sale.couponDiscountAmount,
     taxAmount:sale.taxAmount,taxRate:sale.taxRate,totalAmount:sale.amount,cashTenderedAmount:sale.cashTenderedAmount,cashChangeAmount:sale.cashChangeAmount};
   const jobs:RelayDocument[]=[];

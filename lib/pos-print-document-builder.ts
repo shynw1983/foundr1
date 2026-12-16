@@ -1,3 +1,4 @@
+import { getPosPaymentLabel } from "./pos-payment-methods";
 import { posPackagingFeeLine, type PosPackagingFee } from "./pos-packaging-fee";
 import { invoiceRecipientStem } from './pos-invoice';
 import { isPosImmediateItem, isPosKitchenOnlyItem, type PosItemFulfillmentMode, type PosItemTicketMode } from './pos-item-fulfillment';
@@ -155,7 +156,7 @@ export function buildPosPrintDocumentSnapshots(
   };
   const base = {
     pickupCode: sale.pickupCode, orderType: sale.orderType, paymentMethod: sale.paymentMethod,
-    paymentLabel: ({ cash: "現金", card: "カード", qr: "QRコード決済", other: "その他" } as Record<string, string>)[sale.paymentMethod] || sale.paymentMethod,
+    paymentLabel: getPosPaymentLabel(sale.paymentMethod),
     cashierName: sale.cashierName, note: sale.note,
     subtotalAmount: sale.subtotalAmount, discountAmount: sale.discountAmount,
     couponDiscountAmount: sale.couponDiscountAmount, taxAmount: sale.taxAmount,

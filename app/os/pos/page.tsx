@@ -1,5 +1,6 @@
 "use client";
-import { normalizePosPaymentRounding, posRoundingMethods, posRoundingMethodLabels, type PosPaymentRounding } from "../../../lib/pos-payment-rounding";
+import { getPosPaymentLabel, posPaymentMethodsForStore } from "../../../lib/pos-payment-methods";
+import { normalizePosPaymentRounding, posRoundingMethods, type PosPaymentRounding } from "../../../lib/pos-payment-rounding";
 import { invoiceRecipientLabel } from '../../../lib/pos-invoice';
 import { posCampaignDate, validatePosCampaignPresets, type PosCampaignFields as CampaignFields } from "../../../lib/pos-discount-campaigns";
 import { dineInGroupAppliesToItem } from "../../../lib/store-dine-in-menu-policy";
@@ -318,14 +319,6 @@ function ReceiptQrPreview({ value, label, size, alignment }: { value: string; la
   );
 }
 
-function getPaymentLabel(value: string) {
-  if (value === "qr") return "QRコード決済";
-  if (value === "cash") return "現金";
-  if (value === "card") return "カード";
-  if (value === "other") return "その他";
-  return value || "-";
-}
-
 function createPosTaxFormSnapshot(form: PosTaxFormState) {
   return JSON.stringify(form);
 }
@@ -351,6 +344,7 @@ export default function PosPage() {
   const [giftItems,setGiftItems] = useState<PosGiftItem[]>([]);
   const [stores, setStores] = useState<StoreOption[]>([]);
   const [selectedStoreId, setSelectedStoreId] = useState("");
+  const paymentMethods = posPaymentMethodsForStore(selectedStoreId);
   const [summary, setSummary] = useState<PosSummary>({ orderCount: 0, total: 0, average: 0, latestOrders: [] });
   const [taxSettings, setTaxSettings] = useState<PosTaxSettings | null>(null);
   const [taxForm, setTaxForm] = useState<PosTaxFormState>({
@@ -1121,13 +1115,13 @@ export default function PosPage() {
             <fieldset className="pos-admin-payment-rounding">
               <legend>{t("5円単位の端数切り捨て")}</legend>
               <small>{t("割引後の税込合計を、選んだ支払方法ごとに5円単位で切り捨てます。店頭会計に適用します。")}</small>
-              {posRoundingMethods.map(method => <label key={method}>
-                <input type="checkbox" checked={taxForm.paymentRounding[method]} disabled={!canManagePosSettings}
+              {posRoundingMethods.filter(method => paymentMethods.includes(method)).map(method => <label key={method}>
+                <input type="checkbox" checked={Boolean(taxForm.paymentRounding[method])} disabled={!canManagePosSettings}
                   onChange={event => {
                     const checked = event.target.checked;
                     setTaxForm(current => ({ ...current, paymentRounding: { ...current.paymentRounding, [method]: checked } }));
                   }} />
-                {t(posRoundingMethodLabels[method])}
+                {t(getPosPaymentLabel(method))}
               </label>)}
             </fieldset>
             <label>
@@ -2289,7 +2283,7 @@ export default function PosPage() {
                 <div key={order.id} className="pos-admin-order-row">
                   <div>
                     <strong>{order.pickupCode}</strong>
-                    <span>{order.createdTime} / {getPaymentLabel(order.paymentMethod)}</span>
+                    <span>{order.createdTime} / {t(getPosPaymentLabel(order.paymentMethod))}</span>
                   </div>
                   <b>{formatYen(order.amount)}</b>
                 </div>

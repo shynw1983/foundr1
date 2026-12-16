@@ -77,6 +77,18 @@
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.twoPayments:global(.store-pos-payment-grid) {
+  /* Leave room for キャッシュレス決済 in the compact tablet cart. */
+  grid-template-columns: minmax(0, 1fr) minmax(min(60%, 172px), 1fr);
+}
+
+.twoPayments:global(.store-pos-payment-grid) button {
+  min-width: 0;
+  padding-inline: 4px;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
 .simplePayment:global(.store-pos-payment-grid) button {
   flex-direction: column;
   gap: 4px;

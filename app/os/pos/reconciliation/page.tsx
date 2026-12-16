@@ -24,6 +24,7 @@ import { MobileNavMenu } from "../../components/MobileNavMenu";
 import { OsNavList } from "../../components/OsNavList";
 import { UserBadge } from "../../components/UserBadge";
 import { yenDenominations, type CashBreakdown } from "../../../../lib/pos-cash-denominations";
+import { getPosPaymentLabel } from "../../../../lib/pos-payment-methods";
 import { useOsTranslation } from "../../components/OsTranslationProvider";
 import { CashSessionCorrection, type CashSessionCorrectionInput, type CashSessionCorrectionRecord } from "./CashSessionCorrection";
 
@@ -162,14 +163,6 @@ function getBreakdownItems(value: CashBreakdown | null | undefined) {
       count: Number(value?.[String(denomination)] ?? 0)
     }))
     .filter((item) => item.count > 0);
-}
-
-function getPaymentLabel(value: string) {
-  if (value === "qr") return "QRコード決済";
-  if (value === "cash") return "現金";
-  if (value === "card") return "カード";
-  if (value === "other") return "その他";
-  return value || "-";
 }
 
 function getMovementLabel(value: string) {
@@ -495,7 +488,7 @@ export default function PosReconciliationPage() {
               <div><span>出金</span><strong>{formatYen(totals.cashOut)}</strong></div>
               {paymentTotals.map((payment) => (
                 <div key={payment.paymentMethod}>
-                  <span>{getPaymentLabel(payment.paymentMethod)} / {payment.count} 件</span>
+                  <span>{t(getPosPaymentLabel(payment.paymentMethod))} / {payment.count} 件</span>
                   <strong>{formatYen(payment.amount)}</strong>
                 </div>
               ))}
@@ -706,7 +699,7 @@ export default function PosReconciliationPage() {
                     <div key={order.id} className={`pos-admin-order-row ${refunded ? "is-refunded" : ""}`}>
                       <div>
                         <strong>{order.pickupCode} / {order.createdTime}</strong>
-                        <span>{getPaymentLabel(order.paymentMethod)} / {order.cashierName || "-"} / {refunded ? "返金済み" : "会計済み"}</span>
+                        <span>{t(getPosPaymentLabel(order.paymentMethod))} / {order.cashierName || "-"} / {refunded ? "返金済み" : "会計済み"}</span>
                         {order.cashSessionStatus ? <span>レジ締め: {order.cashSessionStatus === "closed" ? "締め済み" : order.cashSessionStatus === "open" ? "進行中" : order.cashSessionStatus}</span> : null}
                         {order.refundReason ? <span>理由: {order.refundReason}</span> : null}
                         {corrections.map((correction) => (

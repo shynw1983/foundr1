@@ -6,6 +6,18 @@
 .menuHeading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .menuHeading :global(.secondary-button) { width: auto; padding: 6px 10px; min-height: 36px; }
 
+/* In the single-column display, reserve the terminal instructions' natural height. */
+@media (max-width: 820px) {
+  .cashlessPayment:global(.customer-display-payment) { padding: 12px; gap: 8px; }
+  .cashlessPayment :global(.customer-display-settlement.is-terminal),
+  .cashlessPayment :global(.customer-display-settlement.is-terminal.has-promotions) {
+    flex: 0 0 auto;
+    grid-template-rows: auto;
+  }
+  .cashlessPayment :global(.customer-display-terminal) { padding: 10px; }
+  .cashlessPayment :global(.customer-display-terminal strong) { font-size: clamp(20px, 4vw, 32px); }
+}
+
 /* A short landscape phone needs a different height budget from a portrait tablet. */
 .shortLandscape:global(.customer-display-page) {
   display: flex;

@@ -7,7 +7,8 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 
-export async function createPrintDocumentFixture(source) {
+export async function createPrintDocumentFixture(source, { storeId } = {}) {
+  if (storeId !== undefined) assert.match(storeId, /^[0-9a-f-]{36}$/);
   source = resolve(source);
   const require = createRequire(resolve(source, 'package.json'));
   const ts = require('typescript');
@@ -17,7 +18,7 @@ export async function createPrintDocumentFixture(source) {
   const { PGlite } = await import(pathToFileURL(pgliteModule).href);
   const db = new PGlite();
   const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-  const ids = { store: uuid(1), other: uuid(2), brand: uuid(3), employee: uuid(4), menu: uuid(5), register: uuid(6), employee2: uuid(7), optionGroup: uuid(8), option: uuid(9), station: uuid(10), device: uuid(11) };
+  const ids = { store: storeId ?? uuid(1), other: uuid(2), brand: uuid(3), employee: uuid(4), menu: uuid(5), register: uuid(6), employee2: uuid(7), optionGroup: uuid(8), option: uuid(9), station: uuid(10), device: uuid(11) };
   const state = { session: { id: ids.employee, name: 'Tester', role: 'store_manager', sessionId: uuid(20) }, failPattern: null, errors: [], externalCalls: 0 };
   const stripRefs = text => text.replace(/references\s+[\w.]+\s*\([^)]*\)(?:\s+on\s+delete\s+(?:cascade|set\s+null|restrict|no\s+action))?/gi, '');
   const schema = readFileSync(resolve(source, 'db/schema.sql'), 'utf8');

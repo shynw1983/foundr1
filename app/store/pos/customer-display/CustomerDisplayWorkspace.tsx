@@ -171,6 +171,7 @@ const customerDisplayText: Record<DisplayLanguage, {
   eatIn: string;
   takeout: string;
   cash: string;
+  cashless: string;
 }> = {
   ja: {
     welcome: "Welcome",
@@ -203,7 +204,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "いつもご利用いただきありがとうございます。",
     eatIn: "店内",
     takeout: "持ち帰り",
-    cash: "現金"
+    cash: "現金",
+    cashless: "キャッシュレス決済"
   },
   zh: {
     welcome: "Welcome",
@@ -236,7 +238,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "感谢您一直以来的支持。",
     eatIn: "店内",
     takeout: "外带",
-    cash: "现金"
+    cash: "现金",
+    cashless: "无现金支付"
   },
   "zh-Hant": {
     welcome: "Welcome",
@@ -269,7 +272,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "感謝您一直以來的支持。",
     eatIn: "店內",
     takeout: "外帶",
-    cash: "現金"
+    cash: "現金",
+    cashless: "非現金付款"
   },
   en: {
     welcome: "Welcome",
@@ -302,7 +306,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "Thank you for your continued support.",
     eatIn: "Eat in",
     takeout: "Takeout",
-    cash: "Cash"
+    cash: "Cash",
+    cashless: "Cashless payment"
   },
   ko: {
     welcome: "Welcome",
@@ -335,7 +340,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "항상 이용해 주셔서 감사합니다.",
     eatIn: "매장",
     takeout: "포장",
-    cash: "현금"
+    cash: "현금",
+    cashless: "비현금 결제"
   },
   vi: {
     welcome: "Welcome",
@@ -368,7 +374,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "Cảm ơn quý khách luôn ủng hộ.",
     eatIn: "Ăn tại quán",
     takeout: "Mang đi",
-    cash: "Tiền mặt"
+    cash: "Tiền mặt",
+    cashless: "Thanh toán không tiền mặt"
   },
   ne: {
     welcome: "Welcome",
@@ -401,7 +408,8 @@ const customerDisplayText: Record<DisplayLanguage, {
     memberMessage: "सधैंको साथका लागि धन्यवाद।",
     eatIn: "यहीँ खाने",
     takeout: "लैजाने",
-    cash: "नगद"
+    cash: "नगद",
+    cashless: "नगदरहित भुक्तानी"
   }
 };
 
@@ -563,7 +571,8 @@ export default function CustomerDisplayWorkspace({ debugMode = false }: { debugM
   const topStatusLabel = debugMode
     ? state.status === "complete" ? t("テスト会計完了・未決済") : t("テスト内容をご確認ください")
     : liveWeighing ? customerWeighingText(displayLanguage).title : getStatusLabel(state, text);
-  const paymentLabel = state.paymentMethod === "cash" ? text.cash : state.paymentLabel || text.payment;
+  const paymentLabel = state.paymentMethod === "cash" ? text.cash
+    : state.paymentMethod === "cashless" ? text.cashless : state.paymentLabel || text.payment;
   const memberDisplayName = formatMemberDisplayName(state.memberDisplayName, displayLanguage);
   const memberMessage = displayLanguage === "ja" ? state.memberMessage || text.memberMessage : text.memberMessage;
   const showTopStatus = true;
@@ -1119,7 +1128,7 @@ export default function CustomerDisplayWorkspace({ debugMode = false }: { debugM
           )}
         </div>
 
-        <aside className={`customer-display-payment is-${state.status || "idle"}`} data-customer-display-payment>
+        <aside className={`customer-display-payment is-${state.status || "idle"} ${state.paymentMethod === "cashless" && !shortLandscape ? standbyStyles.cashlessPayment : ""}`} data-customer-display-payment>
           {!shortLandscape ? memberCard : null}
 
           <div className="customer-display-meta">

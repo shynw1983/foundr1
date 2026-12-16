@@ -8,6 +8,12 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 
 ## 当前工作
 
+### 2026-12-16 · 桜並木店 POS 支付方式合并
+
+- 桜並木店按门店 ID 只显示「現金」和「キャッシュレス決済」。POS 新非现金订单及旧版页面提交的新 card、qr 统一记为 cashless。原交易和已存收据保留原分类。PayCAS 仍需人工确认，离线只收现金。其他门店保留原选项。无需迁移或更换 APK。
+- 基于 main `ad26ac32`。入口为 `lib/pos-payment-methods.ts`、`app/store/pos/StorePosWorkspace.tsx`、`app/api/store/pos/route.ts`、顾客屏、打印快照、OS 抹零与日结页。STORE Web `1e3d46d`，OS `8a079f4`。共享翻译文件也参与 Staff 和 Member 内容版本计算。
+- Node 24 和隔离 PostgreSQL 通过 `scripts/tests/pos-cashless-db.mjs`、14 项柜台结账回归及 10 项抹零与退款单测。浏览器模拟两种模式、三个尺寸、繁简中文、顾客屏和后台设置及对账。隔离生产构建通过 192 页，保留既有收据 PDF 预览追踪警告。正式发布按双域名及中继试点流程验收。门店刷新后现场确认按钮、PayCAS 与出纸，测试未发起真实支付或打印。
+
 ### 2026-12-15 · STORE 关闭平台同步和厨房打印提示
 
 - `StoreInventorySyncStatus` 的「×」同时关闭顶部提醒和底部同步栏。未解决的异常可从页面顶部的小入口查看和重试。新异常或再次失败会重新提醒。`StorePrintStation` 单独关闭，队列检查恢复时清除旧检查错误，打印成功提示 4 秒后消失。`store-notice-dismissal.ts` 按账号、门店和标签页记忆关闭状态。

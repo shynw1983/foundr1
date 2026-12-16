@@ -1,6 +1,7 @@
 import { posCampaignRulesForOrderType } from "../../../../lib/pos-discount-campaigns";
 import { allocatePosPackagingFees, applyPosPackagingCampaign, eligiblePosPackagingCampaigns, summarizePosPackagingFee } from "../../../../lib/pos-packaging-fee";
 import { publishStoreRelayWakeAfterResponse } from '../../../../lib/store-relay-realtime';
+import { resolvePosPaymentMethod } from "../../../../lib/pos-payment-methods";
 import { getPosPaymentRoundingAmount, normalizePosPaymentRounding } from "../../../../lib/pos-payment-rounding";
 import { normalizePosCounterMenuPolicy, usesLocalPosMenu, type PosCounterMenuPolicy } from '../../../../lib/pos-counter-menu-policy';
 import { posCounterMenuGuard, posCounterMenuPolicyRevision, readCounterMenuState } from '../../../../lib/pos-counter-menu-data';
@@ -975,7 +976,7 @@ export async function POST(request: Request) {
   const offlineExpectedAmount = Number(body.offlineExpectedAmount ?? 0);
   const storeId = normalizeText(body.storeId);
   const orderType = normalizeText(body.orderType) || "eat_in";
-  const paymentMethod = normalizeText(body.paymentMethod) || "cash";
+  const paymentMethod = resolvePosPaymentMethod(storeId, normalizeText(body.paymentMethod) || "cash");
   const memberId = normalizeText(body.memberId);
   const memberToken = normalizeText(body.memberToken);
   const memberPhone = normalizeText(body.memberPhone);
@@ -1052,6 +1053,9 @@ export async function POST(request: Request) {
   }
   const recordedCheckout = await findRecordedCheckout();
   if (recordedCheckout) return recordedCheckout;
+  if (!paymentMethod) {
+    return Response.json({ error: "この店舗では選択した支払方法を利用できません。POSを再読み込みしてください。" }, { status: 400 });
+  }
   if (!tableSessionKey && orderType !== 'eat_in' && orderType !== 'takeout') {
     return Response.json({ error: '店内または持ち帰りを選択してください。' }, { status: 400 });
   }

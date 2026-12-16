@@ -97,6 +97,9 @@ try {
   const quote = (paymentMethod, offlineExpectedAmount, paymentRoundingQuote) => ({
     paymentMethod, offlineExpectedAmount, paymentRoundingQuote
   });
+  const beforeCashless = await f.counts();
+  await writeOrder('takeout', [roundedLine], quote('cashless', 2204, 0), 400);
+  assert.deepEqual(await f.counts(), beforeCashless);
   for (const method of ['cash', 'qr', 'card']) {
     const toggles = { cash: method === 'cash', qr: method === 'qr', card: method === 'card' };
     assert.deepEqual((await json(await saveRounding(toggles))).settings.paymentRounding, toggles);
