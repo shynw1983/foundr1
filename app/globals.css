@@ -15184,6 +15184,12 @@ body :where(
   gap: 2px;
 }
 
+.store-pos-cash-sales {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
 .store-pos-cash-strip strong {
   min-width: 0;
   color: var(--ink);

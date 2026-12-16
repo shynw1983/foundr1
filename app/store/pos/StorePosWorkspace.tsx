@@ -3849,7 +3849,11 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           <small>
             {reconciliation.activeSession ? (
               <>
-                <span>開始 {formatYen(reconciliation.activeSession.openingAmount)} / 現金売上 {formatYen(reconciliation.activeSession.cashSales)}</span>
+                <span className="store-pos-cash-sales" data-i18n-ignore>
+                  <span>{t("開始")} {formatYen(reconciliation.activeSession.openingAmount)}</span>
+                  <span>{t("現金売上")} {formatYen(reconciliation.activeSession.cashSales)}</span>
+                  <span>{t("キャッシュレス売上")} {closingCashless?.businessDate === reconciliation.activeSession.businessDate ? formatYen(closingCashless.amount) : "—"}</span>
+                </span>
                 <span>営業日 {reconciliation.activeSession.businessDate}</span>
               </>
             ) : (

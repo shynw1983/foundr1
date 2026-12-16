@@ -14,6 +14,8 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 - 基于生产 Git 提交 `db6f5e7e` 的隔离检出。入口为 `app/api/store/pos/reconciliation/route.ts` 和 `app/store/pos/StorePosWorkspace.tsx`。复用原认证、门店范围及实时刷新，无数据库迁移或 APK 更新。STORE Web `4b14fba`。
 - Node 24 隔离 PostgreSQL 支付回归、13 项营业日与关账 API 模拟、10 项四尺寸浏览器验证及 192 页生产构建通过。浏览器检查金额一致、差额、零金额、简繁中文、现金保存和取消后的输入重置。实机下一步用当天的 PAYCAS 日结小结现场核对。
 
+- POS 首页「レジ状態」也按当前营业日显示「キャッシュレス売上」，排在「現金売上」之后。复用同一关账汇总和推送更新，钱箱余额仍按原公式。基线 `77965e2`，STORE Web `2a19d52`。320、390、1024、1440 像素浏览器切片和 192 页生产构建通过。
+
 ### 2026-12-16 · 桜並木店 POS 支付方式合并
 
 - 桜並木店按门店 ID 只显示「現金」和「キャッシュレス決済」。POS 新非现金订单及旧版页面提交的新 card、qr 统一记为 cashless。原交易和已存收据保留原分类。PayCAS 仍需人工确认，离线只收现金。其他门店保留原选项。无需迁移或更换 APK。

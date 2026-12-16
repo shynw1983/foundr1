@@ -130,7 +130,14 @@ try {
     await page.screenshot({ path: `${output}/baseline-zero-disabled.png`, fullPage: true }); await writeFile(`${output}/baseline.json`, JSON.stringify(observed, null, 2) + '\n'); await context.close(); console.log('Baseline reproduced: ten visible zeros are empty strings and zero cash cannot be confirmed.');
   } else {
     for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 1024 }, { width: 1024, height: 768 }, { width: 1440, height: 900 }]) {
-      reset(); const { page, context, errors } = await newPage(viewport); await openClose(page); await enabled(page, false);
+      reset(); const { page, context, errors } = await newPage(viewport);
+      const sales = await page.$eval('.store-pos-cash-sales', element => ({
+        labels: [...element.children].map(child => child.textContent),
+        fits: element.scrollWidth <= element.clientWidth + 1
+      }));
+      assert.deepEqual(sales.labels, ['開始 ¥0', '現金売上 ¥0', 'キャッシュレス売上 ¥2,500']);
+      assert.equal(sales.fits, true);
+      await openClose(page); await enabled(page, false);
       const info = await page.$eval(closeForm, element => ({ text: element.innerText, responsible: element.querySelector('select:not(.store-pos-denomination-grid select)')?.value }));
       assert.equal(info.responsible, manager.id); assert.match(info.text, /現金が0円であることを確認しました/);
       assert.match(await page.$eval(`${closeForm} .store-pos-cash-blocked-reason`, element => element.textContent), /現金の枚数を入力するか、現金0円を確認してください/);
@@ -152,6 +159,7 @@ try {
       const { page, context, errors } = await newPage(); await openClose(page); await confirmZero(page); await enabled(page, true);
       const cashless = '.store-pos-cashless-close';
       await updateReconciliation(page, { cashlessAmount: 0 });
+      assert.equal(await page.$eval('.store-pos-cash-sales span:last-child', element => element.textContent), 'キャッシュレス売上 ¥0');
       assert.match(await page.$eval(cashless, element => element.innerText), /¥0[\s\S]*注文 0 件/);
       await page.type(`${cashless} input`, '0');
       assert.match(await page.$eval(cashless, element => element.innerText), /端末日計と一致/);
@@ -186,6 +194,7 @@ try {
         assert.ok(dictionaries[language][source]); assert.ok(text.includes(dictionaries[language][source])); assert.ok(!text.includes(source));
       }
       assert.ok(text.includes(dictionaries[language]['キャッシュレス照合']));
+      assert.match(await page.$eval('.store-pos-cash-sales span:last-child', element => element.textContent), new RegExp(dictionaries[language]['キャッシュレス売上']));
       assert.ok(text.includes(dictionaries[language]['営業日 {date} のレジ締めです。実際の現金を確認してください。'].replace('{date}', '2026-10-18')), 'Closure header must use the active prior business date and translated UI copy');
       const geometry = await layout(page); await confirmZero(page); await enabled(page, true); assert.deepEqual(errors, []); await page.screenshot({ path: `${output}/${language}-zero-cash.png`, fullPage: true }); results.push({ name: `translated-${language}`, passed: true, geometry }); await context.close();
     }
