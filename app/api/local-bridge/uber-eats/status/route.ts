@@ -1,3 +1,4 @@
+import { notifyUberBridgeLogin } from "../../../../../lib/bridge-menu-sync-notifications";
 import { sql } from "../../../../../lib/db";
 import { demaeMenuOrderV2, tokyoDemaeOrderDeviceId } from "../../../../../lib/demae-menu-order-command";
 import { demaeFullVersion, demaeVpsScope, shimizuDemaeVpsDeviceId } from "../../../../../lib/demae-vps-execution";
@@ -92,6 +93,10 @@ async function handlePost(request: Request) {
   }
   if (!isVps && source.changed === true) {
     await publishBridgeStatus(storeId, status).catch(() => undefined);
+  }
+  if (authorization.deviceId && ["desktop", "desktop_vps"].includes(authorization.devicePlatform ?? "")) {
+    const alert = source.uberLoginAlert as { incident?: unknown; reason?: unknown } | undefined;
+    if (alert) await notifyUberBridgeLogin(storeId, alert).catch(() => console.error("uber_bridge_login_notice_failed"));
   }
   return Response.json({ ok: true, status, commandCheckNeeded });
 }

@@ -298,11 +298,27 @@ export async function notifyBridgeInventorySync(storeId: string, commandId: stri
   if (alerts.length) await deliverBridgeSyncAlerts(storeId, rows[0].storeName, `inventory:${rows[0].groupId}`, alerts);
 }
 
-async function deliverBridgeSyncAlerts(storeId: string, storeName: string, groupId: string, alerts: Alert[]) {
+export async function notifyUberBridgeLogin(storeId: string, alert: { incident?: unknown; reason?: unknown }) {
+  if (typeof alert.incident !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(alert.incident)) return;
+  const reasons: Record<string, string> = {
+    manual_verification: "Uber 要求人工验证，请打开对应 Bridge 的 Uber 页面确认。",
+    credentials_unavailable: "自动登录资料没有配置齐全，请打开对应 Bridge 的 Uber 页面重新登录。",
+    credentials_not_accepted: "自动登录后仍未读到菜单，请打开对应 Bridge 的 Uber 页面确认。",
+    login_form_unverified: "无法安全识别 Uber 的登录表单，请打开对应 Bridge 的 Uber 页面确认。"
+  };
+  if (typeof alert.reason !== "string" || !Object.hasOwn(reasons, alert.reason)) return;
+  const [store] = await sql`select name from stores where id::text = ${storeId} and status = 'active'`;
+  if (!store?.name) return;
+  await deliverBridgeSyncAlerts(storeId, String(store.name), `uber-login:${alert.incident}`, [
+    { key: "uber-login", title: "Uber 需要重新登录", body: reasons[alert.reason] }
+  ], true);
+}
+
+async function deliverBridgeSyncAlerts(storeId: string, storeName: string, groupId: string, alerts: Alert[], ownersOnly = false) {
   const recipients = await sql`
     select e.id::text as "employeeId"
     from employees e
-    where e.status = 'active' and e.role in ('owner', 'manager', 'store_owner', 'store_manager')
+    where e.status = 'active' and (not ${ownersOnly} or e.role in ('owner','store_owner')) and e.role in ('owner', 'manager', 'store_owner', 'store_manager')
       and (e.role in ('owner', 'manager') or exists (
         select 1 from employee_scopes sc where sc.employee_id = e.id and sc.scope_type = 'store' and sc.store_id::text = ${storeId}
       ))
