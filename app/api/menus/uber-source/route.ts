@@ -210,7 +210,11 @@ export const GET = withTrafficDiagnostics('menu_source_status',async function ge
     storeOnlyRemovalEnabled:storeMenuPublicationEnabled(sourceRow)&&Boolean(demaeVpsFull),
     storeOnlyRemovalRequired:storeMenuPublicationRequired(sourceRow),
   }:null;
-  return Response.json({source,runs,jobs,jobHistory,successes,devices,prices,demaeAutoOrder,demaeOrderScope,orderJob,demaeOrderCoverage,
+  const {loadUberOsReadReview}=await import('../../../../lib/uber-os-read-review-store');
+  const osReadReview=sourceRow?.enabled
+    ? await loadUberOsReadReview(String(sourceRow.id),String(sourceRow.store_id)).catch(()=>null)
+    : null;
+  return Response.json({source,osReadReview,runs,jobs,jobHistory,successes,devices,prices,demaeAutoOrder,demaeOrderScope,orderJob,demaeOrderCoverage,
     demaeVpsAvailable,demaeVpsFull:Boolean(demaeVpsFull),nextCheck:nextMenuCheck()},{headers:{'Cache-Control':'no-store'}});
 });
 export async function POST(request: Request) {

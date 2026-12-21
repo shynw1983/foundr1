@@ -1150,12 +1150,20 @@ async function handlePost(request: Request) {
     if (!authorization.isDesktop || commandRows[0].platform !== 'uber_eats') return Response.json({error:'Desktop Uber source required.'},{status:403});
     try {
       const snapshot = result.snapshot as Record<string, unknown>;
+      const {retainUberOsReadReview}=await import('../../../../../lib/uber-os-read-review-store');
+      const retainReview=()=>retainUberOsReadReview(String(commandPayload.sourceId),authorization.storeId,snapshot?.sourceCatalog)
+        .catch(()=>console.error('uber_os_read_review_retention_failed',commandId));
       const imported=await ingestUberMenuSource({sourceId:String(commandPayload.sourceId),commandId,storeId:authorization.storeId,catalog:snapshot?.sourceCatalog});
       result.sourceImport=imported;
+      if((imported as Record<string,unknown>).removalApprovalRequired) await retainReview();
       if(!(imported as Record<string,unknown>).removalApprovalRequired)
         await publishPublicMenuUpdatedEvent(authorization.storeId).catch(()=>undefined);
     } catch (failure) {
       const detail = failure instanceof Error ? failure.message : 'uber_source_import_failed';
+      const {retainUberOsReadReview}=await import('../../../../../lib/uber-os-read-review-store');
+      await retainUberOsReadReview(String(commandPayload.sourceId),authorization.storeId,
+        (result.snapshot as Record<string,unknown>|undefined)?.sourceCatalog)
+        .catch(()=>console.error('uber_os_read_review_retention_failed',commandId));
       await sql`update menu_uber_sources set last_error=${detail},updated_at=now() where id::text=${String(commandPayload.sourceId)} and store_id::text=${authorization.storeId}`;
       return Response.json({error:detail},{status:409});
     }

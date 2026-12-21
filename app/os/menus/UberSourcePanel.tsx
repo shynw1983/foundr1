@@ -28,6 +28,8 @@ type RemovalReview=UberRemovalReview&{
   storePublication?:{approvedAt:string;expectedCaptureId?:string;queuedAt?:string;failed?:boolean;preflightFailed?:boolean};
 };
 
+type OsReadReview = {capturedAt:string;revision:number;renameCount:number;newItemCount:number;blockedCount:number;
+  renames:Array<{osId:string;oldName:string;newName:string}>;newItems:Array<{nativeId:string;name:string}>};
 type Job={id:string;platform:string;storePublicationCaptureId?:string|null;scopedRetry?:'demae_login_cooldown'|'demae_price_hold'|'rocket_group_timeout'|null;status:string;updated_at:string;last_error:string;revision:string|null;phase:string|null;attempts:number;available_at:string;progress?:MenuProgress;issues?:Array<{sourceKey?:string;code?:string;name?:string}>;retries?:Array<{at:string;error:string;attempts:number}>;heldTargets?:Array<{sourceKey:string;name:string;reason:string}>|null};
 
 type OrderScopeResult={
@@ -37,6 +39,7 @@ type OrderScopeResult={
 };
 
 type SourceData={
+  osReadReview?: OsReadReview|null;
   source:null|{store_id:string;store_name?:string;enabled:boolean;auto_publish:boolean;revision:number;last_checked_at:string|null;last_error:string;demaeManualOnly:boolean;storeOnlyRemovalEnabled?:boolean;storeOnlyRemovalRequired?:boolean;removalReview?:RemovalReview|null};
   runs:Array<{id:string;revision:number;created_at:string;trigger:string;summary:{added:number;observed:number;archived:number;pendingRemoval:number;moved?:number;renamed?:number;repriced?:number;noChanges?:boolean;changes?:MenuChange[];demaeMenuOrder?:'eligible'|'scope_unverified';demaeOrderPlan?:unknown[];storePublication?:{storeId:string;captureCommandId:string};reconciliation?:{queued:number;blocked:Array<{platform?:string;code:string}>}}}>;
   jobs:Job[];jobHistory:Job[];
@@ -255,6 +258,15 @@ export function UberSourcePanel({brandId}:{brandId:string}) {
               {orderJob?.last_error==='demae_order_worker_unavailable'&&<p>{label('東京 VPS は 10 分以内に並び替えを受け取れませんでした。','东京 VPS 未在 10 分钟内领取排序任务。','東京 VPS 未在 10 分鐘內領取排序任務。')}</p>}
             </>:<p>{label('出前館の価格反映は手動です。Uber の読み取り後、Android Bridge の「既存メニューの変更を確認」か出前館の管理画面で商品・選択肢の価格を Uber と照合してください。','出前館的价格需要手动更新。读取 Uber 后，请在 Android Bridge 点「既存メニューの変更を確認」，或打开出前館商户后台，逐项对照 Uber 核对商品和选项的价格。','出前館的價格需要手動更新。讀取 Uber 後，請在 Android Bridge 點「既存メニューの変更を確認」，或開啟出前館商戶後台，逐項對照 Uber 核對商品和選項的價格。')}</p>}</>;
   return <section ref={panelRef} id="uber-menu-sync" className={`menu-publish-preview ${styles.panel}`} data-i18n-ignore aria-label={t('メニュー同期センター')}>
+    {data?.osReadReview&&<details className={styles.run}>
+      <summary>{label('Uber と OS の差分（読み取りのみ）','Uber 与 OS 差异（只读）','Uber 與 OS 差異（唯讀）')} · {dateLabel(data.osReadReview.capturedAt)}</summary>
+      <p>{label('この一覧では名称・在庫・価格を変更せず、商品を公開しません。','此列表不改名称、库存或价格，也不发布商品。','此列表不改名稱、庫存或價格，也不發佈商品。')}</p>
+      <h4>{label('名称確認','改名待核对','改名待核對')} ({data.osReadReview.renameCount})</h4>
+      <ul>{data.osReadReview.renames.map(row=><li key={row.osId}>{row.oldName} → {row.newName}</li>)}</ul>
+      <h4>{label('新規商品：未公開の候補','新商品：未发布的草稿候选','新商品：未發佈的草稿候選')} ({data.osReadReview.newItemCount})</h4>
+      <ul>{data.osReadReview.newItems.map(row=><li key={row.nativeId}>{row.name}</li>)}</ul>
+      {!!data.osReadReview.blockedCount&&<p>{label('条件付きオプション要確認','需核对条件选项组','需核對條件選項群組')} ({data.osReadReview.blockedCount})</p>}
+    </details>}
     <div className="menu-publish-preview-head">
       <div><strong>{t('メニュー同期センター')}</strong><span>{t('Uber → OS → Rocket Now・出前館')}</span></div>
       <button type="button" className="secondary-button compact-button" disabled={busy} onClick={()=>void refresh()}>{t('状態を更新')}</button>
