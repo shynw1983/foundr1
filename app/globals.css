@@ -21948,6 +21948,7 @@ body:has(.store-courier-display) .floating-feedback {
 }
 
 .loyalty-settings-grid input,
+.loyalty-settings-grid select,
 .loyalty-tier-card input {
   width: 100%;
   min-width: 0;

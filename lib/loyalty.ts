@@ -1,3 +1,4 @@
+import { returnPosPoints } from "./pos-points-server";
 import { sql } from "./db";
 import { orderSourceToCustomerDisplayPlatform, resolveCustomerStoreDisplayName } from "./customer-display-names";
 import { sendCouponEmail } from "./email";
@@ -2157,7 +2158,7 @@ export async function awardLoyaltyForPaidOrder(orderId: string) {
   `;
   const pointMultiplier = clampMultiplier(multiplierRows[0]?.multiplier, 1);
   const pointRateBasis = Math.max(1, settings.basePointRateBasis);
-  const earnedPoints = Math.floor((order.amount / pointRateBasis) * pointMultiplier);
+  const earnedPoints = Math.floor(order.amount * Math.round(pointMultiplier * 1000) / (pointRateBasis * 1000));
   if (earnedPoints > 0) {
     const ledgerRows = await sql`
       insert into loyalty_point_ledger (
@@ -2308,12 +2309,19 @@ async function awardStampForOrder(order: { id: string; memberId: string; brandId
 export async function reverseLoyaltyForRefundedOrder(orderId: string, note = "返金によるポイントキャンセル") {
   const orderRows = await sql`
     select
-      coalesce(member_id::text, '') as "memberId"
+      coalesce(member_id::text, '') as "memberId",
+      coalesce((customer_summary->>'redeemedPoints')::int,0) as "redeemedPoints"
     from store_customer_orders
     where id::text = ${orderId}
     limit 1
   `;
-  const order = orderRows[0] as { memberId: string } | undefined;
+  const order = orderRows[0] as { memberId: string; redeemedPoints: number } | undefined;
+  if (order?.memberId && order.redeemedPoints) {
+    await sql.transaction([
+      sql`select id from store_customer_orders where id=${orderId}::uuid for update`,
+      returnPosPoints(orderId, true)
+    ]);
+  }
   const stampRows = await sql`
     delete from loyalty_stamp_ledger
     where order_id::text = ${orderId}
@@ -2568,6 +2576,7 @@ export async function reconcileMemberAccountFromLoyaltyLedger(memberId: string) 
     with member_ledger as (
       select
         coalesce(sum(points), 0)::int as point_balance,
+        greatest(0, -coalesce(sum(points) filter (where movement_type in ('redeem','redeem_return')),0))::int as redeemed,
         greatest(
           0,
           coalesce(sum(
@@ -2609,6 +2618,7 @@ export async function reconcileMemberAccountFromLoyaltyLedger(memberId: string) 
     update member_accounts
     set
       point_balance = greatest(0, member_ledger.point_balance),
+      lifetime_points_redeemed = member_ledger.redeemed,
       lifetime_points_earned = member_ledger.lifetime_points_earned,
       lifetime_spend_amount = member_ledger.lifetime_spend_amount,
       lifetime_visit_count = effective_orders.lifetime_visit_count,
@@ -2633,7 +2643,13 @@ export async function refreshMemberTier(memberId: string) {
       select
         loyalty_tiers.tier_key,
         loyalty_tiers.rank,
-        coalesce(sum(loyalty_point_ledger.eligible_amount), 0)::int as spend,
+        coalesce(sum(greatest(0, loyalty_point_ledger.eligible_amount - coalesce((
+          select sum(partial.eligible_amount)
+          from loyalty_point_ledger partial
+          where partial.order_id = loyalty_point_ledger.order_id
+            and partial.member_id = loyalty_point_ledger.member_id
+            and partial.movement_type = 'item_refund_reversal'
+        ), 0))), 0)::int as spend,
         count(distinct loyalty_point_ledger.order_id)::int as visits,
         loyalty_tiers.required_spend_amount,
         loyalty_tiers.required_visit_count

@@ -39,3 +39,14 @@ test('yen rounding stays exact and total refunds never exceed a heavily discount
  }}
  assert.deepEqual(allocateRefundYen(2,[1,1,1]),[1,1,0]);assert.throws(()=>allocateRefundYen(1,[0,0]));
 });
+
+test('a points-only option can be returned, then the bowl returns only the remaining points', () => {
+  const bowl = item({redeemedPoints:1350});
+  const partial = planPosRefund([bowl], 0, [], [{itemId:'bowl', key:'0:0'}]);
+  assert.equal(partial.amount, 0);
+  assert.equal(partial.updates[0].points, 350);
+  const next = {...bowl, refundStatus:'partial', refundSnapshot:partial.updates[0].snapshot, refundedOptionKeys:['0:0']};
+  const full = planPosRefund([next], 0, ['bowl'], []);
+  assert.equal(full.updates[0].points, 1000);
+  assert.equal(full.amount, 0);
+});

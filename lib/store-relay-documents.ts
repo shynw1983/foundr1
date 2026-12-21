@@ -42,7 +42,7 @@ export function buildRelayDocuments(settings:PosPrinterSettings,storeName:string
   const template=structuredClone(resolvePosReceiptTemplate(settings,brandIds.length===1?brandIds[0]:null,sale.receiptRequested?'invoice':'receipt'));
   const markReducedRate=sale.taxBreakdown?.some(bucket=>bucket.rate===8)??false;
   const receipt=applyPosReceiptTaxBreakdown(template,{
-    ...base,paymentRoundingAmount:sale.paymentRoundingAmount,receiptRequested:sale.receiptRequested,receiptTitle:sale.receiptRequested?template.invoiceTitle:template.receiptTitle,
+    ...base, redeemedPoints: sale.redeemedPoints, paymentRoundingAmount:sale.paymentRoundingAmount,receiptRequested:sale.receiptRequested,receiptTitle:sale.receiptRequested?template.invoiceTitle:template.receiptTitle,
     receiptRecipientName:sale.receiptRequested?template.invoiceRecipientName:'',receiptPurposeText:sale.receiptRequested?template.invoicePurposeText:'',
     items:[...items.map((item,index)=>{
       const printedLine=line(item,'ja',markReducedRate);
@@ -50,7 +50,7 @@ export function buildRelayDocuments(settings:PosPrinterSettings,storeName:string
       return {...printedLine,name:[pickupCode,printedLine.name].filter(Boolean).join(' ')};
     }), ...(sale.packagingFee ? [posPackagingFeeLine(sale.packagingFee)] : [])]
   },sale.taxBreakdown);
-  if (settings.receiptEnabled) jobs.push({kind:'receipt',payload:{version:1,jobType:'receipt',printer:receiptPrinter,storeName,printedAt,...receipt}});
+  if (settings.receiptEnabled) jobs.push({kind:'receipt',payload:{version:1,jobType:'receipt',printer:sale.redeemedPoints && !sale.amount ? {...receiptPrinter,openCashDrawer:false} : receiptPrinter,storeName,printedAt,...receipt}});
   for (const job of jobs) {
     if (job.payload.printer.deviceType !== 'escpos_network') throw new Error('中継印刷は ESC/POS Wi-Fi / LAN のみ対応しています。');
     if (job.payload.receiptTemplate) {

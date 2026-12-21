@@ -2,12 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { sql } from './db';
 import { posCashStoreLock } from './pos-bowl-data';
 import { isMemberExchangeCoupon } from './loyalty';
-import { planPosRefund, refundSnapshots, PosRefundError, type RefundItem, type OptionSelection } from './pos-refund-policy';
+import { returnPosPoints } from './pos-points-server';
+import { remainingRefundPoints, planPosRefund, refundSnapshots, PosRefundError, type RefundItem, type OptionSelection } from './pos-refund-policy';
 import { relayPrintLock, cancelRefundedRelayJobs } from './store-relay-print-policy';
 import { guardPosPrintRefund, cancelIneligiblePosPrintDocuments } from './pos-print-document-ledger';
 
 export type PosRefundInput = { storeId: string; orderId: string; requestId?: string; itemIds: string[]; options: OptionSelection[]; reason: string; externalRefundConfirmed: boolean; actor: { id: string; name: string } };
-export const posRefundItemFields = `i.id::text, i.quantity, i.amount, coalesce(nullif(i.gross_amount,0),i.amount)::int as "grossAmount",
+export const posRefundItemFields = `i.id::text, i.quantity, i.amount, coalesce((o.customer_summary->>'redeemedPoints')::int,0) as "redeemedPoints", coalesce(nullif(i.gross_amount,0),i.amount)::int as "grossAmount",
  case when i.gross_amount>0 or i.discount_amount>0 or i.coupon_discount_amount>0 then i.paid_amount else i.amount end::int as "paidAmount",
  case when jsonb_typeof(o.customer_summary->'items'->i.sort_order->'packagingFeeAmount')='number'
    then (o.customer_summary->'items'->i.sort_order->>'packagingFeeAmount')::int else 0 end as "packagingFeeAmount",
@@ -22,6 +23,7 @@ export async function readPosRefundItems(orderId: string): Promise<(RefundItem &
 export async function posRefundPresentation(orderId: string, amount: number) {
   const items = await readPosRefundItems(orderId), snapshots = refundSnapshots(items, amount);
   return new Map(items.map((item, i) => [item.id, {
+    remainingPoints: remainingRefundPoints(snapshots[i], item),
     remainingPaidAmount: Math.max(0, snapshots[i].paidAmount - item.refundedAmount),
     ...(item.packagingFeeAmount ? { packagingFeeAmount: item.packagingFeeAmount } : {}),
     refundOptions: snapshots[i].options.map(option => ({ ...option, refunded: item.refundStatus === 'refunded' || item.refundedOptionKeys.includes(option.key) })),
@@ -51,7 +53,7 @@ export async function recordPosRefund(input: PosRefundInput) {
   const originalTotal = Number(order.amount) + items.reduce((n,i) => n+i.refundedAmount,0);
   const cumulativeRefund = originalTotal - Number(order.amount) + plan.amount;
   const stampQuantity = plan.updates.reduce((n,u) => n+u.stampQuantity,0);
-  const allocations = plan.updates.map(u => ({ itemId: u.id, full: u.full, amount: u.amount, options: u.options }));
+  const allocations = plan.updates.map(u => ({ itemId: u.id, full: u.full, amount: u.amount, ...(u.points ? {points: u.points} : {}), options: u.options }));
   const writes = [posCashStoreLock(input.storeId),relayPrintLock(input.storeId),
     sql`select id from pos_cash_sessions where id::text=${order.cashSessionId} for update`,
     sql`select id from store_customer_orders where id::text=${input.orderId} and store_id::text=${input.storeId} for update`,guardPosPrintRefund(input.storeId,input.orderId),
@@ -82,6 +84,7 @@ export async function recordPosRefund(input: PosRefundInput) {
         e.point_rate_basis,'refund',${`POS 返品 ${requestId}`} from earned e cross join reversed r on conflict do nothing returning member_id,points,eligible_amount)
       update member_accounts a set point_balance=greatest(0,a.point_balance+x.points),lifetime_points_earned=greatest(0,a.lifetime_points_earned+x.points),lifetime_spend_amount=greatest(0,a.lifetime_spend_amount-x.eligible_amount),
         lifetime_visit_count=greatest(0,a.lifetime_visit_count-case when ${plan.allRefunded} then 1 else 0 end),updated_at=now() from adjustment x where a.member_id=x.member_id`);
+  if (items[0]?.redeemedPoints) writes.push(returnPosPoints(input.orderId, plan.allRefunded, plan.updates.reduce((n, u) => n + u.points, 0)));
   writes.push(sql`update loyalty_stamp_ledger set stamps=greatest(0,stamps-${stampQuantity}) where order_id::text=${input.orderId}`);
   const couponIds = plan.updates.map(u => u.couponId).filter(Boolean);
   writes.push(sql`update member_coupons set status='available',used_order_id=null,used_store_id=null,used_at=null,metadata=metadata||${JSON.stringify({restoredByRefundRequestId:requestId})}::jsonb where id::text=any(${couponIds}::text[]) and used_order_id::text=${input.orderId} and status='used'`);

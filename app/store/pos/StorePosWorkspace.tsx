@@ -1,5 +1,6 @@
 "use client";
 
+import { posPointLimit, type PosPointRules } from "../../../lib/pos-points";
 import { posCampaignRulesForOrderType } from "../../../lib/pos-discount-campaigns";
 
 import { getPosPaymentLabel, posPaymentMethodsForStore, type PosPaymentMethod } from "../../../lib/pos-payment-methods";
@@ -224,8 +225,9 @@ type PosTableCheckoutRequest = {
 
 type PosTransactionItem = {
   packagingFeeAmount?: number;
+  remainingPoints?: number;
   remainingPaidAmount?: number;
-  refundOptions?: Array<{key:string;groupName:string;label:string;quantity:number;paidAmount:number;refunded:boolean}>;
+  refundOptions?: Array<{key:string;groupName:string;label:string;quantity:number;paidAmount:number;pointAmount?:number;refunded:boolean}>;
   id: string;
   pickupCode?: string;
   handedOffAt?: string;
@@ -255,6 +257,8 @@ type PosTransactionItem = {
 };
 
 type PosTransaction = {
+  pointsOnly?: boolean;
+  redeemedPoints?: number;
   id: string;
   printDocumentVersion?: number;
   packagingFee?: PosPackagingFee | null;
@@ -415,6 +419,7 @@ function getCashResponsibleEmployeeLabel(employee: PosCashResponsibleEmployee) {
 }
 
 type PosMember = {
+  pointRules?: PosPointRules | null;
   id: string;
   memberNumber: string;
   publicToken: string;
@@ -904,10 +909,15 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const sharedTakeout = sharedCounterMenu && orderType === "takeout";
   const {items,categories,optionGroups} = useLocalMenu ? dineInMenu ?? (sharedCounterMenu ? emptyPosMenu : brandMenu) : brandMenu;
   const paymentMethods = posPaymentMethodsForStore(selectedStoreId);
-  const [paymentMethod, setPaymentMethod] = useState<PosPaymentMethod>("cash");
+  const [chosenMethod, setPaymentMethod] = useState<PosPaymentMethod>("cash");
   const [cashTenderedAmount, setCashTenderedAmount] = useState("");
   const [memberLookupInput, setMemberLookupInput] = useState("");
-  const [selectedMember, setSelectedMember] = useState<PosMember | null>(null);
+  const [selectedMember, setMember] = useState<PosMember | null>(null);
+  const [pointInput, setPointInput] = useState<string | null>(null);
+  function setSelectedMember(member: PosMember | null) {
+    setPointInput(null);
+    setMember(member);
+  }
   const [memberCoupons, setMemberCoupons] = useState<PosCoupon[]>([]);
   const [selectedCouponId, setSelectedCouponId] = useState("");
   const [customerSelectedCouponId, setCustomerSelectedCouponId] = useState("");
@@ -1473,10 +1483,21 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     taxRate,
     priceTaxMode: posSettings.priceTaxMode
   });
+  const pointRules = !selectedTableCheckout && !debugMode ? selectedMember?.pointRules : null;
+  const pointLimit = pointRules ? posPointLimit(pointRules, selectedMember?.pointBalance ?? 0, unadjustedTax.payableAmount) : 0;
+  // Freeze the customer's choice. Changing the cart must never silently spend more.
+  const invalidPoints = Boolean(pointRules && pointInput !== null &&
+    (!Number.isSafeInteger(Number(pointInput)) || Number(pointInput) < pointRules.minimum || Number(pointInput) > pointLimit));
+  const redeemedPoints = pointRules && !invalidPoints ? Number(pointInput) : 0;
+  const afterPoints = unadjustedTax.payableAmount - redeemedPoints;
   const paymentRoundingAmount = selectedTableCheckout ? 0 :
-    getPosPaymentRoundingAmount(unadjustedTax.payableAmount, paymentMethod, posSettings.paymentRounding);
-  const payableAmount = unadjustedTax.payableAmount - paymentRoundingAmount;
-  const checkoutTaxBreakdown = adjustPosTaxBreakdown(counterTax?.taxBreakdown, unadjustedTax.payableAmount, taxRate, paymentRoundingAmount);
+    getPosPaymentRoundingAmount(afterPoints, chosenMethod, posSettings.paymentRounding);
+  const payableAmount = afterPoints - paymentRoundingAmount;
+  const pointsOnly = redeemedPoints > 0 && payableAmount === 0;
+  // A fully redeemed order takes no tender. Keep the chosen method only
+  // if its specific rounding rule took the final few yen off.
+  const paymentMethod = pointsOnly && !afterPoints ? "cash" : chosenMethod;
+  const checkoutTaxBreakdown = adjustPosTaxBreakdown(counterTax?.taxBreakdown, unadjustedTax.payableAmount, taxRate, redeemedPoints + paymentRoundingAmount);
   const checkoutTaxAmount = checkoutTaxBreakdown?.reduce((sum, bucket) => sum + bucket.taxAmount, 0) ?? unadjustedTax.taxAmount;
   const activeCheckoutAmount = selectedTableCheckout ? tableCheckoutAmount : payableAmount;
   const counterTakeoutBlocked = !selectedTableCheckout && sharedTakeout && cart.some(hasCounterTakeoutRestriction);
@@ -1528,16 +1549,16 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     storeId: selectedStoreId, owner: relay.owner,
     enabled: !debugMode && canUseRegister && !offlineCheckoutOnly && posSettingsStoreId === selectedStoreId && (!relay.required || Boolean(relay.owner))
   });
-  const cashTenderedValue = Number(cashTenderedAmount || 0);
+  const cashTenderedValue = pointsOnly ? 0 : Number(cashTenderedAmount || 0);
   const cashChangeAmount = paymentMethod === "cash" && cashTenderedAmount.trim() ? cashTenderedValue - activeCheckoutAmount : null;
   const canCheckout = Boolean(
     (cart.length > 0 || selectedTableCheckout) &&
     !saving &&
-    !counterTakeoutBlocked &&
+    !invalidPoints && !memberLookupLoading && !counterTakeoutBlocked &&
     bowlEvaluation.errors.length===0 &&
     canUseRegister &&
     (!offlineCheckoutOnly || (!selectedTableCheckout && !selectedMember && !selectedCouponId && !discountPresetKey && !posDiscountAmount && !hasBowlChoice && paymentMethod === "cash")) &&
-    (paymentMethod !== "cash" || (cashTenderedAmount.trim() !== "" && cashTenderedValue >= activeCheckoutAmount))
+    (pointsOnly || paymentMethod !== "cash" || (cashTenderedAmount.trim() !== "" && cashTenderedValue >= activeCheckoutAmount))
   );
   const hasCurrentTransaction = Boolean(
     cart.length > 0 ||
@@ -1603,7 +1624,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     const storedPaidAmount = Number(item.paidAmount ?? 0);
     const paidAmount = item.remainingPaidAmount ?? (storedPaidAmount > 0 ? storedPaidAmount : hasCouponBenefit ? 0 : Number(item.amount ?? 0));
     const isRefunded = item.refundStatus === "refunded";
-    const canRefund = !isRefunded && (paidAmount > 0 || hasCouponBenefit);
+    const canRefund = !isRefunded && (paidAmount > 0 || hasCouponBenefit || Boolean(selectedTransaction?.redeemedPoints));
     return { canRefund, hasCouponBenefit, isRefunded, paidAmount };
   };
   const refundableRefundItems = (selectedTransaction?.items ?? []).filter((item) => getRefundItemState(item).canRefund);
@@ -1611,6 +1632,8 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
   const selectedRefundOptionRows = (selectedTransaction?.items ?? []).flatMap(item => (item.refundOptions ?? []).filter(option => !option.refunded && selectedRefundOptions.some(selected => selected.itemId === item.id && selected.key === option.key)).map(option => ({...option,itemId:item.id})));
   const selectedRefundCount = selectedRefundItems.length + selectedRefundOptionRows.length;
   const selectedRefundPaidAmount = selectedRefundItems.reduce((sum, item) => sum + getRefundItemState(item).paidAmount, 0) + selectedRefundOptionRows.reduce((sum, option) => sum + option.paidAmount, 0);
+  const selectedRefundPoints = selectedRefundItems.reduce((n, item) => n + (item.remainingPoints ?? 0), 0)
+    + selectedRefundOptionRows.reduce((n, option) => n + (option.pointAmount ?? 0), 0);
   const selectedRefundCouponCount = selectedRefundItems.filter((item) => getRefundItemState(item).hasCouponBenefit).length;
   const canRefundSelectedItem = Boolean(canRefundSelectedTransaction && selectedRefundCount);
   const selectedItemRefundNeedsExternalConfirmation = Boolean(
@@ -1672,6 +1695,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     }
     const code = (scannedCode ?? memberLookupInput).trim();
     if (!selectedStoreId || !code || memberLookupLoading) return;
+    const lookupStore = selectedStoreId;
     setMemberLookupLoading(true);
     setMessage("");
     setMemberLookupInput(code);
@@ -1680,6 +1704,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       const params = new URLSearchParams({ storeId: selectedStoreId, code });
       const response = await fetch(`/api/store/pos/member?${params.toString()}`, { cache: "no-store" });
       const body = await response.json().catch(() => ({}));
+      if (selectedStoreIdRef.current !== lookupStore) return;
       if (!response.ok) throw new Error(body.error || "会員を確認できませんでした。");
       const scannedLanguage = String(body.selectedLanguage || "").trim();
       const member = body.member as PosMember;
@@ -1971,6 +1996,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         orderType: receiptOrderType,
         paymentMethod: String(body.paymentMethod || paymentMethod),
         paymentLabel: getPaymentDisplayLabel(String(body.paymentMethod || paymentMethod)),
+        redeemedPoints: Number(body.redeemedPoints ?? 0),
         paymentRoundingAmount: Number(body.paymentRoundingAmount ?? 0),
         note: body.offline ? `[オフライン未同期] ${String(body.note ?? note)}`.trim() : String(body.note ?? note),
         receiptRequested: isInvoice,
@@ -2003,7 +2029,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     return {
       version: 1,
       jobType: "receipt",
-      printer,
+      printer: order.redeemedPoints && !order.totalAmount ? { ...printer, openCashDrawer: false } : printer,
       storeName: stores.find((store) => store.id === selectedStoreId)?.name ?? "Foundr1 OS",
       printedAt: new Date().toISOString(),
       ...applyPosReceiptTaxBreakdown(absolutizeReceiptTemplateMedia(receiptTemplate), order)
@@ -2715,7 +2741,11 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       showCheckoutNotice("error", "オフライン会計は、会員・クーポン・割引・テーブル会計を使わない現金注文のみ対応しています。");
       return;
     }
-    if (paymentMethod === "cash" && (cashTenderedAmount.trim() === "" || cashTenderedValue < activeCheckoutAmount)) {
+    if (invalidPoints || memberLookupLoading) {
+      showCheckoutNotice("error", t("利用ポイントを確認してください。"));
+      return;
+    }
+    if (!pointsOnly && paymentMethod === "cash" && (cashTenderedAmount.trim() === "" || cashTenderedValue < activeCheckoutAmount)) {
       showCheckoutNotice("error", "現金会計はお預かり金額を合計以上で入力してください。");
       return;
     }
@@ -2726,7 +2756,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     try {
       const cartSnapshot = expandPosBowls(cart);
       const useServerPrintDocuments = navigator.onLine && !selectedTableCheckout;
-      const signature = JSON.stringify({ store: selectedStoreId, cart: cartSnapshot, orderType, counterMenuPolicyRevision, paymentMethod, activeCheckoutAmount, paymentRoundingAmount, packagingFeeAmount: packagingFee?.amount, packagingCampaignKey: packagingCampaign?.key, cashTenderedValue, note, receiptRequested, invoiceRecipient, invoicePurpose, selectedMember, selectedCouponId, discountPresetKey, discountQuote, table: selectedTableCheckout?.tableSessionKey, ...(useServerPrintDocuments ? { printMode } : {}) });
+      const signature = JSON.stringify({ store: selectedStoreId, cart: cartSnapshot, orderType, counterMenuPolicyRevision, paymentMethod, activeCheckoutAmount, redeemedPoints, paymentRoundingAmount, packagingFeeAmount: packagingFee?.amount, packagingCampaignKey: packagingCampaign?.key, cashTenderedValue, note, receiptRequested, invoiceRecipient, invoicePurpose, selectedMember, selectedCouponId, discountPresetKey, discountQuote, table: selectedTableCheckout?.tableSessionKey, ...(useServerPrintDocuments ? { printMode } : {}) });
       if (uncertainCheckoutRef.current && uncertainCheckoutRef.current.signature !== signature) {
         throw new Error("前の会計結果を確認できていません。内容を元に戻して再確認してください。");
       }
@@ -2756,6 +2786,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           relayOwner: relay.required ? relay.owner || undefined : undefined,
           cashTenderedAmount: paymentMethod === "cash" ? cashTenderedValue : null,
           tableSessionKey: selectedTableCheckout?.tableSessionKey || undefined,
+          ...(redeemedPoints ? { redeemedPoints } : {}),
           memberToken: selectedMember?.publicToken || undefined,
           memberId: selectedMember?.id || undefined,
           memberEmail: selectedMember?.email || undefined,
@@ -2923,7 +2954,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
       }
       const discountLabel = body.discountAmount ? ` / ${body.discountName || selectedDiscountPreset?.name || "割引"} -${formatYen(body.discountAmount)}` : "";
       const couponLabel = body.couponDiscountAmount ? ` / クーポン -${formatYen(body.couponDiscountAmount)}` : "";
-      const changeLabel = paymentMethod === "cash" ? ` / お釣り ${formatYen(body.cashChangeAmount ?? cashTenderedValue - body.amount)}` : "";
+      const changeLabel = pointsOnly ? ` / ${t("ポイント利用")} ${redeemedPoints} pt` : paymentMethod === "cash" ? ` / お釣り ${formatYen(body.cashChangeAmount ?? cashTenderedValue - body.amount)}` : "";
       const receiptRequestLabel = receiptRequested ? " / 領収書" : "";
       const customerDisplayLanguage = getCustomerDisplayLanguage(selectedMember);
       const savedPrintLabel = serverPrintDocuments?.pendingCount ? "会計済み・印刷待ち" : "会計を保存しました";
@@ -2942,6 +2973,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         memberMessage: selectedMember ? "いつもご利用いただきありがとうございます。" : "",
         ...getDisplayDiscountState(selectedDiscountPreset, body.discountAmount, body.discountName || "割引", customerDisplayLanguage),
         ...getDisplayCouponState(selectedCoupon, body.couponDiscountAmount, body.couponName || body.couponCode || "クーポン", customerDisplayLanguage),
+        redeemedPoints: Number(body.redeemedPoints ?? 0),
         paymentRoundingAmount: Number(body.paymentRoundingAmount ?? 0),
         subtotal: body.amount,
         ...getDisplayTaxState(body.taxAmount, body.taxRate, body.priceTaxMode),
@@ -3037,7 +3069,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     if (customerDisplayMode === "advertising" && cart.length === 0 && !selectedMember && !memberLookupInput.trim() && !configuringItem) return;
     const status = cart.length === 0 && !selectedTableCheckout && !configuringItem
       ? "idle"
-      : paymentMethod === "cash"
+      : pointsOnly ? "editing" : paymentMethod === "cash"
         ? cashTenderedAmount.trim() && cashChangeAmount !== null && cashChangeAmount >= 0
           ? "cash_change"
           : "editing"
@@ -3086,7 +3118,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
         memberMessage: selectedMember ? "いつもご利用いただきありがとうございます。" : "",
         ...getDisplayDiscountState(selectedDiscountPreset, posDiscountAmount, "", customerDisplayLanguage),
         ...getDisplayCouponState(selectedCoupon, couponDiscountAmount, "", customerDisplayLanguage),
-        paymentRoundingAmount,
+        redeemedPoints, paymentRoundingAmount,
         subtotal: activeCheckoutAmount,
         ...getDisplayTaxState(checkoutTaxAmount, taxRate),
         cashTenderedAmount: paymentMethod === "cash" && cashTenderedAmount.trim() ? cashTenderedValue : null,
@@ -3107,7 +3139,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
     }, 180);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cart, cashTenderedAmount, completedDisplayState, customerDisplayMode, memberLookupInput, orderType, paymentMethod, posSettings.externalPaymentTerminalBrand, posSettings.priceTaxMode, posSettings.printerSettings.customerDisplay.enabled, posSettings.printerSettings.receiptPrinter.connectionType, posSettings.printerSettings.receiptPrinter.deviceType, posSettings.printerSettings.receiptPrinter.identifier, selectedCoupon?.id, selectedCoupon?.name, selectedCoupon?.couponCode, selectedDiscountPreset?.key, selectedDiscountPreset?.name, selectedMember, selectedStoreId, payableAmount, paymentRoundingAmount, packagingFee?.amount, packagingFee?.quantity, packagingFee?.discount?.campaignKey, posDiscountAmount, couponDiscountAmount, taxRate, checkoutTaxAmount, canUseRegister, activeCheckoutAmount, selectedTableCheckout, tableCheckoutAmount, debugMode, debugSessionId, configuringItem, weightDraft, weighingPreviewId, optionDraft, scaleManualMode, requiresScaleConfirmation, automaticWeightReady, scaleCapture, offlineCheckoutOnly, relay.owner?.stationId, relay.owner?.token, relay.owner?.epoch, relay.required, posSettingsStoreId]);
+  }, [cart, cashTenderedAmount, completedDisplayState, customerDisplayMode, memberLookupInput, orderType, paymentMethod, posSettings.externalPaymentTerminalBrand, posSettings.priceTaxMode, posSettings.printerSettings.customerDisplay.enabled, posSettings.printerSettings.receiptPrinter.connectionType, posSettings.printerSettings.receiptPrinter.deviceType, posSettings.printerSettings.receiptPrinter.identifier, selectedCoupon?.id, selectedCoupon?.name, selectedCoupon?.couponCode, selectedDiscountPreset?.key, selectedDiscountPreset?.name, selectedMember, selectedStoreId, payableAmount, redeemedPoints, paymentRoundingAmount, packagingFee?.amount, packagingFee?.quantity, packagingFee?.discount?.campaignKey, posDiscountAmount, couponDiscountAmount, taxRate, checkoutTaxAmount, canUseRegister, activeCheckoutAmount, selectedTableCheckout, tableCheckoutAmount, debugMode, debugSessionId, configuringItem, weightDraft, weighingPreviewId, optionDraft, scaleManualMode, requiresScaleConfirmation, automaticWeightReady, scaleCapture, offlineCheckoutOnly, relay.owner?.stationId, relay.owner?.token, relay.owner?.epoch, relay.required, posSettingsStoreId]);
 
   useEffect(() => {
     if (!selectedStoreId || !canUseRegister) return;
@@ -3416,6 +3448,21 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
             <strong>{selectedMember.displayName || selectedMember.email || selectedMember.memberNumber}</strong>
             <span>{selectedMember.memberNumber} / {selectedMember.pointBalance.toLocaleString("ja-JP")} pt</span>
           </div>
+          {pointRules?.enabled ? <div className={checkoutStyles.points} data-pos-points>
+            <span>{t("ポイント利用")} · {pointRules.minimum} pt〜 · {t("利用可能")} {pointLimit} pt</span>
+            <div>
+              <button type="button" disabled={saving} aria-pressed={pointInput === null} onClick={() => setPointInput(null)}>{t("使わない")}</button>
+              <button type="button" disabled={saving || !pointLimit} aria-pressed={Boolean(pointLimit && redeemedPoints === pointLimit)}
+                onClick={() => { setPointInput(String(pointLimit)); setCashTenderedAmount(""); }}>{t("上限まで使う")}</button>
+              <input aria-label={t("利用ポイント")} inputMode="numeric" placeholder={t("指定する")} disabled={saving || (!pointLimit && pointInput === null)}
+                value={pointInput ?? ""} aria-invalid={invalidPoints} onChange={e => {
+                  setPointInput(normalizeIntegerInput(e.target.value) || null);
+                  setCashTenderedAmount("");
+                }} />
+            </div>
+            {invalidPoints ? <strong role="alert">{t("利用ポイントを確認してください。")}</strong> : null}
+            {redeemedPoints > 0 ? <strong>{t("利用後残高")} {selectedMember.pointBalance - redeemedPoints} pt</strong> : null}
+          </div> : !selectedMember.publicToken && !selectedTableCheckout ? <small>{t("ポイント利用には会員証を読み取ってください。")}</small> : null}
           {memberCoupons.length ? (
             <div className="store-pos-coupon-panel">
               <div className="store-pos-coupon-head">
@@ -4013,7 +4060,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                 {campaignShortcutState ? <strong aria-live="polite">{t(campaignShortcutState === "select" ? "特典を選択できます" : "適用中")}</strong> : null}
               </button>
               {!debugMode ? <button className="secondary-button" type="button" aria-expanded={simpleCartTool === "member"} aria-controls="pos-simple-member" onClick={() => toggleSimpleCartTool("member")}>
-                <UserRound size={18} aria-hidden="true" /> {t("会員・クーポン")}{couponDiscountAmount > 0 ? <strong>-{formatYen(couponDiscountAmount)}</strong> : null}
+                <UserRound size={18} aria-hidden="true" /> {t("会員・クーポン")}{invalidPoints ? " ⚠" : null}{couponDiscountAmount + redeemedPoints > 0 ? <strong>-{formatYen(couponDiscountAmount + redeemedPoints)}</strong> : null}
               </button> : null}
             </div>
           ) : null}
@@ -4180,6 +4227,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
           <div className="store-pos-simple-payment-view" hidden={simpleMode && (!simplePaymentOpen || simpleCheckoutComplete)}>
           {simpleMode && sharedCounterMenu && !selectedTableCheckout && visibleOrderTypeOptions.length > 1 ? renderOrderTypeSelector("payment") : null}
 
+          {pointsOnly ? <strong id="store-pos-payment-section" data-points-only>{t("ポイント利用後のお支払いは不要です。")}</strong> : <>
           <div
             className={`store-pos-payment-grid ${simpleMode ? checkoutStyles.simplePayment : ""} ${paymentMethods.length === 2 ? checkoutStyles.twoPayments : ""}`}
             id="store-pos-payment-section"
@@ -4231,6 +4279,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
             </div>
           ) : null}
 
+          </>}
           {campaignGifts.length ? (
             <div className="store-pos-simple-payment-gifts" data-pos-campaign-gifts>
               <strong>{t("プレゼント")}</strong>
@@ -4279,11 +4328,15 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                     <strong className="is-tax">{formatYen(checkoutTaxAmount)}</strong>
                   </>
                 ) : null}
+                {redeemedPoints > 0 ? <>
+                  <span>{t("ポイント利用")}</span>
+                  <strong className="is-discount">-{formatYen(redeemedPoints)}</strong>
+                </> : null}
                 {paymentRoundingAmount > 0 ? <>
                   <span>{t("端数調整")}</span>
                   <strong className="is-discount">-{formatYen(paymentRoundingAmount)}</strong>
                 </> : null}
-                {!simpleMode && (packagingFee || posSettings.priceTaxMode === "tax_excluded" || posDiscountAmount || couponDiscountAmount || paymentRoundingAmount) ? (
+                {!simpleMode && (packagingFee || posSettings.priceTaxMode === "tax_excluded" || posDiscountAmount || couponDiscountAmount || redeemedPoints || paymentRoundingAmount) ? (
                   <>
                     <span>お会計</span>
                     <strong>{formatYen(payableAmount)}</strong>
@@ -4324,7 +4377,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
             <div className="store-pos-simple-checkout-bar">
               <div><span>{t("合計")}</span><strong>{formatYen(activeCheckoutAmount)}</strong></div>
               <button className="primary-button" type="button" aria-controls="store-pos-payment-section" onClick={openSimplePayment}
-                disabled={saving || (!cart.length && !selectedTableCheckout)}>
+                disabled={saving || invalidPoints || memberLookupLoading || (!cart.length && !selectedTableCheckout)}>
                 <ShoppingCart size={20} aria-hidden="true" /> {t("会計へ")}
               </button>
             </div>
@@ -4415,7 +4468,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                           <span>{t("会計番号")} {transaction.pickupCode}</span>
                         </>
                       ) : <strong>{t("会計番号")} {transaction.pickupCode}</strong>}
-                      <span>{transaction.createdLabel} / {t(getPosPaymentLabel(transaction.paymentMethod))}</span>
+                      <span>{transaction.createdLabel} / {t(transaction.pointsOnly ? "ポイント利用" : getPosPaymentLabel(transaction.paymentMethod))}</span>
                     </div>
                     <div>
                       <b>{formatYen(transaction.amount)}</b>
@@ -4463,7 +4516,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
 
                       <div className="store-pos-transaction-meta">
                         <span>{selectedTransaction.createdLabel}</span>
-                        <span>{t(getPosPaymentLabel(selectedTransaction.paymentMethod))}</span>
+                        <span>{t(selectedTransaction.pointsOnly ? "ポイント利用" : getPosPaymentLabel(selectedTransaction.paymentMethod))}</span>
                         {selectedTransaction.orderType ? <span>{getOrderTypeLabel(selectedTransaction.orderType)}</span> : null}
                         <span>担当 {selectedTransaction.cashierName || "-"}</span>
                       </div>
@@ -4475,6 +4528,9 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                         </div>
                       ) : null}
 
+                      {selectedTransaction.redeemedPoints ? <div className="store-pos-transaction-cash">
+                        <span>{t("ポイント利用")}</span><strong>{selectedTransaction.redeemedPoints} pt</strong>
+                      </div> : null}
                       {selectedTransaction.packagingFee ? <div className="store-pos-transaction-cash">
                         <span>{t(posPackagingFeeName)} · {selectedTransaction.packagingFee.quantity} × {formatYen(selectedTransaction.packagingFee.unitAmount)}</span>
                         <strong>{formatYen(selectedTransaction.packagingFee.amount)}</strong>
@@ -4542,13 +4598,13 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                               {(item.refundOptions ?? []).map(option => {
                                 const selected = selectedRefundOptions.some(value => value.itemId === item.id && value.key === option.key);
                                 return <button key={option.key} data-pos-refund-option={`${item.id}/${option.key}`} data-refunded={option.refunded} type="button" className={selected ? refundStyles.selected : ""} aria-pressed={selected}
-                                  disabled={!canRefundSelectedTransaction || refundSaving || isItemRefunded || option.refunded || option.paidAmount <= 0}
+                                  disabled={!canRefundSelectedTransaction || refundSaving || isItemRefunded || option.refunded || (option.paidAmount <= 0 && !option.pointAmount)}
                                   onClick={() => {
                                     setSelectedRefundItemIds(current => current.filter(id => id !== item.id));
                                     setSelectedRefundOptions(current => selected ? current.filter(value => value.itemId !== item.id || value.key !== option.key) : [...current,{itemId:item.id,key:option.key}]);
                                   }}>
                                   <span><strong>{option.label}{option.quantity > 1 ? ` × ${option.quantity}` : ""}</strong><small>{option.groupName}</small></span>
-                                  <span><strong>{formatYen(option.paidAmount)}</strong><small>{t(option.refunded ? "返金済み" : selected ? "追加選択肢を返品" : "選択")}</small></span>
+                                  <span><strong>{formatYen(option.paidAmount)}{option.pointAmount ? ` + ${option.pointAmount} pt` : ""}</strong><small>{t(option.refunded ? "返金済み" : selected ? "追加選択肢を返品" : "選択")}</small></span>
                                 </button>;
                               })}
                             </div> : null}
@@ -4596,6 +4652,7 @@ export default function StorePosWorkspace({ debugMode: initialDebugMode = false 
                       {selectedTransaction.refundReason ? <small>返金理由: {selectedTransaction.refundReason}</small> : null}
                       <div className={selectedRefundCount ? "store-pos-selected-refund-item is-selected" : "store-pos-selected-refund-item"}>
                         <span>返品対象</span>
+                        {selectedRefundPoints > 0 ? <strong>{t("利用ポイント返還")} +{selectedRefundPoints} pt</strong> : null}
                         <strong>{selectedRefundCount ? t("{count} 件を返品", { count: selectedRefundCount }) : "返品する商品がありません"}</strong>
                         <small>
                           {selectedRefundCount

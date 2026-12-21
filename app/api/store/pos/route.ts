@@ -39,7 +39,9 @@ import { isPosSellableItem } from "../../../../lib/pos-catalog-policy";
 import { requireOsSession } from "../../../../lib/api-auth";
 import { createPickupCode, findCustomerOrderById } from "../../../../lib/customer-orders";
 import { sql } from "../../../../lib/db";
-import { awardLoyaltyForPaidOrder, calculateCouponDiscount, getUsableMemberCoupon, isMemberExchangeCoupon, resolveMemberForOrder } from "../../../../lib/loyalty";
+import { posPointLimit } from "../../../../lib/pos-points";
+import { debitPosPoints, readPosPointRules } from "../../../../lib/pos-points-server";
+import { findMember, awardLoyaltyForPaidOrder, calculateCouponDiscount, getUsableMemberCoupon, isMemberExchangeCoupon, resolveMemberForOrder } from "../../../../lib/loyalty";
 import { ensureProductionTasksForOrder } from "../../../../lib/order-production";
 import { publishCustomerOrderEvent } from "../../../../lib/order-realtime";
 import { normalizePosPrinterSettings } from "../../../../lib/pos-printer";
@@ -108,6 +110,7 @@ type PosCheckoutBody = {
   dineInAssociationVersion?: number;
   memberId?: string;
   memberToken?: string;
+  redeemedPoints?: number;
   memberPhone?: string;
   memberEmail?: string;
   memberName?: string;
@@ -979,6 +982,7 @@ export async function POST(request: Request) {
   const paymentMethod = resolvePosPaymentMethod(storeId, normalizeText(body.paymentMethod) || "cash");
   const memberId = normalizeText(body.memberId);
   const memberToken = normalizeText(body.memberToken);
+  const redeemedPoints = body.redeemedPoints === undefined ? 0 : body.redeemedPoints;
   const memberPhone = normalizeText(body.memberPhone);
   const memberEmail = normalizeText(body.memberEmail);
   const memberName = normalizeText(body.memberName);
@@ -998,6 +1002,10 @@ export async function POST(request: Request) {
   catch (error) { return Response.json({ error: error instanceof Error ? error.message : '宛名を確認してください。' }, { status: 400 }); }
   const durablePrintDocuments = body.printDocumentVersion === 1 && !tableSessionKey;
   if (durablePrintDocuments && !["auto", "deferred", "none"].includes(String(body.printMode))) return Response.json({ error: "伝票の印刷方法を選択してください。" }, { status: 400 });
+  if (!Number.isSafeInteger(redeemedPoints) || redeemedPoints < 0 ||
+      (redeemedPoints && (offlineQueued || tableSessionKey || !memberId || !memberToken || !offlineClientOrderId))) {
+    return Response.json({ error: "オンラインで会員証を読み取り、利用ポイントを確認してください。" }, { status: 400 });
+  }
   const cartItems = Array.isArray(body.items) ? body.items : [];
 
   if (!storeId || (!tableSessionKey && cartItems.length === 0)) {
@@ -1625,7 +1633,8 @@ export async function POST(request: Request) {
     ? offlinePickupCode : createPickupCode("D"));
   const brandId = normalizedItems[0]?.brandId ?? null;
   const firstItemName = normalizedItems[0]?.name ?? "";
-  const member = await resolveMemberForOrder({
+  const pointRules = redeemedPoints ? await readPosPointRules() : null;
+  const member = redeemedPoints ? await findMember({ memberToken }) : await resolveMemberForOrder({
     memberId,
     memberToken,
     phone: memberPhone,
@@ -1633,6 +1642,9 @@ export async function POST(request: Request) {
     displayName: memberName,
     metadata: { source: "store_pos" }
   });
+  if (redeemedPoints && (!member || member.id !== memberId || member.status !== "active" || member.publicToken !== memberToken)) {
+    return Response.json({ error: "会員証をもう一度読み取ってください。" }, { status: 403 });
+  }
   let coupon: Awaited<ReturnType<typeof getUsableMemberCoupon>> | null = null;
   let couponDiscountAmount = 0;
   let couponItemIndex = -1;
@@ -1698,14 +1710,24 @@ export async function POST(request: Request) {
     taxRate,
     priceTaxMode: posSettings.priceTaxMode
   });
-  const paymentRoundingAmount = getPosPaymentRoundingAmount(unadjustedTax.amount, paymentMethod, posSettings.paymentRounding);
-  const amount = unadjustedTax.amount - paymentRoundingAmount;
-  const taxBreakdown = adjustPosTaxBreakdown(counterTax?.taxBreakdown, unadjustedTax.amount, taxRate, paymentRoundingAmount);
-  const taxSummary = paymentRoundingAmount && taxBreakdown
+  if (pointRules && (redeemedPoints < pointRules.minimum ||
+      redeemedPoints > posPointLimit(pointRules, member?.pointBalance ?? 0, unadjustedTax.amount))) {
+    return await findRecordedCheckout() ?? Response.json({ error: "ポイント残高または利用条件が変わりました。会員証を再確認してください。" }, { status: 409 });
+  }
+  const afterPoints = unadjustedTax.amount - redeemedPoints;
+  const paymentRoundingAmount = getPosPaymentRoundingAmount(afterPoints, paymentMethod, posSettings.paymentRounding);
+  const amount = afterPoints - paymentRoundingAmount;
+  const pointsOnly = redeemedPoints > 0 && amount === 0;
+  if (pointsOnly && (paymentMethod === "cash" ? cashTenderedAmount !== 0 : !afterPoints || cashTenderedAmount !== null)) {
+    return Response.json({ error: "ポイント利用後のお支払いは不要です。" }, { status: 409 });
+  }
+  const adjustment = redeemedPoints + paymentRoundingAmount;
+  const taxBreakdown = adjustPosTaxBreakdown(counterTax?.taxBreakdown, unadjustedTax.amount, taxRate, adjustment);
+  const taxSummary = adjustment && taxBreakdown
     ? { taxableAmount: posSettings.priceTaxMode === "tax_excluded" ? amount - taxBreakdown[0].taxAmount : amount,
         taxAmount: taxBreakdown.reduce((sum, bucket) => sum + bucket.taxAmount, 0) }
     : unadjustedTax;
-  const requiresPaymentQuote = paymentRoundingAmount > 0 || body.paymentRoundingQuote !== undefined;
+  const requiresPaymentQuote = adjustment > 0 || body.paymentRoundingQuote !== undefined;
   if (requiresPaymentQuote && (body.paymentRoundingQuote !== paymentRoundingAmount || typeof body.offlineExpectedAmount !== "number" || !Number.isSafeInteger(offlineExpectedAmount) || offlineExpectedAmount < 0)) {
     return await findRecordedCheckout() ?? Response.json({ error: "会計金額を確認できません。POS を再読み込みしてください。" }, { status: 409 });
   }
@@ -1728,7 +1750,7 @@ export async function POST(request: Request) {
   const posItemFulfillment = createPosItemFulfillmentSnapshot(normalizedItems.map((item, index) => ({ ...item, orderItemId: orderItemIds[index] })), handoffTime);
   const printSnapshots = durablePrintDocuments ? buildPosPrintDocumentSnapshots(posSettings.printerSettings,
     access.stores.find(store => store.id === storeId)?.name || 'Foundr1 STORE', {
-      pickupCode, orderType, paymentMethod, amount, subtotalAmount: chargedSubtotal, packagingFee, discountAmount: posDiscountAmount, couponDiscountAmount, paymentRoundingAmount,
+      pickupCode, orderType, paymentMethod, amount, subtotalAmount: chargedSubtotal, packagingFee, discountAmount: posDiscountAmount, couponDiscountAmount, redeemedPoints, paymentRoundingAmount,
       taxAmount: taxSummary.taxAmount, taxRate, taxBreakdown, cashTenderedAmount, cashChangeAmount, receiptRequested, ...invoiceDetails, note,
       memberLanguage: normalizeMemberLanguage(member?.preferredLanguage || memberLanguage), cashierName: session.name
     }, normalizedItems.map((item, index) => ({ ...item, orderItemId: orderItemIds[index] })),
@@ -1799,6 +1821,7 @@ export async function POST(request: Request) {
         taxAmount: taxSummary.taxAmount,
         taxRate,
         taxBreakdown,
+        redeemedPoints, pointsOnly,
         paymentRoundingAmount,
         priceTaxMode: posSettings.priceTaxMode,
         discountPresetKey,
@@ -1969,6 +1992,7 @@ export async function POST(request: Request) {
     `);
   }
 
+  if (pointRules) writes.push(debitPosPoints(orderId, memberToken, redeemedPoints, session.id, pointRules));
   if (coupon && member?.id) {
     writes.push(sql`update member_coupons set status='used', used_order_id=${orderId}::uuid,
       used_store_id=${storeId}::uuid, used_at=now()
@@ -1990,7 +2014,7 @@ export async function POST(request: Request) {
   if (!durablePrintDocuments && relayPrinting && relayStation) {
     let documents;
     try { documents = buildRelayDocuments(posSettings.printerSettings, access.stores.find(s=>s.id===storeId)?.name || 'Foundr1 STORE', {
-      pickupCode,orderType,paymentMethod,amount,subtotalAmount:chargedSubtotal,packagingFee,discountAmount:posDiscountAmount,couponDiscountAmount,paymentRoundingAmount,
+      pickupCode,orderType,paymentMethod,amount,subtotalAmount:chargedSubtotal,packagingFee,discountAmount:posDiscountAmount,couponDiscountAmount,redeemedPoints,paymentRoundingAmount,
       taxAmount:taxSummary.taxAmount,taxRate,taxBreakdown,cashTenderedAmount,cashChangeAmount,receiptRequested,...invoiceDetails,note,
       memberLanguage:normalizeMemberLanguage(member?.preferredLanguage || memberLanguage)
     },normalizedItems,servingTickets); } catch(e) { return Response.json({error:e instanceof Error?e.message:'印刷設定を確認してください。'},{status:409}); }
@@ -2045,7 +2069,7 @@ export async function POST(request: Request) {
         const failure = new PosCashSessionChangedError();
         return Response.json({ error: failure.message, code: failure.code }, { status: failure.status });
       }
-      return Response.json({ error: "会計リクエストまたはクーポンの状態が変わりました。会計は保存していません。内容を確認してください。" }, { status: 409 });
+      return Response.json({ error: redeemedPoints ? "ポイント残高・利用条件または会計内容が変わりました。会計は保存していません。" : "会計リクエストまたはクーポンの状態が変わりました。会計は保存していません。内容を確認してください。" }, { status: 409 });
     }
     throw error;
   }
@@ -2091,6 +2115,7 @@ export async function POST(request: Request) {
     taxAmount: taxSummary.taxAmount,
     taxRate,
     taxBreakdown,
+    redeemedPoints, pointsOnly,
     paymentRoundingAmount,
     priceTaxMode: posSettings.priceTaxMode,
     discountAmount: posDiscountAmount,
@@ -2102,7 +2127,7 @@ export async function POST(request: Request) {
     couponDiscountAmount,
     cashTenderedAmount,
     cashChangeAmount,
-    loyaltyMember,
+    loyaltyMember: loyaltyMember ? { ...loyaltyMember, publicToken: undefined } : null,
     diningSessionId,
     diningSeatLabel: "",
     todaySummary

@@ -1,8 +1,8 @@
 /** Refunds use immutable checkout prices, never the current menu. All amounts are JPY. */
-export type RefundOption = { key: string; groupName: string; label: string; quantity: number; grossAmount: number; paidAmount: number };
-export type RefundSnapshot = { version: 1; paidAmount: number; customizations: Record<string, unknown>[]; labels: Record<string, unknown>; options: RefundOption[] };
+export type RefundOption = { key: string; pointAmount?: number; groupName: string; label: string; quantity: number; grossAmount: number; paidAmount: number };
+export type RefundSnapshot = { version: 1; pointAmount?: number; paidAmount: number; customizations: Record<string, unknown>[]; labels: Record<string, unknown>; options: RefundOption[] };
 export type RefundItem = {
-  id: string; quantity: number; amount: number; grossAmount: number; paidAmount: number; packagingFeeAmount?: number;
+  id: string; redeemedPoints?: number; quantity: number; amount: number; grossAmount: number; paidAmount: number; packagingFeeAmount?: number;
   discountAmount: number; couponDiscountAmount: number; couponId: string; exchangeCoupon?: boolean;
   refundStatus: string; refundedAmount: number; customizations: unknown;
   refundSnapshot: RefundSnapshot | null; refundedOptionKeys: string[];
@@ -25,7 +25,13 @@ const strings = (v: unknown) => Array.isArray(v) ? v.map(x => String(x ?? '')) :
 export function refundSnapshots(items: RefundItem[], orderAmount: number): RefundSnapshot[] {
   // amount is the remaining order balance. Item refunded amounts retain every prior refund.
   const originalTotal = orderAmount + items.reduce((sum, item) => sum + item.refundedAmount, 0);
-  const taxedPaidAmounts = allocateRefundYen(originalTotal, items.map(item => item.paidAmount));
+  // Freeze both tenders by line. Use the same weights for both, even
+  // when there was no cash left to refund, including a points-only order.
+  const points = items[0]?.redeemedPoints ?? 0;
+  const weights = items.map(item => item.paidAmount);
+  const taxedPaidAmounts = allocateRefundYen(originalTotal, weights);
+  const pointShares = allocateRefundYen(points, weights);
+  const totals = taxedPaidAmounts.map((n, i) => n + pointShares[i]);
   return items.map((item, index) => {
     if (item.refundSnapshot?.version === 1) return item.refundSnapshot;
     const customizations = groups(item.customizations);
@@ -55,11 +61,21 @@ export function refundSnapshots(items: RefundItem[], orderAmount: number): Refun
       const base = Math.min(coupon, afterDiscount[0]);
       couponShares = [base, ...allocateRefundYen(coupon - base, afterDiscount.slice(1))];
     } else couponShares = allocateRefundYen(coupon, afterDiscount);
-    const paidShares = allocateRefundYen(Math.max(0, taxedPaidAmounts[index] - packagingFee), afterDiscount.map((n, i) => Math.max(0, n - couponShares[i])));
-    options.forEach((option, i) => { option.paidAmount = paidShares[i + 1]; });
-    return { version: 1, paidAmount: taxedPaidAmounts[index], customizations, options,
+    const combined = allocateRefundYen(Math.max(0, totals[index] - packagingFee), afterDiscount.map((n, i) => Math.max(0, n - couponShares[i])));
+    combined[0] += Math.min(packagingFee, totals[index]);
+    const pointParts = allocateRefundYen(pointShares[index], combined);
+    options.forEach((option, i) => {
+      option.paidAmount = combined[i + 1] - pointParts[i + 1];
+      if (pointParts[i + 1]) option.pointAmount = pointParts[i + 1];
+    });
+    return { version: 1, paidAmount: taxedPaidAmounts[index], ...(points ? { pointAmount: pointShares[index] } : {}), customizations, options,
       labels: { sizeKey: item.sizeKey, size: item.size, temperature: item.temperature, sweetness: item.sweetness, ice: item.ice, optionKey: item.optionKey, option: item.option, toppingKeys: item.toppingKeys, toppings: item.toppings } };
   });
+}
+export function remainingRefundPoints(snapshot: RefundSnapshot, item: RefundItem) {
+  if (item.refundStatus === 'refunded') return 0;
+  return (snapshot.pointAmount ?? 0) - snapshot.options.reduce((n, o) =>
+    n + (item.refundedOptionKeys?.includes(o.key) ? o.pointAmount ?? 0 : 0), 0);
 }
 export function activeRefundCustomizations(snapshot: RefundSnapshot, refundedKeys: string[]) {
   const removed = new Set(refundedKeys);
@@ -95,15 +111,16 @@ export function planPosRefund(items: RefundItem[], orderAmount: number, itemIds:
     const remaining = snapshot.paidAmount - item.refundedAmount;
     const selectedOptions = selected.map(s => {
       const option = snapshot.options.find(o => o.key === s.key);
-      if (!option || option.paidAmount <= 0) throw new PosRefundError('金額を確認できない追加選択肢は返金できません。');
+      if (!option || (option.paidAmount <= 0 && !option.pointAmount)) throw new PosRefundError('金額を確認できない追加選択肢は返金できません。');
       if (prior.includes(s.key)) throw new PosRefundError('返金済みの追加選択肢が含まれています。', 409);
       return option;
     });
     const amount = full ? remaining : selectedOptions.reduce((sum, o) => sum + o.paidAmount, 0);
-    if (amount < 0 || amount > remaining || (!full && amount <= 0) || (full && amount === 0 && !item.couponId && !item.couponDiscountAmount)) throw new PosRefundError('返金可能な残額を確認してください。', 409);
+    const points = full ? remainingRefundPoints(snapshot, item) : selectedOptions.reduce((n, o) => n + (o.pointAmount ?? 0), 0);
+    if (amount < 0 || amount > remaining || (!points && !amount && (!full || (!item.couponId && !item.couponDiscountAmount && !item.redeemedPoints)))) throw new PosRefundError('返金可能な残額を確認してください。', 409);
     const keys = [...prior, ...selectedOptions.map(o => o.key)];
     const customizations = activeRefundCustomizations(snapshot, keys);
-    return [{ id: item.id, full, amount, snapshot, refundedOptionKeys: keys, options: selectedOptions,
+    return [{ id: item.id, full, amount, points, snapshot, refundedOptionKeys: keys, options: selectedOptions,
       customizations, labels: activeRefundLabels(customizations), refundedAmount: item.refundedAmount + amount,
       couponId: full ? item.couponId : '', quantity: full ? item.quantity : 0,
       stampQuantity: full && String(snapshot.labels.sizeKey || snapshot.labels.size || '').toLowerCase() !== 's' ? item.quantity : 0 }];

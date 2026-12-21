@@ -1,3 +1,5 @@
+import { validPosPointRules } from "../../../../lib/pos-points";
+import { readPosPointRules, savePosPointRules } from "../../../../lib/pos-points-server";
 import { requireOsSession } from "../../../../lib/api-auth";
 import { adjustMemberStamps, createMemberAppAnnouncement, getEmailNotificationTemplates, getLoyaltyDashboard, getLoyaltyRewardSettings, getLoyaltyTierSettings, issueMemberCoupon, resendMemberCouponEmail, updateEmailNotificationTemplates, updateLoyaltyRewardSettings, updateLoyaltyTierSettings, upsertMember } from "../../../../lib/loyalty";
 
@@ -12,13 +14,14 @@ export async function GET() {
   if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
   if (!["owner", "manager"].includes(session.role)) return Response.json({ error: "権限がありません。" }, { status: 403 });
 
-  const [dashboard, rewardSettings, tierSettings, emailTemplates] = await Promise.all([
+  const [dashboard, rewardSettings, tierSettings, emailTemplates, pointRules] = await Promise.all([
     getLoyaltyDashboard(),
     getLoyaltyRewardSettings(),
     getLoyaltyTierSettings(),
-    getEmailNotificationTemplates()
+    getEmailNotificationTemplates(),
+    readPosPointRules()
   ]);
-  return Response.json({ ...dashboard, rewardSettings, tierSettings, emailTemplates }, { headers: { "Cache-Control": "no-store" } });
+  return Response.json({ ...dashboard, rewardSettings, tierSettings, emailTemplates, pointRules }, { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function POST(request: Request) {
@@ -27,6 +30,13 @@ export async function POST(request: Request) {
   if (!["owner", "manager"].includes(session.role)) return Response.json({ error: "権限がありません。" }, { status: 403 });
 
   const body = await request.json().catch(() => ({})) as Record<string, unknown>;
+  if (body.action === "update_pos_points") {
+    const rules = body.pointRules;
+    if (!validPosPointRules(rules)) return Response.json({ error: "ポイントの下限と上限を確認してください。" }, { status: 400 });
+    const { enabled, minimum, capType, cap } = rules;
+    await savePosPointRules({ enabled, minimum, capType, cap }, session.id);
+    return Response.json({ ok: true, pointRules: { enabled, minimum, capType, cap } });
+  }
   if (normalizeText(body.action) === "update_reward_settings") {
     try {
       const rewardSettings = await updateLoyaltyRewardSettings(body.rewardSettings as Record<string, unknown>, session.id);

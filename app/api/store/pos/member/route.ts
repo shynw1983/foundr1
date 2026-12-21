@@ -1,3 +1,4 @@
+import { readPosPointRules } from "../../../../../lib/pos-points-server";
 import { requireOsSession } from "../../../../../lib/api-auth";
 import { findMember, getMemberAvailableCoupons, issueAutomaticLoyaltyRewardsForMember } from "../../../../../lib/loyalty";
 import { getScopedStoreFilter, getStoreOrderAccess } from "../../../../../lib/store-order-access";
@@ -65,5 +66,12 @@ export async function GET(request: Request) {
 
   await issueAutomaticLoyaltyRewardsForMember(member.id);
   const coupons = await getMemberAvailableCoupons(member.id);
-  return Response.json({ member, coupons, selectedCouponId: couponId, selectedLanguage: language });
+  // A phone, email or membership number can identify an account for earning,
+  // but must not disclose the card credential needed to spend points.
+  const card = member.publicToken === code;
+  const pointRules = card ? await readPosPointRules() : null;
+  return Response.json({
+    member: { ...member, publicToken: card ? member.publicToken : "", pointRules },
+    coupons, selectedCouponId: couponId, selectedLanguage: language
+  }, { headers: { "Cache-Control": "no-store" } });
 }

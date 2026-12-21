@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { validPosPointRules, type PosPointRules } from "../../../lib/pos-points";
 import { normalizeDecimalInput, normalizeIntegerInput } from "../../../lib/number-input";
 import { MobileNavMenu } from "../components/MobileNavMenu";
 import { OsNavList } from "../components/OsNavList";
@@ -140,7 +141,7 @@ type LoyaltyTierSetting = {
   evaluationWindowDays: number;
   requiredSpendAmount: number;
   requiredVisitCount: number;
-  pointMultiplier: number;
+  pointMultiplier: number | string;
   isActive: boolean;
 };
 
@@ -171,6 +172,7 @@ type MemberAppAnnouncement = {
 };
 
 type LoyaltyDashboard = {
+  pointRules?: PosPointRules;
   summary: LoyaltySummary;
   recentMembers: LoyaltyMember[];
   recentLedger: LoyaltyLedger[];
@@ -237,6 +239,8 @@ function formatDateTime(value: string) {
 function getMovementLabel(value: string) {
   if (value === "earn") return "付与";
   if (value === "refund_reversal") return "キャンセル";
+  if (value === "redeem_return") return "利用ポイント返還";
+  if (value === "item_refund_reversal") return "付与取消";
   if (value === "redeem") return "利用";
   if (value === "manual_adjustment") return "調整";
   return value || "-";
@@ -320,6 +324,9 @@ export default function LoyaltyPage() {
     stamps: "0",
     note: ""
   });
+  const [pointRules, setPointRules] = useState<PosPointRules | null>(null);
+  const [pointSaving, setPointSaving] = useState(false);
+  const [pointMessage, setPointMessage] = useState("");
   const [rewardSettings, setRewardSettings] = useState<LoyaltyRewardSettings>(defaultRewardSettings);
   const [tierSettings, setTierSettings] = useState<LoyaltyTierSetting[]>(defaultTierSettings);
   const [emailTemplates, setEmailTemplates] = useState<EmailNotificationTemplate[]>([]);
@@ -362,6 +369,7 @@ export default function LoyaltyPage() {
   }
 
   function syncDashboard(body: Partial<LoyaltyDashboard>) {
+    if (body.pointRules) setPointRules(body.pointRules);
     const nextRewardSettings = body.rewardSettings
       ? { ...defaultRewardSettings, ...body.rewardSettings }
       : rewardSettings;
@@ -502,6 +510,30 @@ export default function LoyaltyPage() {
     }
   }
 
+  function editPointRules(patch: Partial<PosPointRules>) {
+    setPointRules(current => current && ({ ...current, ...patch }));
+    setPointMessage("");
+  }
+
+  async function savePointRules() {
+    if (pointSaving || !validPosPointRules(pointRules)) return;
+    setPointSaving(true);
+    setPointMessage("");
+    try {
+      const response = await fetch("/api/os/loyalty", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "update_pos_points", pointRules })
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error();
+      setPointMessage("ポイント利用設定を保存しました。");
+    } catch {
+      setPointMessage("ポイント利用設定を保存できませんでした。");
+    } finally {
+      setPointSaving(false);
+    }
+  }
+
   async function saveRewardSettings() {
     if (ruleSaving) return;
     setRuleSaving(true);
@@ -528,6 +560,10 @@ export default function LoyaltyPage() {
 
   async function saveTierSettings() {
     if (tierSaving) return;
+    if (tierSettings.some(tier => tier.pointMultiplier === "" || !Number.isFinite(Number(tier.pointMultiplier)) || Number(tier.pointMultiplier) > 10)) {
+      setMessage("ポイント倍率は 0〜10 で入力してください。");
+      return;
+    }
     setTierSaving(true);
     setMessage("");
     try {
@@ -806,6 +842,32 @@ export default function LoyaltyPage() {
           </button>
         </section>
 
+        {pointRules && <section className="panel loyalty-rule-panel" data-pos-point-rules>
+          <h3>店頭 POS のポイント利用</h3>
+          <p>全店舗共通。1 pt = 1 円。割引・クーポン適用後、端数調整前の金額に対して 1 pt 単位で利用できます。</p>
+          <div className="loyalty-settings-grid">
+            <label className="loyalty-toggle-row">
+              <input type="checkbox" disabled={pointSaving} checked={pointRules.enabled} onChange={e => editPointRules({ enabled: e.target.checked })} />
+              <span>ポイント利用</span>
+            </label>
+            <label><span>最低利用ポイント</span>
+              <input disabled={pointSaving} inputMode="numeric" value={pointRules.minimum || ""} onChange={e => editPointRules({ minimum: Number(normalizeIntegerInput(e.target.value)) })} />
+            </label>
+            <label><span>上限の設定方法</span>
+              <select disabled={pointSaving} value={pointRules.capType} onChange={e => editPointRules({ capType: e.target.value === "points" ? "points" : "percent" })}>
+                <option value="percent">お支払い金額の割合</option>
+                <option value="points">固定ポイント数</option>
+              </select>
+            </label>
+            <label><span>{pointRules.capType === "percent" ? "利用上限（%）" : "利用上限（pt）"}</span>
+              <input disabled={pointSaving} inputMode="numeric" value={pointRules.cap || ""} onChange={e => editPointRules({ cap: Number(normalizeIntegerInput(e.target.value)) })} />
+            </label>
+          </div>
+          {!validPosPointRules(pointRules) ? <strong role="alert">ポイントの下限と上限を確認してください。</strong> : null}
+          <button type="button" className="primary-button" disabled={pointSaving || !validPosPointRules(pointRules)} onClick={savePointRules}>ポイント利用設定を保存</button>
+          <span role="status">{pointMessage}</span>
+        </section>}
+
         <section className="panel loyalty-tier-panel">
           <div className="panel-title">
             <div>
@@ -813,6 +875,7 @@ export default function LoyaltyPage() {
               <h3>ランク設定</h3>
             </div>
           </div>
+          <p>判定期間内の購入額と来店数の両方を満たすと、次回から上位ランクの倍率が適用されます。</p>
           <div className="loyalty-tier-grid">
             {tierSettings.map((tier, index) => (
               <article className="loyalty-tier-card" key={tier.tierKey || index}>
@@ -842,7 +905,8 @@ export default function LoyaltyPage() {
                 </label>
                 <label>
                   <span>ポイント倍率</span>
-                  <input value={tier.pointMultiplier} onChange={(event) => updateTier(index, { pointMultiplier: Number(normalizeDecimalInput(event.target.value)) || 0 })} inputMode="decimal" />
+                  <small>¥1,000 → {Math.floor(1000 * Number(tier.pointMultiplier) / Math.max(1, rewardSettings.basePointRateBasis))} pt</small>
+                  <input value={tier.pointMultiplier} onChange={(event) => updateTier(index, { pointMultiplier: normalizeDecimalInput(event.target.value) })} inputMode="decimal" />
                 </label>
                 <label className="loyalty-toggle-row">
                   <input type="checkbox" checked={tier.isActive} onChange={(event) => updateTier(index, { isActive: event.target.checked })} />

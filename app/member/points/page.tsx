@@ -47,7 +47,8 @@ function formatDate(value: string, noExpiryLabel = "期限なし") {
 
 function movementLabel(value: string, text: typeof memberText[keyof typeof memberText]) {
   if (value === "earn") return text.movementEarn;
-  if (value === "refund_reversal") return text.movementReversal;
+  if (value === "redeem_return") return text.movementReturn;
+  if (value === "refund_reversal" || value === "item_refund_reversal") return text.movementReversal;
   if (value === "redeem") return text.movementRedeem;
   return value || "-";
 }

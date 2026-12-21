@@ -70,6 +70,7 @@ export const memberText: Record<MemberLanguage, {
   dateNoExpiry: string;
   movementEarn: string;
   movementRedeem: string;
+  movementReturn: string;
   movementReversal: string;
   couponApplied: string;
   oneCupExchange: string;
@@ -212,7 +213,7 @@ export const memberText: Record<MemberLanguage, {
     dateNoExpiry: "期限なし",
     movementEarn: "付与",
     movementRedeem: "利用",
-    movementReversal: "キャンセル",
+    movementReturn: "利用ポイント返還", movementReversal: "キャンセル",
     couponApplied: "クーポン適用",
     oneCupExchange: "1杯交換",
     purchaseHistory: "購入履歴",
@@ -285,7 +286,7 @@ export const memberText: Record<MemberLanguage, {
     codeDigit: (index: number) => `確認コード ${index} 桁目`
   },
   zh: {
-    member: "会员", signedIn: "已登录", memberNumber: "会员编号", memberMenu: "会员菜单", memberCard: "会员卡", editMemberInfo: "编辑会员信息", ordersAndReceipts: "购买记录・收据", backToCard: "返回会员卡", returnToSite: "返回网站", signOut: "退出登录", switchAccount: "使用其他账号登录", refresh: "刷新", loadingAuth: "正在读取登录状态", preparingAuth: "正在准备认证页面。", signedOutTitle: "已退出登录", signedOutDescription: "请重新登录或继续注册新会员。", loginOrRegister: "登录或注册会员", loginDescription: "输入邮箱接收验证码，即可显示会员卡。", memberCardTitle: "会员卡", memberCardDescription: "可查看积分、优惠券和品牌通用会员编号。", pointsCouponsNumber: "可查看积分、优惠券和品牌通用会员编号。", returningTitle: "正在返回网站", checkingMemberTitle: "正在确认会员信息", returningBody: "将自动返回预约页面。", preparingReturnBody: "正在准备与返回网站联动。", syncMemberTitle: "正在同步会员信息", syncMemberBody: "正在根据登录信息创建 Foundr1 会员。", memberNo: "会员编号", presentAtStore: "请在店头出示", couponSelected: "已选择优惠券", availableCoupons: (count: number) => `可用优惠券 ${count} 张`, points: "积分", pointRate: "1 pt = 1 日元", rank: "等级", visits: (count: number) => `到店 ${count.toLocaleString("ja-JP")} 次`, lifetimeSpend: "累计购买", webPosShared: "Web / POS 通用", stampCard: "印章卡", nextStampPreparing: "下一张印章卡准备中。", totalStamps: (count: number) => `累计 ${count.toLocaleString("ja-JP")} stamp`, rewardsAvailable: (count: number) => `特典 ${count.toLocaleString("ja-JP")} 件可用`, stampsRemaining: (count: number) => `还差 ${count.toLocaleString("ja-JP")} stamp`, coupons: "优惠券", noCoupons: "暂无可用优惠券。", selectedForUse: "准备使用", clearSelection: "取消选择", use: "使用", allStores: "全部门店适用", pointHistory: "积分记录", pointHistoryPeriod: "显示期间", pointHistoryLatest: "最新30条", pointHistoryLast30Days: "最近30天", pointHistoryLast90Days: "最近90天", pointHistoryLastYear: "过去1年", pointHistoryCustom: "指定期间", pointHistoryStartDate: "开始日期", pointHistoryEndDate: "结束日期", applyFilter: "筛选", clearFilter: "清除", noPointHistory: "暂无积分记录。", brand: "品牌", notConfiguredTitle: "Clerk 环境变量尚未设置。", memberNotConfiguredBody: "设置 `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` 和 `CLERK_SECRET_KEY` 后即可启用邮箱登录。", loadMemberError: "无法读取会员信息。", returnPrepareError: "无法准备登录后的返回地址。", networkError: "通信失败。请稍后再试。", dateNoExpiry: "无期限", movementEarn: "获得", movementRedeem: "使用", movementReversal: "取消", couponApplied: "已使用优惠券", oneCupExchange: "兑换 1 杯", purchaseHistory: "购买记录", purchaseHistoryTitle: "购买记录", purchaseHistoryDescription: "可查看 Web 预约和实体店购买记录。Web 预约也可显示收据。", purchaseHistoryLoginTitle: "登录购买记录", purchaseHistoryLoginDescription: "输入邮箱接收验证码，即可查看购买记录。", purchaseHistoryLoading: "正在读取购买记录", pleaseWait: "请稍候。", orderTypeTabs: "购买记录类型", webReservation: "Web预约", storePurchase: "实体店购买", noWebOrders: "暂无 Web 预约记录。", noStoreOrders: "暂无实体店购买记录。", detailsFallback: "明细可在详情中查看", otherItems: (count: number) => `另有 ${count} 件`, receipt: "收据", store: "门店", dateTime: "日期时间", refund: "退款", couponDiscount: "优惠券・折扣", subtotal: "小计", usedCoupon: "使用优惠券", couponDiscountAmount: "优惠券折扣", noCouponDiscount: "此订单未使用优惠券・折扣。", itemDetails: "商品明细", cancelRefundRequest: "申请取消・退款", processing: "处理中...", cancelConfirm: (pickupCode: string, amount: string) => `将取消此 Web 预约；如已付款，将申请退款。\n\n订单号: ${pickupCode}\n金额: ${amount}\n\n确定吗？`, cancelRequestFailed: "无法处理取消申请。", cancelRequestAccepted: "已受理取消・退款申请。", cancelDeadlineAvailable: (minutes: number, deadline: string) => `可在取餐前 ${minutes} 分钟前申请${deadline ? `（截止 ${deadline}）` : ""}。`, cancelUnavailable: "已超过取消受理时间，或已开始制作，无法在此页面申请。", orderAgain: "再次下单", tasteFeedback: "评价・口味反馈", close: "关闭", statusCancelled: "已取消", statusPartialRefunded: "部分退款", statusRefundPending: "退款处理中", statusCompleted: "完成", statusReady: "可取餐", statusPreparing: "准备中", statusPaid: "已支付", statusPending: "待支付", sourceStorePos: "实体店购买", sourceMaamaaWeb: "まぁ麻 Web预约", sourceNanachaWeb: "nanacha Web预约", sourceWeb: "Web预约", authEyebrow: "Foundr1 Member", email: "邮箱地址", sendCode: "发送验证码", legalPrefix: "继续即表示同意", terms: "使用条款", privacy: "隐私政策", legalSuffix: "。未注册邮箱将在验证后注册为会员。", verificationCode: "验证码", sendingCode: "正在发送验证码", showMemberCard: "显示会员卡", changeEmail: "更改邮箱", emailRequired: "请输入邮箱地址。", codeRequired: "请输入验证码。", codeSent: "验证码已发送至邮箱。", authFailed: "认证失败。请确认输入内容。", authNoResponse: "认证服务器没有响应。请确认网络后重试。", authUnavailableEmail: "此邮箱无法使用验证码认证。请尝试其他邮箱。", authCannotComplete: "无法完成会员注册。请重试。", authMissingFields: (fields: string) => `会员注册仍缺少项目: ${fields}`, authStatusCannotComplete: (status: string) => `无法完成会员注册。状态: ${status}`, authPasswordRequired: "此邮箱需要注册密码。请在 Clerk 会员注册设置中将密码设为可选或关闭。", codeDigit: (index: number) => `验证码第 ${index} 位`
+    member: "会员", signedIn: "已登录", memberNumber: "会员编号", memberMenu: "会员菜单", memberCard: "会员卡", editMemberInfo: "编辑会员信息", ordersAndReceipts: "购买记录・收据", backToCard: "返回会员卡", returnToSite: "返回网站", signOut: "退出登录", switchAccount: "使用其他账号登录", refresh: "刷新", loadingAuth: "正在读取登录状态", preparingAuth: "正在准备认证页面。", signedOutTitle: "已退出登录", signedOutDescription: "请重新登录或继续注册新会员。", loginOrRegister: "登录或注册会员", loginDescription: "输入邮箱接收验证码，即可显示会员卡。", memberCardTitle: "会员卡", memberCardDescription: "可查看积分、优惠券和品牌通用会员编号。", pointsCouponsNumber: "可查看积分、优惠券和品牌通用会员编号。", returningTitle: "正在返回网站", checkingMemberTitle: "正在确认会员信息", returningBody: "将自动返回预约页面。", preparingReturnBody: "正在准备与返回网站联动。", syncMemberTitle: "正在同步会员信息", syncMemberBody: "正在根据登录信息创建 Foundr1 会员。", memberNo: "会员编号", presentAtStore: "请在店头出示", couponSelected: "已选择优惠券", availableCoupons: (count: number) => `可用优惠券 ${count} 张`, points: "积分", pointRate: "1 pt = 1 日元", rank: "等级", visits: (count: number) => `到店 ${count.toLocaleString("ja-JP")} 次`, lifetimeSpend: "累计购买", webPosShared: "Web / POS 通用", stampCard: "印章卡", nextStampPreparing: "下一张印章卡准备中。", totalStamps: (count: number) => `累计 ${count.toLocaleString("ja-JP")} stamp`, rewardsAvailable: (count: number) => `特典 ${count.toLocaleString("ja-JP")} 件可用`, stampsRemaining: (count: number) => `还差 ${count.toLocaleString("ja-JP")} stamp`, coupons: "优惠券", noCoupons: "暂无可用优惠券。", selectedForUse: "准备使用", clearSelection: "取消选择", use: "使用", allStores: "全部门店适用", pointHistory: "积分记录", pointHistoryPeriod: "显示期间", pointHistoryLatest: "最新30条", pointHistoryLast30Days: "最近30天", pointHistoryLast90Days: "最近90天", pointHistoryLastYear: "过去1年", pointHistoryCustom: "指定期间", pointHistoryStartDate: "开始日期", pointHistoryEndDate: "结束日期", applyFilter: "筛选", clearFilter: "清除", noPointHistory: "暂无积分记录。", brand: "品牌", notConfiguredTitle: "Clerk 环境变量尚未设置。", memberNotConfiguredBody: "设置 `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` 和 `CLERK_SECRET_KEY` 后即可启用邮箱登录。", loadMemberError: "无法读取会员信息。", returnPrepareError: "无法准备登录后的返回地址。", networkError: "通信失败。请稍后再试。", dateNoExpiry: "无期限", movementEarn: "获得", movementRedeem: "使用", movementReturn: "退回已用积分", movementReversal: "取消", couponApplied: "已使用优惠券", oneCupExchange: "兑换 1 杯", purchaseHistory: "购买记录", purchaseHistoryTitle: "购买记录", purchaseHistoryDescription: "可查看 Web 预约和实体店购买记录。Web 预约也可显示收据。", purchaseHistoryLoginTitle: "登录购买记录", purchaseHistoryLoginDescription: "输入邮箱接收验证码，即可查看购买记录。", purchaseHistoryLoading: "正在读取购买记录", pleaseWait: "请稍候。", orderTypeTabs: "购买记录类型", webReservation: "Web预约", storePurchase: "实体店购买", noWebOrders: "暂无 Web 预约记录。", noStoreOrders: "暂无实体店购买记录。", detailsFallback: "明细可在详情中查看", otherItems: (count: number) => `另有 ${count} 件`, receipt: "收据", store: "门店", dateTime: "日期时间", refund: "退款", couponDiscount: "优惠券・折扣", subtotal: "小计", usedCoupon: "使用优惠券", couponDiscountAmount: "优惠券折扣", noCouponDiscount: "此订单未使用优惠券・折扣。", itemDetails: "商品明细", cancelRefundRequest: "申请取消・退款", processing: "处理中...", cancelConfirm: (pickupCode: string, amount: string) => `将取消此 Web 预约；如已付款，将申请退款。\n\n订单号: ${pickupCode}\n金额: ${amount}\n\n确定吗？`, cancelRequestFailed: "无法处理取消申请。", cancelRequestAccepted: "已受理取消・退款申请。", cancelDeadlineAvailable: (minutes: number, deadline: string) => `可在取餐前 ${minutes} 分钟前申请${deadline ? `（截止 ${deadline}）` : ""}。`, cancelUnavailable: "已超过取消受理时间，或已开始制作，无法在此页面申请。", orderAgain: "再次下单", tasteFeedback: "评价・口味反馈", close: "关闭", statusCancelled: "已取消", statusPartialRefunded: "部分退款", statusRefundPending: "退款处理中", statusCompleted: "完成", statusReady: "可取餐", statusPreparing: "准备中", statusPaid: "已支付", statusPending: "待支付", sourceStorePos: "实体店购买", sourceMaamaaWeb: "まぁ麻 Web预约", sourceNanachaWeb: "nanacha Web预约", sourceWeb: "Web预约", authEyebrow: "Foundr1 Member", email: "邮箱地址", sendCode: "发送验证码", legalPrefix: "继续即表示同意", terms: "使用条款", privacy: "隐私政策", legalSuffix: "。未注册邮箱将在验证后注册为会员。", verificationCode: "验证码", sendingCode: "正在发送验证码", showMemberCard: "显示会员卡", changeEmail: "更改邮箱", emailRequired: "请输入邮箱地址。", codeRequired: "请输入验证码。", codeSent: "验证码已发送至邮箱。", authFailed: "认证失败。请确认输入内容。", authNoResponse: "认证服务器没有响应。请确认网络后重试。", authUnavailableEmail: "此邮箱无法使用验证码认证。请尝试其他邮箱。", authCannotComplete: "无法完成会员注册。请重试。", authMissingFields: (fields: string) => `会员注册仍缺少项目: ${fields}`, authStatusCannotComplete: (status: string) => `无法完成会员注册。状态: ${status}`, authPasswordRequired: "此邮箱需要注册密码。请在 Clerk 会员注册设置中将密码设为可选或关闭。", codeDigit: (index: number) => `验证码第 ${index} 位`
   },
   "zh-Hant": {} as any,
   en: {} as any,
@@ -347,7 +348,7 @@ memberText["zh-Hant"] = {
   purchaseHistoryLoginDescription: "輸入電子郵件接收驗證碼，即可查看購買紀錄。",
   movementEarn: "獲得",
   movementRedeem: "使用",
-  movementReversal: "取消",
+  movementReturn: "退回已用點數", movementReversal: "取消",
   couponApplied: "已使用優惠券",
   purchaseHistoryLoading: "正在讀取購買紀錄",
   pleaseWait: "請稍候。",
@@ -473,7 +474,7 @@ memberText.en = {
   dateNoExpiry: "No expiry",
   movementEarn: "Earned",
   movementRedeem: "Used",
-  movementReversal: "Reversed",
+  movementReturn: "Points returned", movementReversal: "Reversed",
   couponApplied: "Coupon applied",
   oneCupExchange: "One drink exchange",
   purchaseHistory: "Purchase history",
@@ -618,7 +619,7 @@ memberText.ko = {
   purchaseHistoryLoginDescription: "이메일 주소로 인증 코드를 받아 구매 내역을 확인할 수 있습니다.",
   movementEarn: "적립",
   movementRedeem: "사용",
-  movementReversal: "적립 취소",
+  movementReturn: "사용 포인트 반환", movementReversal: "적립 취소",
   couponApplied: "쿠폰 적용",
   purchaseHistoryLoading: "구매 내역을 불러오는 중",
   pleaseWait: "잠시만 기다려 주세요.",
@@ -749,7 +750,7 @@ memberText.vi = {
   purchaseHistoryLoginDescription: "Nhập email để nhận mã xác thực và xem lịch sử mua hàng.",
   movementEarn: "Tích điểm",
   movementRedeem: "Đã dùng",
-  movementReversal: "Hủy giao dịch điểm",
+  movementReturn: "Hoàn điểm", movementReversal: "Hủy giao dịch điểm",
   couponApplied: "Đã áp dụng phiếu giảm giá",
   purchaseHistoryLoading: "Đang tải lịch sử mua hàng",
   pleaseWait: "Vui lòng chờ.",
@@ -880,7 +881,7 @@ memberText.ne = {
   purchaseHistoryLoginDescription: "इमेलमा प्रमाणीकरण कोड प्राप्त गरी खरिद इतिहास हेर्न सक्नुहुन्छ।",
   movementEarn: "प्राप्त",
   movementRedeem: "प्रयोग",
-  movementReversal: "रद्द",
+  movementReturn: "फिर्ता भएका अंक", movementReversal: "रद्द",
   couponApplied: "कुपन लागू भयो",
   purchaseHistoryLoading: "खरिद इतिहास लोड हुँदैछ",
   pleaseWait: "कृपया पर्खनुहोस्।",

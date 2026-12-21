@@ -23,6 +23,7 @@ export async function createPrintDocumentFixture(source, { storeId } = {}) {
   const stripRefs = text => text.replace(/references\s+[\w.]+\s*\([^)]*\)(?:\s+on\s+delete\s+(?:cascade|set\s+null|restrict|no\s+action))?/gi, '');
   const schema = readFileSync(resolve(source, 'db/schema.sql'), 'utf8');
   const tables = ['stores', 'employees', 'brands', 'store_brands', 'pos_store_settings', 'pos_cash_sessions', 'store_customer_orders', 'store_customer_order_items', 'order_production_tasks', 'pos_cash_movements', 'module_settings', 'menu_catalog_items', 'menu_option_groups', 'menu_options', 'menu_store_settings', 'menu_option_store_settings', 'sales_orders', 'store_tables', 'local_bridge_devices', 'member_coupons', 'store_relay_stations', 'store_relay_devices', 'store_relay_print_jobs', 'store_relay_events', 'employee_scopes', 'timecard_punches', 'timecard_shifts', 'pos_order_corrections', 'pos_refund_events', 'member_accounts', 'loyalty_point_ledger', 'loyalty_stamp_ledger'];
+  tables.push('loyalty_settlement_entries');
   for (const table of tables) {
     const create = schema.match(new RegExp(`create table if not exists ${table} \\([\\s\\S]*?\\n\\);`));
     assert.ok(create, table); await db.exec(stripRefs(create[0]).replace(/encode\(gen_random_bytes\(24\), 'hex'\)/g, 'gen_random_uuid()::text'));

@@ -52,6 +52,7 @@ type DisplayState = {
   memberMessage: string;
   discountName: string;
   discountAmount: number;
+  redeemedPoints?: number;
   paymentRoundingAmount?: number;
   couponName: string;
   couponDiscountAmount: number;
@@ -159,6 +160,7 @@ const customerDisplayText: Record<DisplayLanguage, {
   payment: string;
   total: string;
   discountApplied: string;
+  pointUse: string;
   paymentRounding: string;
   couponApplied: string;
   cashTendered: string;
@@ -193,6 +195,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "お支払い",
     total: "合計",
     discountApplied: "割引適用",
+    pointUse: "ポイント利用",
     paymentRounding: "端数調整",
     couponApplied: "クーポン適用",
     cashTendered: "お預り",
@@ -227,6 +230,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "支付方式",
     total: "合计",
     discountApplied: "已应用折扣",
+    pointUse: "积分抵扣",
     paymentRounding: "抹零",
     couponApplied: "已应用优惠券",
     cashTendered: "已收款",
@@ -261,6 +265,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "付款方式",
     total: "合計",
     discountApplied: "已套用折扣",
+    pointUse: "點數折抵",
     paymentRounding: "尾數調整",
     couponApplied: "已套用優惠券",
     cashTendered: "已收款",
@@ -295,6 +300,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "Payment",
     total: "Total",
     discountApplied: "Discount applied",
+    pointUse: "Points used",
     paymentRounding: "Rounding adjustment",
     couponApplied: "Coupon applied",
     cashTendered: "Received",
@@ -329,6 +335,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "결제",
     total: "합계",
     discountApplied: "할인 적용",
+    pointUse: "포인트 사용",
     paymentRounding: "결제 금액 조정",
     couponApplied: "쿠폰 적용",
     cashTendered: "받은 금액",
@@ -363,6 +370,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "Thanh toán",
     total: "Tổng cộng",
     discountApplied: "Đã áp dụng giảm giá",
+    pointUse: "Dùng điểm",
     paymentRounding: "Điều chỉnh làm tròn",
     couponApplied: "Đã áp dụng phiếu ưu đãi",
     cashTendered: "Đã nhận",
@@ -397,6 +405,7 @@ const customerDisplayText: Record<DisplayLanguage, {
     payment: "भुक्तानी",
     total: "जम्मा",
     discountApplied: "छुट लागू",
+    pointUse: "प्रयोग गरिएका अंक",
     paymentRounding: "रकम समायोजन",
     couponApplied: "कुपन लागू",
     cashTendered: "प्राप्त रकम",
@@ -571,7 +580,8 @@ export default function CustomerDisplayWorkspace({ debugMode = false }: { debugM
   const topStatusLabel = debugMode
     ? state.status === "complete" ? t("テスト会計完了・未決済") : t("テスト内容をご確認ください")
     : liveWeighing ? customerWeighingText(displayLanguage).title : getStatusLabel(state, text);
-  const paymentLabel = state.paymentMethod === "cash" ? text.cash
+  const pointsOnly = Boolean(state.redeemedPoints && state.subtotal === 0);
+  const paymentLabel = pointsOnly ? text.pointUse : state.paymentMethod === "cash" ? text.cash
     : state.paymentMethod === "cashless" ? text.cashless : state.paymentLabel || text.payment;
   const memberDisplayName = formatMemberDisplayName(state.memberDisplayName, displayLanguage);
   const memberMessage = displayLanguage === "ja" ? state.memberMessage || text.memberMessage : text.memberMessage;
@@ -924,7 +934,7 @@ export default function CustomerDisplayWorkspace({ debugMode = false }: { debugM
 
   const hasDiscount = Boolean(state.discountName && state.discountAmount > 0);
   const hasCoupon = Boolean(state.couponName && state.couponDiscountAmount > 0);
-  const hasPromotions = hasDiscount || hasCoupon || Boolean(state.paymentRoundingAmount);
+  const hasPromotions = hasDiscount || hasCoupon || Boolean(state.paymentRoundingAmount || state.redeemedPoints);
   const connectionActive = debugMode ? debugDisplay.status === "connected" : realtimeStatus === "connected";
   const normalDisplayHref = `/store/pos/customer-display${selectedStoreId ? `?storeId=${encodeURIComponent(selectedStoreId)}` : ""}`;
   const standbyActive = mediaSettings.standby.enabled && !loading && !memberScannerOpen
@@ -937,6 +947,9 @@ export default function CustomerDisplayWorkspace({ debugMode = false }: { debugM
   const promotionCards = <>
     {hasDiscount ? <div className="customer-display-discount">
       <span>{text.discountApplied}</span><strong>{state.discountName}</strong><b>-{formatYen(state.discountAmount)}</b>
+    </div> : null}
+    {state.redeemedPoints ? <div className="customer-display-discount customer-display-rounding">
+      <span>{text.pointUse}</span><b>-{formatYen(state.redeemedPoints)}</b>
     </div> : null}
     {state.paymentRoundingAmount ? <div className="customer-display-discount customer-display-rounding">
       <span>{text.paymentRounding}</span><b>-{formatYen(state.paymentRoundingAmount)}</b>
@@ -1152,7 +1165,7 @@ export default function CustomerDisplayWorkspace({ debugMode = false }: { debugM
           </div> : null}
 
           <div className={`customer-display-settlement is-${state.paymentMethod === "cash" ? "cash" : "terminal"} ${hasPromotions ? "has-promotions" : ""}`}>
-            {state.paymentMethod === "cash" ? (
+            {pointsOnly ? (!shortLandscape ? promotionCards : null) : state.paymentMethod === "cash" ? (
               <>
                 {!shortLandscape ? promotionCards : null}
 

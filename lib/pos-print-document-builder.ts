@@ -43,6 +43,7 @@ export type PosPrintSnapshotSale = {
   amount: number;
   subtotalAmount: number;
   discountAmount: number;
+  redeemedPoints?: number;
   paymentRoundingAmount?: number;
   packagingFee?: PosPackagingFee;
   couponDiscountAmount: number;
@@ -170,7 +171,7 @@ export function buildPosPrintDocumentSnapshots(
   ) {
     for (let index = 0; index < copies; index += 1) {
       const snapshotPayload = structuredClone({ ...payload, documentRole: kind });
-      if (kind === "receipt") snapshotPayload.printer.openCashDrawer = mode === "auto" && roleEnabled && index === 0 && receiptPrinter.openCashDrawer;
+      if (kind === "receipt") snapshotPayload.printer.openCashDrawer = mode === "auto" && roleEnabled && index === 0 && !(sale.redeemedPoints && !sale.amount) && receiptPrinter.openCashDrawer;
       documents.push({
       documentKey: `${key}:${kind}:${index + 1}`, kind, sequence: documents.length,
       copyNumber: index + 1, pickupCode, itemId, brandId, target,
@@ -253,7 +254,7 @@ export function buildPosPrintDocumentSnapshots(
   }
   const markReducedRate = sale.taxBreakdown?.some(bucket => bucket.rate === 8) ?? false;
   const receipt = applyPosReceiptTaxBreakdown(template, {
-    ...base, receiptRequested: sale.receiptRequested, paymentRoundingAmount: sale.paymentRoundingAmount,
+    ...base, redeemedPoints: sale.redeemedPoints, receiptRequested: sale.receiptRequested, paymentRoundingAmount: sale.paymentRoundingAmount,
     receiptTitle: sale.receiptRequested ? template.invoiceTitle : template.receiptTitle,
     receiptRecipientName: sale.receiptRequested ? invoiceRecipientStem(sale.receiptRecipientName ?? template.invoiceRecipientName) : "",
     receiptPurposeText: sale.receiptRequested ? (sale.receiptPurposeText ?? template.invoicePurposeText) : "",

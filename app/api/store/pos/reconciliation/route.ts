@@ -2,6 +2,7 @@ import { publishStoreRelayWakeAfterResponse } from '../../../../../lib/store-rel
 import { randomUUID } from "node:crypto";
 import { requireOsSession } from "../../../../../lib/api-auth";
 import { sql } from "../../../../../lib/db";
+import { returnPosPoints } from "../../../../../lib/pos-points-server";
 import { reverseLoyaltyForRefundedOrder } from "../../../../../lib/loyalty";
 import { publishStoreOperationalEvent } from "../../../../../lib/order-realtime";
 import { getCashBreakdownTotal, normalizeCashBreakdown, type CashBreakdown } from "../../../../../lib/pos-cash-denominations";
@@ -862,7 +863,7 @@ export async function POST(request: Request) {
     if (target.status === "cancelled" || target.paymentStatus === "refunded") {
       return Response.json({ error: "この会計はすでに返金済みです。" }, { status: 400 });
     }
-    const updatedRows = await sql`
+    const [updatedRows] = await sql.transaction([sql`
       update store_customer_orders
       set
         status = 'cancelled',
@@ -877,9 +878,10 @@ export async function POST(request: Request) {
           refundSource: "os_reconciliation"
         })}::jsonb,
         updated_at = now()
-      where id::text = ${orderId}
+      where id::text = ${orderId} and store_id::text = ${storeFilter}
+        and status <> 'cancelled' and payment_status <> 'refunded'
       returning id::text
-    `;
+    `, returnPosPoints(target.id, true)]);
     if (!updatedRows[0]?.id) return Response.json({ error: "返金・キャンセルを保存できませんでした。" }, { status: 500 });
     await sql`
       insert into pos_order_corrections (

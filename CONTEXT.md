@@ -8,6 +8,12 @@ Foundr1 OS 使用 Next.js App Router、TypeScript 和 Neon/Postgres。管理后�
 
 ## 当前工作
 
+### 2026-12-21 · Store POS 积分抵扣（待日本时间 22 点正式切换）
+
+- 用户已授权 12 月 21 日 22 点上线。隔离检出 `/private/tmp/foundr1-pos-points-20261221` 从 GitHub 0500be25 恢复原补丁。先由 b3eccc9 原样收回正式部署 dpl_HrfF3MRknTV8hZceZeF6ubSBkUsz 的 Uber 登录通知和 Bridge 规则三份文件。五个应用版本重算与两个域名匹配，七份 APK 清单一致。积分候选 Store 9ead248、OS 0c934fa、Member 2cae958、Staff 4e59fe1、Studio 2396992。自动绑定关闭。提升前复核两个域名、main、构建与中继试点，勿覆盖后续变更。
+- Store POS 在线柜台扫码，1 pt 抵 ¥1，100 pt 起，默认上限为优惠后应付的 100%，1 pt 步进。按实付计积分，零应付不用输入现金。整单、商品和选项退款按明细分别退钱和积分。全额积分抵扣沿用零金额现金通道，订单摘要标记 pointsOnly。OS 的会員・ポイント新增全店共用开关、最低及比例或固定上限。沿用 module_settings，无需迁移。会员等级仅建议近 180 天 Regular 1 倍，Gold ¥10,000 且 8 次 1.5 倍，VIP ¥30,000 且 20 次 2 倍，未应用。现有达标次数按有积分入账的订单统计。
+- 入口 `lib/pos-points{,-server}.ts`、`lib/pos-refund-policy.ts`、`lib/pos-refunds.ts`、`lib/loyalty.ts`、`app/api/store/pos`、`StorePosWorkspace.tsx`、客显、打印与 OS 会员规则。Node 24 下隔离 PGlite 的 pos-points-db、pos-cashless-db、19 组选项退款、11 项单测、9 组界面模拟和 192 页生产构建通过。保留既有收据 PDF 追踪警告。未实机支付、扫码或打印。12 月 21 日再次通过积分抵扣、退款 19 组、非现金关账回归与合并后 webpack 生产构建，生产只读确认规则无覆盖。正式发布后核对应用版本及中继，更新本记录。
+
 ### 2026-12-16 · STORE 关账核对无现金金额
 
 - 员工在 Store POS「レジ締め」中直接查看本店当前开店记录营业日的无现金订单笔数及退款后净额。选填门店配置的外部终端日计，界面显示一致或有符号差额。终端金额只存在当前弹窗，不入账、不阻断现金关账。汇总包含柜台销售和在柜台结账的扫码点餐，排除现金、未支付、全退及线上渠道。
