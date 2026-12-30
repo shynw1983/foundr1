@@ -358,7 +358,16 @@ export async function POST(request: Request) {
     return Response.json({ error: invalidItem.error }, { status: 400 });
   }
   const buildableItems = validatedItems as Array<Exclude<ReturnType<typeof validateBuildableItem>, { error: string }>>;
-  const underMinimumItems = findUnderMinimumMaamaaBowls(buildableItems.map((item) => item.amount));
+  const underMinimumItems = findUnderMinimumMaamaaBowls(
+    buildableItems.map(({ amount, selectedProduct }) => ({
+      amount,
+      productId: selectedProduct.id,
+      category: selectedProduct !== menu.baseSoup && "category" in selectedProduct &&
+        Number.isSafeInteger(selectedProduct.price) && selectedProduct.price > 0
+        ? selectedProduct.category : undefined
+    })),
+    publicStore.osStoreId
+  );
   if (underMinimumItems.length) {
     return Response.json({
       code: "BOWL_TOTAL_TOO_LOW",

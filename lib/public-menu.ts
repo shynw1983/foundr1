@@ -1,5 +1,5 @@
 import { sql } from "./db";
-import { checkedWebCatalog, webRows } from "./maamaa-web-catalog";
+import { checkedWebCatalog, pickupAdditions, webRows } from "./maamaa-web-catalog";
 import { resolveCustomerStoreDisplayName } from "./customer-display-names";
 import { mergeDuplicateToppingGroups } from "./menu-customization-groups";
 import { availableMaamaaWindows, capacity } from "./maamaa-slots";
@@ -340,6 +340,21 @@ export async function loadPublicMenu(url: URL) {
       imageUrl: publicUrl(option.imageUrl, url.href)
     });
     optionsByGroup.set(option.optionGroupId, groupOptions);
+  }
+
+  if (catalog?.pickupOptions) {
+    const known = new Set((options as MenuOption[]).flatMap(o => [o.id, o.externalId, o.optionKey]));
+    const activeGroups = new Set(groups.map(g => String(g.id)));
+    const additions = pickupAdditions(catalog, known, activeGroups);
+    for (const option of additions) {
+      if (unavailableOptionIds.has(option.id)) continue;
+      const choices = optionsByGroup.get(option.optionGroupId) ?? [];
+      choices.push(option);
+      optionsByGroup.set(option.optionGroupId, choices);
+    }
+    for (const id of new Set(additions.map(o => o.optionGroupId))) {
+      optionsByGroup.get(id)?.sort((a, b) => a.sortOrder - b.sortOrder);
+    }
   }
 
   const allGroups: MenuOptionGroup[] = [];
